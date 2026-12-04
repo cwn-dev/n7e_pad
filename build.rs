@@ -111,6 +111,17 @@ fn rsrc_section(res: &mut Vec<Res>) -> (Vec<u8>, Vec<u32>) {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/n7e.ico");
+
+    // Version shown in Help > About. The release workflow sets RELEASE_VERSION
+    // to the GitHub release tag (e.g. "v1.2.0"); local builds fall back to the
+    // version in Cargo.toml.
+    println!("cargo:rerun-if-env-changed=RELEASE_VERSION");
+    let version = env::var("RELEASE_VERSION").ok()
+        .map(|v| v.trim().trim_start_matches(['v', 'V']).to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap());
+    println!("cargo:rustc-env=APP_VERSION={version}");
+
     if env::var("CARGO_CFG_WINDOWS").is_err() { return; }
 
     let mut res = vec![Res { ty: RT_MANIFEST, id: 1, lang: 0x0409, data: MANIFEST.as_bytes().to_vec() }];
