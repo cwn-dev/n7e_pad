@@ -785,7 +785,7 @@ fn new_window() {
 }
 
 fn about() {
-    msgbox(app().hwnd, &format!("{} (Rust rewrite)\nVersion {}\n\nA fast, dependency-free plain text editor.", APP_NAME, env!("CARGO_PKG_VERSION")),
+    msgbox(app().hwnd, &format!("{} (Rust rewrite)\nVersion {}\n\nA fast, dependency-free plain text editor.", APP_NAME, env!("APP_VERSION")),
            MB_OK | MB_ICONINFORMATION);
 }
 
