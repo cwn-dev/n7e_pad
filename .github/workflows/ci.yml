@@ -50,7 +50,7 @@ jobs:
         # may appear only as UTF-16 strings (LoadLibraryExW), never as ASCII
         # import-table entries.
         run: |
-          $exe = 'target/release/notepad-rs.exe'
+          $exe = 'target/release/n7e_pad.exe'
           $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($exe))
           $bad = [regex]::Matches($text, '(?i)(comdlg32|shell32)\.dll') | ForEach-Object Value
           if ($bad) { Write-Error "Static import found: $($bad -join ', ')"; exit 1 }
@@ -59,6 +59,6 @@ jobs:
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
-          name: notepad-rs-${{ github.sha }}
-          path: target/release/notepad-rs.exe
+          name: n7e_pad-${{ github.sha }}
+          path: target/release/n7e_pad.exe
           retention-days: 14
