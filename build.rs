@@ -1,8 +1,9 @@
 //! Embeds the application manifest (Common Controls v6 visual styles and
-//! per-monitor-v2 DPI awareness) without needing rc.exe or windres.
+//! per-monitor-v2 DPI awareness) and the app icon without rc.exe or windres.
 //!
-//! We emit a tiny COFF object containing a `.rsrc` section with one
-//! RT_MANIFEST resource (type 24, id 1, lang 0x0409) and hand it to the linker.
+//! We emit a small COFF object containing a `.rsrc` section (RT_MANIFEST 1,
+//! RT_GROUP_ICON 1 and its RT_ICON images, from assets/n7e.ico) and hand it
+//! to the linker. Regenerate the .ico with tools/make-icon.ps1.
 
 use std::{env, fs, path::PathBuf};
 
@@ -32,49 +33,109 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 
 fn u16le(v: &mut Vec<u8>, x: u16) { v.extend_from_slice(&x.to_le_bytes()); }
 fn u32le(v: &mut Vec<u8>, x: u32) { v.extend_from_slice(&x.to_le_bytes()); }
+fn rd16(b: &[u8], o: usize) -> u16 { u16::from_le_bytes([b[o], b[o + 1]]) }
+fn rd32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }
 
-/// IMAGE_RESOURCE_DIRECTORY with a single id entry.
-fn dir_with_one_id(v: &mut Vec<u8>, id: u32, target: u32) {
+const RT_ICON: u32 = 3;
+const RT_GROUP_ICON: u32 = 14;
+const RT_MANIFEST: u32 = 24;
+
+struct Res { ty: u32, id: u32, lang: u32, data: Vec<u8> }
+
+/// Splits an .ico file into RT_ICON images (ids 1..=n) plus the RT_GROUP_ICON
+/// directory (id 1) that points at them by id instead of file offset.
+fn icon_resources(ico: &[u8], out: &mut Vec<Res>) {
+    let n = rd16(ico, 4) as usize;
+    let mut grp = Vec::new();
+    u16le(&mut grp, 0); u16le(&mut grp, 1); u16le(&mut grp, n as u16);
+    for i in 0..n {
+        let e = 6 + 16 * i;
+        let (size, off) = (rd32(ico, e + 8) as usize, rd32(ico, e + 12) as usize);
+        grp.extend_from_slice(&ico[e..e + 8]);           // w, h, colors, reserved, planes, bpp
+        u32le(&mut grp, size as u32);
+        u16le(&mut grp, (i + 1) as u16);
+        out.push(Res { ty: RT_ICON, id: (i + 1) as u32, lang: 0, data: ico[off..off + size].to_vec() });
+    }
+    out.push(Res { ty: RT_GROUP_ICON, id: 1, lang: 0, data: grp });
+}
+
+fn dir_header(v: &mut Vec<u8>, ids: u16) {
     u32le(v, 0); u32le(v, 0); u16le(v, 0); u16le(v, 0); // chars, time, major, minor
-    u16le(v, 0); u16le(v, 1); // named entries, id entries
-    u32le(v, id); u32le(v, target);
+    u16le(v, 0); u16le(v, ids);                          // named entries, id entries
+}
+
+/// Serialises the three-level resource tree (type -> id -> language -> data).
+/// Returns the section bytes and the offsets of the OffsetToData fields that
+/// need an ADDR32NB relocation.
+fn rsrc_section(res: &mut Vec<Res>) -> (Vec<u8>, Vec<u32>) {
+    res.sort_by_key(|r| (r.ty, r.id));
+    let mut types: Vec<u32> = res.iter().map(|r| r.ty).collect();
+    types.dedup();
+
+    let mut off = 16 + 8 * types.len() as u32;
+    let mut type_dir = Vec::new();
+    for &t in &types {
+        type_dir.push(off);
+        off += 16 + 8 * res.iter().filter(|r| r.ty == t).count() as u32;
+    }
+    let lang_dir: Vec<u32> = res.iter().map(|_| { let o = off; off += 24; o }).collect();
+    let entry: Vec<u32> = res.iter().map(|_| { let o = off; off += 16; o }).collect();
+    let data: Vec<u32> = res.iter().map(|r| {
+        off = (off + 7) & !7;
+        let o = off; off += r.data.len() as u32; o
+    }).collect();
+
+    let mut s = Vec::new();
+    dir_header(&mut s, types.len() as u16);
+    for (i, &t) in types.iter().enumerate() { u32le(&mut s, t); u32le(&mut s, 0x8000_0000 | type_dir[i]); }
+    for &t in &types {
+        dir_header(&mut s, res.iter().filter(|r| r.ty == t).count() as u16);
+        for (i, r) in res.iter().enumerate().filter(|(_, r)| r.ty == t) {
+            u32le(&mut s, r.id); u32le(&mut s, 0x8000_0000 | lang_dir[i]);
+        }
+    }
+    for (i, r) in res.iter().enumerate() { dir_header(&mut s, 1); u32le(&mut s, r.lang); u32le(&mut s, entry[i]); }
+    let mut relocs = Vec::new();
+    for (i, r) in res.iter().enumerate() {
+        relocs.push(s.len() as u32);
+        u32le(&mut s, data[i]); u32le(&mut s, r.data.len() as u32); u32le(&mut s, 0); u32le(&mut s, 0);
+    }
+    for (i, r) in res.iter().enumerate() {
+        s.resize(data[i] as usize, 0);
+        s.extend_from_slice(&r.data);
+    }
+    while s.len() % 8 != 0 { s.push(0); }
+    (s, relocs)
 }
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/n7e.ico");
     if env::var("CARGO_CFG_WINDOWS").is_err() { return; }
 
-    // ---- .rsrc section body ----
-    let mut s = Vec::new();
-    dir_with_one_id(&mut s, 24, 0x8000_0000 | 24);      // type RT_MANIFEST -> dir @24
-    dir_with_one_id(&mut s, 1, 0x8000_0000 | 48);       // name 1 -> dir @48
-    dir_with_one_id(&mut s, 0x0409, 72);                 // lang -> data entry @72
-    let data_off = 72 + 16u32;
-    u32le(&mut s, data_off);                              // OffsetToData (RVA, relocated)
-    u32le(&mut s, MANIFEST.len() as u32);
-    u32le(&mut s, 0); u32le(&mut s, 0);
-    s.extend_from_slice(MANIFEST.as_bytes());
-    while s.len() % 8 != 0 { s.push(0); }
+    let mut res = vec![Res { ty: RT_MANIFEST, id: 1, lang: 0x0409, data: MANIFEST.as_bytes().to_vec() }];
+    icon_resources(&fs::read("assets/n7e.ico").expect("assets/n7e.ico"), &mut res);
+    let (s, relocs) = rsrc_section(&mut res);
 
-    // ---- COFF object ----
+    // ---- COFF object: one .rsrc section, its relocations, one section symbol ----
     let hdr = 20u32; let sect = 40u32;
     let raw_ptr = hdr + sect;
     let reloc_ptr = raw_ptr + s.len() as u32;
-    let sym_ptr = reloc_ptr + 10;
+    let sym_ptr = reloc_ptr + 10 * relocs.len() as u32;
     let mut o = Vec::new();
     u16le(&mut o, 0x8664); u16le(&mut o, 1); u32le(&mut o, 0);
     u32le(&mut o, sym_ptr); u32le(&mut o, 1); u16le(&mut o, 0); u16le(&mut o, 0);
     o.extend_from_slice(b".rsrc\0\0\0");
     u32le(&mut o, 0); u32le(&mut o, 0); u32le(&mut o, s.len() as u32); u32le(&mut o, raw_ptr);
-    u32le(&mut o, reloc_ptr); u32le(&mut o, 0); u16le(&mut o, 1); u16le(&mut o, 0);
+    u32le(&mut o, reloc_ptr); u32le(&mut o, 0); u16le(&mut o, relocs.len() as u16); u16le(&mut o, 0);
     u32le(&mut o, 0x4030_0040); // INITIALIZED_DATA | ALIGN_4 | MEM_READ
     o.extend_from_slice(&s);
-    u32le(&mut o, 72); u32le(&mut o, 0); u16le(&mut o, 3); // ADDR32NB -> symbol 0
+    for r in relocs { u32le(&mut o, r); u32le(&mut o, 0); u16le(&mut o, 3); } // ADDR32NB -> symbol 0
     o.extend_from_slice(b".rsrc\0\0\0");
     u32le(&mut o, 0); u16le(&mut o, 1); u16le(&mut o, 0); o.push(3); o.push(0);
     u32le(&mut o, 4); // empty string table
 
-    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("manifest_res.o");
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("resources.o");
     fs::write(&out, o).unwrap();
     println!("cargo:rustc-link-arg-bins={}", out.display());
 }

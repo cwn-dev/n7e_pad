@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo.svg" alt="n7e pad" width="420">
+  </picture>
+</p>
+
 # notepad-rs
 
 A Rust version of Windows 10 Notepad (`C:\Windows\System32\notepad.exe`, 10.0.19041). No external crates are used.
@@ -11,7 +18,8 @@ A Rust version of Windows 10 Notepad (`C:\Windows\System32\notepad.exe`, 10.0.19
 | `src/print.rs` | Page Setup and printing |
 | `src/settings.rs` | Saved preferences (`HKCU\Software\NotepadRs`) |
 | `src/ffi.rs` | Hand-written Win32 bindings |
-| `build.rs` | Embeds the app manifest (visual styles, Per-Monitor v2 DPI) without `rc.exe` |
+| `build.rs` | Embeds the app manifest (visual styles, Per-Monitor v2 DPI) and icon without `rc.exe` |
+| `assets/` | Logo, wordmark and app icon (`tools/make-icon.ps1` regenerates `n7e.ico`) |
 | `tools/` | Benchmark, screenshot and UI Automation test scripts, plus the Ghidra export script |
 | `CLAUDE.md` | Handover notes for future AI-assisted development: decisions, traps, how to test |
 
