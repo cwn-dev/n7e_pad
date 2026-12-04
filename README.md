@@ -5,68 +5,50 @@
   </picture>
 </p>
 
-<p align="center"><b>The Notepad you know, rebuilt in Rust, and a little quicker to open.</b></p>
+A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as the original, in a single ~400 KB executable with no dependencies.
 
 <p align="center">
-  <img src="docs/screenshots/main.png" alt="n7e pad with a shopping list open, showing the status bar with line, column, zoom, line endings and encoding" width="700">
+  <img src="docs/screenshots/main.png" alt="n7e pad with a text file open and the status bar showing line, column, zoom, line endings and encoding" width="700">
 </p>
 
-## What is it?
+## Features
 
-n7e pad is a from-scratch Rust rewrite of classic Windows 10 Notepad. It looks the same, the menus and keyboard shortcuts are where your fingers expect them, and it handles your files the same way. The difference is that it's small and starts fast.
-
-If you've ever just wanted to jot something down without waiting, this is for you.
-
-## Highlights
-
-- 🪟 **Feels like home.** Same menus, same shortcuts (Ctrl+F, F3, Ctrl+G, F5 for the time and date…), same dialogs.
-- ⚡ **Quick to start.** Opens an empty window in about the same time as Windows' own Notepad, and opens big files faster: a 22 MB file loads in roughly 210 ms against Notepad's 280 ms.
-- 💾 **Respects your files.** Windows (CRLF), Unix (LF) and old Mac (CR) line endings are kept exactly as they were. UTF-8, UTF-16 and ANSI files are detected automatically and saved back in the same encoding.
-- 🔒 **Saves in place.** File permissions, attributes and hard links survive a save.
-- 🔍 **Find, Replace and Go To**, with Replace All undoable in a single step.
-- 🔎 **Zoom**, word wrap, a choice of font, and a status bar showing where you are.
-- 🖨️ **Printing and Page Setup.**
-- 📦 **One small file.** A single ~400 KB `.exe` with nothing to install and no dependencies.
-
-## A look around
+- The original's menu layout, keyboard shortcuts and dialogs.
+- Starts about as fast as the system Notepad and loads large files faster (22 MB in ~210 ms against ~280 ms).
+- CRLF, LF and CR line endings are kept as they are.
+- UTF-8, UTF-16 and ANSI are detected on open and preserved on save.
+- Files are saved in place, so permissions, attributes and hard links are kept.
+- Find, Replace (Replace All is a single undo step) and Go To.
+- Zoom, word wrap, font selection and a status bar.
+- Printing and Page Setup.
 
 <table>
   <tr>
-    <td><img src="docs/screenshots/edit-menu.png" alt="The Edit menu, with Undo, Cut, Copy, Paste, Find, Replace, Go To, Select All and Time/Date"></td>
-    <td><img src="docs/screenshots/find.png" alt="The Replace dialog searching for the word plumber"></td>
-  </tr>
-  <tr>
-    <td align="center">The familiar Edit menu</td>
-    <td align="center">Find and Replace</td>
+    <td><img src="docs/screenshots/edit-menu.png" alt="The Edit menu"></td>
+    <td><img src="docs/screenshots/find.png" alt="The Replace dialog"></td>
   </tr>
 </table>
 
-## Getting it
+## Install
 
-Grab `notepad-rs.exe` from this repository's **Releases** page, put it wherever you like, and run it. There's no installer, and the app only writes its preferences (font, window position and so on) to `HKCU\Software\NotepadRs`.
-
-You can also open a file straight from the command line:
+Download `notepad-rs.exe` from the Releases page and run it. There is no installer. Preferences are stored in `HKCU\Software\NotepadRs`.
 
 ```powershell
-notepad-rs.exe "C:\path\to\notes.txt"
+notepad-rs.exe "C:\path\to\file.txt"
 ```
 
-Or build it yourself; see [Building from source](#building-from-source) below.
+To build it yourself, see [Building from source](#building-from-source).
 
-## What's not there yet
+## Not implemented yet
 
-A few things from the original are still on the to-do list:
-
-- Choosing an encoding in the Open and Save As dialogs. For now, files keep the encoding they were opened with and new files are saved as UTF-8.
-- Custom headers and footers in Page Setup. Printouts use the file name as the header and "Page N" as the footer.
-- Find wrapping around to the top or bottom, and the Send Feedback menu item.
-- Hiding known file extensions in the title bar. The original shows `notes`, n7e pad shows `notes.txt`.
+- Encoding selection in the Open and Save As dialogs. Files keep their detected encoding; new files are saved as UTF-8.
+- Custom header and footer in Page Setup. Printing uses the file name as the header and "Page N" as the footer.
+- Wrap-around in Find, and the Send Feedback menu item.
+- Hiding known extensions in the title bar (the original shows `file`, this shows `file.txt`).
 
 ---
 
-## Under the hood
-
-The rest of this page is for the curious and for anyone who wants to work on the code.
+## Technical details
 
 ### How it was made
 
