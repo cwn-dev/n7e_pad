@@ -1,0 +1,64 @@
+# Build and unit-test on every push to main and every pull request.
+#
+# Matches the local toolchain (CLAUDE.md §3): stable Rust, x86_64-pc-windows-gnu,
+# no MSVC. Docs-only changes are skipped.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'LICENSE*']
+  pull_request:
+    paths-ignore: ['**.md', 'LICENSE*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  TOOLCHAIN: stable-x86_64-pc-windows-gnu
+
+jobs:
+  test:
+    name: Build and test (windows-gnu)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust (GNU toolchain)
+        run: |
+          rustup toolchain install $env:TOOLCHAIN --profile minimal
+          rustup override set $env:TOOLCHAIN
+          rustc --version --verbose
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Check startup imports
+        # CLAUDE.md §5: comdlg32 and shell32 must load lazily, so their names
+        # may appear only as UTF-16 strings (LoadLibraryExW), never as ASCII
+        # import-table entries.
+        run: |
+          $exe = 'target/release/notepad-rs.exe'
+          $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($exe))
+          $bad = [regex]::Matches($text, '(?i)(comdlg32|shell32)\.dll') | ForEach-Object Value
+          if ($bad) { Write-Error "Static import found: $($bad -join ', ')"; exit 1 }
+          "{0:N0} bytes, no static comdlg32/shell32 import" -f (Get-Item $exe).Length
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: notepad-rs-${{ github.sha }}
+          path: target/release/notepad-rs.exe
+          retention-days: 14
