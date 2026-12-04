@@ -1,0 +1,17 @@
+﻿[package]
+name = "notepad-rs"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+# No external crates: every Win32 call is declared by hand in src/ffi.rs and
+# linked against the MinGW import libs bundled with the Rust GNU toolchain.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

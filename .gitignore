@@ -1,0 +1,4 @@
+/target/
+/dist/
+# Ghidra output: decompiled Microsoft code, kept locally only
+/analysis/
