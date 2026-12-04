@@ -155,6 +155,8 @@ extern "system" {
     pub fn LoadLibraryExW(name: *const u16, file: HANDLE, flags: u32) -> HINSTANCE;
     pub fn GetProcAddress(m: HINSTANCE, name: *const u8) -> usize;
     pub fn GetModuleFileNameW(m: HINSTANCE, buf: *mut u16, n: u32) -> u32;
+    pub fn GetCommandLineW() -> *const u16;
+    pub fn GetACP() -> u32;
     pub fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *mut c_void, disp: u32, flags: u32, tmpl: HANDLE) -> HANDLE;
     pub fn ReadFile(h: HANDLE, buf: *mut u8, n: u32, read: *mut u32, ov: *mut c_void) -> BOOL;
     pub fn WriteFile(h: HANDLE, buf: *const u8, n: u32, written: *mut u32, ov: *mut c_void) -> BOOL;
@@ -175,6 +177,8 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" {
     pub fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
+    pub fn MonitorFromRect(r: *const RECT, flags: u32) -> HANDLE;
+    pub fn CreateDialogIndirectParamW(inst: HINSTANCE, t: *const c_void, owner: HWND, proc_: DLGPROC, param: LPARAM) -> HWND;
     pub fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32,
                            parent: HWND, menu: HMENU, inst: HINSTANCE, param: *mut c_void) -> HWND;
     pub fn DefWindowProcW(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT;

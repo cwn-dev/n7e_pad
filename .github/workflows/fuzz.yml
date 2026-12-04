@@ -1,0 +1,72 @@
+# Long randomised test campaigns, nightly and on demand.
+#
+# Coverage-guided fuzzers (cargo-fuzz / libFuzzer) need nightly Rust, MSVC and
+# external crates, none of which this project uses, so the fuzzing is done by
+# the in-repo property tests (src/tests/fuzz.rs) and the monkey test of the
+# real exe (tests/monkey.rs), run here for far longer than in CI.
+#
+# Every run uses a fresh random seed. A failing test prints its seed; replay
+# it locally with N7E_FUZZ_SEED=<seed> (see CLAUDE.md §6).
+name: Fuzz
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: Cases per property test
+        default: '2000000'
+      monkey_steps:
+        description: Random UI actions for the monkey test
+        default: '20000'
+      seed:
+        description: Seed (number, 0x-hex, or "random")
+        default: random
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TOOLCHAIN: stable-x86_64-pc-windows-gnu
+  RUST_BACKTRACE: 1
+  N7E_FUZZ_SEED: ${{ inputs.seed || 'random' }}
+
+jobs:
+  properties:
+    name: Property fuzzing
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust (GNU toolchain)
+        run: |
+          rustup toolchain install $env:TOOLCHAIN --profile minimal
+          rustup override set $env:TOOLCHAIN
+      - name: Fuzz (release, with overflow checks)
+        env:
+          N7E_FUZZ_ITERS: ${{ inputs.iterations || '2000000' }}
+          RUSTFLAGS: -C overflow-checks=on
+        run: cargo test --release --locked --bin n7e_pad fuzz -- --nocapture
+
+  monkey:
+    name: Monkey test of the app
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust (GNU toolchain)
+        run: |
+          rustup toolchain install $env:TOOLCHAIN --profile minimal
+          rustup override set $env:TOOLCHAIN
+      - name: Monkey (debug build: overflow checks and debug assertions)
+        env:
+          N7E_MONKEY_STEPS: ${{ inputs.monkey_steps || '20000' }}
+        run: cargo test --locked --test monkey -- --nocapture

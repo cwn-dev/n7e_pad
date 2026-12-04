@@ -1,0 +1,466 @@
+//! End-to-end tests: launch the real n7e_pad.exe and drive it with window
+//! messages. These need an interactive desktop session (a normal login or a
+//! GitHub-hosted Windows runner). They don't use the clipboard and never
+//! touch the user's own settings.
+
+mod common;
+use common::*;
+
+// ---------------------------------------------------------------- opening
+
+#[test]
+fn opens_a_file_and_names_it_in_the_title() {
+    let d = TempDir::new("open");
+    let p = d.file("hello.txt", b"Hello\r\nWorld");
+    let pad = Pad::open(&p);
+    pad.wait_visible();
+    assert_eq!(pad.text(), "Hello\r\nWorld");
+    assert_eq!(pad.title(), "hello.txt - Notepad");
+    assert!(!pad.modified());
+    assert!(!pad.can_undo(), "loading isn't an undoable edit");
+    pad.close_discarding();
+}
+
+#[test]
+fn starts_untitled_without_arguments() {
+    let pad = Pad::empty();
+    pad.wait_visible();
+    assert_eq!(pad.title(), "Untitled - Notepad");
+    assert_eq!(pad.text(), "");
+    pad.close_discarding();
+}
+
+#[test]
+fn nul_bytes_load_as_spaces_instead_of_truncating() {
+    let d = TempDir::new("nul");
+    // Not "nul.txt": NUL is a reserved device name, even with an extension.
+    let p = d.file("zeros.txt", b"one\0two\0three");
+    let pad = Pad::open(&p);
+    pad.wait_visible();
+    assert_eq!(pad.text(), "one two three");
+    pad.close_discarding();
+}
+
+#[test]
+fn decodes_each_encoding() {
+    let d = TempDir::new("enc");
+    let mut cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        ("utf8.txt", "caf\u{e9} \u{1F600}".as_bytes().to_vec(), "caf\u{e9} \u{1F600}"),
+        ("bom.txt", b"\xEF\xBB\xBFbom".to_vec(), "bom"),
+        ("le.txt", b"\xFF\xFEl\0e\0".to_vec(), "le"),
+        ("be.txt", b"\xFE\xFF\0b\0e".to_vec(), "be"),
+        ("empty.txt", vec![], ""),
+    ];
+    if acp() == 1252 { cases.push(("ansi.txt", b"caf\xE9".to_vec(), "caf\u{e9}")); }
+    for (name, bytes, want) in cases {
+        let pad = Pad::open(&d.file(name, &bytes));
+        pad.wait_visible();
+        assert_eq!(pad.text(), want, "{name}");
+        pad.close_discarding();
+    }
+}
+
+#[test]
+fn a_name_without_extension_falls_back_to_dot_txt() {
+    let d = TempDir::new("ext");
+    d.file("notes.txt", b"found me");
+    let pad = Pad::open(&d.0.join("notes"));
+    pad.wait_visible();
+    assert_eq!(pad.text(), "found me");
+    assert_eq!(pad.title(), "notes.txt - Notepad");
+    pad.close_discarding();
+}
+
+#[test]
+fn unquoted_path_keeps_runs_of_spaces() {
+    let d = TempDir::new("spaces");
+    let p = d.file("two  spaces.txt", b"spaced");
+    // Raw, unquoted: the whole rest of the command line is the path.
+    let pad = Pad::launch_raw(&p.display().to_string());
+    pad.wait_visible();
+    assert_eq!(pad.text(), "spaced");
+    pad.close_discarding();
+}
+
+#[test]
+fn relative_paths_resolve_against_the_working_directory() {
+    let d = TempDir::new("rel");
+    d.file("rel.txt", b"relative");
+    let pad = Pad::launch_opts("rel.txt", None, Some(&d.0));
+    pad.wait_visible();
+    assert_eq!(pad.text(), "relative");
+    pad.type_text("!");
+    pad.command(IDM_SAVE);
+    assert_eq!(std::fs::read(d.0.join("rel.txt")).unwrap(), b"!relative", "saved back to the resolved path");
+    pad.close_discarding();
+}
+
+#[test]
+fn large_file_loads_completely() {
+    let d = TempDir::new("large");
+    let line = "The quick brown fox jumps over the lazy dog 0123456789\r\n";
+    let body = line.repeat(100_000); // ~5.6 MB
+    let p = d.file("large.txt", body.as_bytes());
+    let pad = Pad::open(&p);
+    pad.wait_visible();
+    let t = pad.text();
+    assert_eq!(t.len(), body.len());
+    assert!(t == body);
+    pad.close_discarding();
+}
+
+// ---------------------------------------------------------------- missing files
+
+#[test]
+fn missing_file_yes_creates_it() {
+    let d = TempDir::new("missing_yes");
+    let p = d.0.join("new.txt");
+    let pad = Pad::open(&p);
+    let (h, msg) = pad.message_box();
+    assert!(msg.contains("Cannot find the") && msg.contains("new.txt") && msg.contains("create a new file"), "{msg}");
+    pad.press(h, IDYES);
+    pad.wait_visible();
+    assert!(p.exists());
+    assert_eq!(std::fs::read(&p).unwrap(), b"");
+    assert_eq!(pad.title(), "new.txt - Notepad");
+    pad.close_discarding();
+}
+
+#[test]
+fn missing_file_no_opens_untitled() {
+    let d = TempDir::new("missing_no");
+    let p = d.0.join("absent.txt");
+    let pad = Pad::open(&p);
+    let (h, _) = pad.message_box();
+    pad.press(h, IDNO);
+    pad.wait_visible();
+    assert!(!p.exists());
+    assert_eq!(pad.title(), "Untitled - Notepad");
+    pad.close_discarding();
+}
+
+#[test]
+fn missing_file_cancel_exits() {
+    let d = TempDir::new("missing_cancel");
+    let mut pad = Pad::open(&d.0.join("absent.txt"));
+    let (h, _) = pad.message_box();
+    pad.press(h, IDCANCEL);
+    assert_eq!(pad.wait_exit(), 0);
+}
+
+// ---------------------------------------------------------------- saving
+
+/// Open `bytes`, put the caret at the end, type `typed`, save; return the file.
+fn edit_and_save(name: &str, bytes: &[u8], typed: &str) -> Vec<u8> {
+    let d = TempDir::new("save");
+    let p = d.file(name, bytes);
+    let pad = Pad::open(&p);
+    pad.wait_visible();
+    pad.caret_to_end();
+    pad.type_text(typed);
+    assert!(pad.modified());
+    assert!(pad.title().starts_with('*'), "title marks unsaved changes: {}", pad.title());
+    pad.command(IDM_SAVE);
+    assert!(!pad.modified(), "{name}: saving clears the modified flag");
+    assert!(!pad.title().starts_with('*'));
+    let out = std::fs::read(&p).unwrap();
+    pad.close_discarding();
+    out
+}
+
+#[test]
+fn save_keeps_utf8_and_lf() {
+    assert_eq!(edit_and_save("lf.txt", b"a\nb", "Z"), b"a\nbZ");
+    // Enter in an LF file inserts LF, not CRLF.
+    assert_eq!(edit_and_save("lf2.txt", b"a\nb", "\rc"), b"a\nb\nc");
+}
+
+#[test]
+fn save_keeps_crlf_cr_and_mixed() {
+    assert_eq!(edit_and_save("crlf.txt", b"a\r\nb", "\rc"), b"a\r\nb\r\nc");
+    assert_eq!(edit_and_save("cr.txt", b"a\rb", "\rc"), b"a\rb\rc");
+    assert_eq!(edit_and_save("mixed.txt", b"a\r\nb\nc\rd", "Z"), b"a\r\nb\nc\rdZ", "existing endings aren't converted");
+}
+
+#[test]
+fn save_keeps_bom_and_utf16() {
+    assert_eq!(edit_and_save("bom.txt", b"\xEF\xBB\xBFx", "\u{e9}"), b"\xEF\xBB\xBFx\xC3\xA9");
+    assert_eq!(edit_and_save("le.txt", b"\xFF\xFEx\0", "Z"), b"\xFF\xFEx\0Z\0");
+    assert_eq!(edit_and_save("be.txt", b"\xFE\xFF\0x", "Z"), b"\xFE\xFF\0x\0Z");
+    assert_eq!(edit_and_save("emoji.txt", b"\xFF\xFE", "\u{1F600}"), b"\xFF\xFE\x3D\xD8\x00\xDE");
+}
+
+#[test]
+fn save_keeps_ansi() {
+    if acp() != 1252 { return; }
+    assert_eq!(edit_and_save("ansi.txt", b"caf\xE9", "Z"), b"caf\xE9Z");
+}
+
+#[test]
+fn saving_a_shorter_text_truncates_the_file() {
+    let d = TempDir::new("shorter");
+    let p = d.file("s.txt", b"a long line of text");
+    let pad = Pad::open(&p);
+    pad.wait_visible();
+    pad.command(IDM_SELECTALL);
+    pad.type_text("short");
+    pad.command(IDM_SAVE);
+    assert_eq!(std::fs::read(&p).unwrap(), b"short");
+    pad.close_discarding();
+}
+
+// ---------------------------------------------------------------- closing
+
+#[test]
+fn close_with_changes_asks_and_cancel_keeps_running() {
+    let d = TempDir::new("close_cancel");
+    let p = d.file("c.txt", b"original");
+    let mut pad = Pad::open(&p);
+    pad.wait_visible();
+    pad.type_text("X");
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    let (h, msg) = pad.message_box();
+    assert!(msg.starts_with("Do you want to save changes to") && msg.contains("c.txt"), "{msg}");
+    pad.press(h, IDCANCEL);
+    wait_for("prompt to close", || (!pad.has_message_box()).then_some(()));
+    assert!(pad.alive() && pad.responsive());
+    assert_eq!(pad.text(), "Xoriginal");
+    pad.close_discarding();
+    assert_eq!(std::fs::read(&p).unwrap(), b"original", "Don't Save leaves the file alone");
+}
+
+#[test]
+fn close_with_changes_yes_saves() {
+    let d = TempDir::new("close_yes");
+    let p = d.file("y.txt", b"body");
+    let mut pad = Pad::open(&p);
+    pad.wait_visible();
+    pad.type_text("Q");
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    let (h, _) = pad.message_box();
+    pad.press(h, IDYES);
+    assert_eq!(pad.wait_exit(), 0);
+    assert_eq!(std::fs::read(&p).unwrap(), b"Qbody");
+}
+
+#[test]
+fn exit_without_changes_doesnt_ask() {
+    let mut pad = Pad::empty();
+    pad.wait_visible();
+    pad.command_async(IDM_EXIT);
+    assert_eq!(pad.wait_exit(), 0);
+}
+
+#[test]
+fn new_with_changes_asks_first() {
+    let pad = Pad::empty();
+    pad.wait_visible();
+    pad.type_text("draft");
+    pad.command_async(IDM_NEW);
+    let (h, msg) = pad.message_box();
+    assert!(msg.contains("Untitled"), "{msg}");
+    pad.press(h, IDNO);
+    wait_for("new document", || pad.text().is_empty().then_some(()));
+    assert!(!pad.modified());
+    pad.close_discarding();
+}
+
+// ---------------------------------------------------------------- editing
+
+#[test]
+fn undo_reverts_typing() {
+    let pad = Pad::empty();
+    pad.wait_visible();
+    pad.type_text("abc");
+    assert!(pad.can_undo());
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "");
+    pad.close_discarding();
+}
+
+#[test]
+fn ctrl_backspace_deletes_the_previous_word() {
+    let d = TempDir::new("ctrlbs");
+    let pad = Pad::open(&d.file("w.txt", b"hello big world"));
+    pad.wait_visible();
+    pad.caret_to_end();
+    pad.type_text("\u{7F}");
+    assert_eq!(pad.text(), "hello big ");
+    pad.type_text("\u{7F}");
+    assert_eq!(pad.text(), "hello ");
+    // A selection is just deleted.
+    pad.set_sel(0, 2);
+    pad.type_text("\u{7F}");
+    assert_eq!(pad.text(), "llo ");
+    pad.close_discarding();
+}
+
+#[test]
+fn time_date_inserts_text() {
+    let pad = Pad::empty();
+    pad.wait_visible();
+    pad.command(IDM_TIMEDATE);
+    let t = pad.text();
+    assert!(t.len() >= 8 && t.chars().any(|c| c.is_ascii_digit()), "{t:?}");
+    pad.close_discarding();
+}
+
+#[test]
+fn word_wrap_keeps_text_selection_and_unsaved_state() {
+    let d = TempDir::new("wrap");
+    let pad = Pad::open(&d.file("wrap.txt", b"abcdef\nghij"));
+    pad.wait_visible();
+    pad.type_text("Z");
+    pad.set_sel(2, 5);
+    let before = pad.edit();
+    assert!(style(before) & WS_HSCROLL != 0);
+    pad.command(IDM_WRAP);
+    let after = pad.edit();
+    assert!(style(after) & WS_HSCROLL == 0, "wrapped control has no horizontal scroll bar");
+    assert_eq!(pad.text(), "Zabcdef\nghij");
+    assert_eq!(pad.sel(), (2, 5));
+    assert!(pad.modified() && pad.title().starts_with('*'));
+    pad.command(IDM_WRAP);
+    assert_eq!(pad.text(), "Zabcdef\nghij");
+    // The LF mode survives the rebuild: Enter still inserts LF.
+    pad.caret_to_end();
+    pad.type_text("\r");
+    assert_eq!(pad.text(), "Zabcdef\nghij\n");
+    pad.close_discarding();
+}
+
+#[test]
+fn zoom_and_status_bar_commands() {
+    let pad = Pad::empty();
+    pad.wait_visible();
+    assert!(child_of_class(pad.hwnd, "msctls_statusbar32").is_some(), "status bar on by default");
+    pad.command(IDM_STATUSBAR);
+    assert!(child_of_class(pad.hwnd, "msctls_statusbar32").is_none());
+    pad.command(IDM_STATUSBAR);
+    assert!(child_of_class(pad.hwnd, "msctls_statusbar32").is_some());
+    for _ in 0..60 { pad.command(IDM_ZOOMIN); }
+    for _ in 0..60 { pad.command(IDM_ZOOMOUT); }
+    pad.command(IDM_ZOOMRESET);
+    assert!(pad.responsive());
+    pad.close_discarding();
+}
+
+// ---------------------------------------------------------------- find, replace, go to
+
+const FIND_EDIT: i32 = 0x480;
+const REPLACE_EDIT: i32 = 0x481;
+const REPLACE_ALL: i32 = 0x401;
+
+#[test]
+fn replace_all_is_case_insensitive_and_one_undo_step() {
+    let d = TempDir::new("replace");
+    let pad = Pad::open(&d.file("r.txt", b"cat Cat cAT dog"));
+    pad.wait_visible();
+    pad.set_sel(0, 3); // seeds the Find box, which enables the buttons
+    pad.command_async(IDM_REPLACE);
+    let dlg = pad.dialog("Replace");
+    assert_eq!(get_text(dlg_item(dlg, FIND_EDIT)), "cat", "seeded from the selection");
+    set_text(dlg_item(dlg, REPLACE_EDIT), "bird");
+    post(dlg_item(dlg, REPLACE_ALL), BM_CLICK, 0, 0);
+    wait_for("replace all", || (pad.text() == "bird bird bird dog").then_some(()));
+    pad.press(dlg, IDCANCEL);
+    wait_for("dialog closed", || pad.find_dialog("Replace").is_none().then_some(()));
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "cat Cat cAT dog", "Replace All undoes in one step");
+    pad.close_discarding();
+}
+
+#[test]
+fn find_next_previous_and_not_found() {
+    let d = TempDir::new("find");
+    let pad = Pad::open(&d.file("f.txt", b"ab xx ab xx ab"));
+    pad.wait_visible();
+    pad.set_sel(0, 2);
+    pad.command_async(IDM_FIND);
+    let dlg = pad.dialog("Find");
+    pad.press(dlg, IDCANCEL);
+    wait_for("find closed", || pad.find_dialog("Find").is_none().then_some(()));
+
+    pad.command(IDM_FINDNEXT);
+    assert_eq!(pad.sel(), (6, 8));
+    pad.command(IDM_FINDNEXT);
+    assert_eq!(pad.sel(), (12, 14));
+    pad.command(IDM_FINDPREV);
+    assert_eq!(pad.sel(), (6, 8));
+
+    pad.set_sel(12, 14);
+    pad.command_async(IDM_FINDNEXT);
+    let (h, msg) = pad.message_box();
+    assert_eq!(msg, "Cannot find \"ab\"");
+    pad.press(h, IDCANCEL); // an MB_OK box's button has id IDCANCEL
+    wait_for("message closed", || (!pad.has_message_box()).then_some(()));
+    assert_eq!(pad.sel(), (12, 14), "selection unchanged when nothing is found");
+    pad.close_discarding();
+}
+
+#[test]
+fn go_to_line() {
+    let d = TempDir::new("goto");
+    let pad = Pad::open(&d.file("g.txt", b"l1\r\nl2\nl3"));
+    pad.wait_visible();
+    pad.command_async(IDM_GOTO);
+    let dlg = pad.dialog("Go To Line");
+    assert_eq!(get_text(dlg_item(dlg, 100)), "1", "starts at the current line");
+    set_text(dlg_item(dlg, 100), "3");
+    pad.press(dlg, IDOK);
+    wait_for("go to", || (pad.sel() == (7, 7)).then_some(()));
+
+    // Out of range: complains and stays open.
+    pad.command_async(IDM_GOTO);
+    let dlg = pad.dialog("Go To Line");
+    set_text(dlg_item(dlg, 100), "99");
+    pad.press(dlg, IDOK);
+    let warn = pad.dialog("Notepad - Goto Line");
+    pad.press(warn, IDCANCEL);
+    wait_for("warning closed", || pad.find_dialog("Notepad - Goto Line").is_none().then_some(()));
+    let dlg = pad.dialog("Go To Line");
+    pad.press(dlg, IDCANCEL);
+    wait_for("go to closed", || pad.find_dialog("Go To Line").is_none().then_some(()));
+    assert_eq!(pad.sel(), (7, 7));
+    pad.close_discarding();
+}
+
+// ---------------------------------------------------------------- settings
+
+#[test]
+fn settings_persist_between_runs() {
+    let key = new_key();
+    let pad = Pad::launch_with_key("", Some(&key));
+    pad.wait_visible();
+    pad.command(IDM_WRAP);
+    pad.command(IDM_STATUSBAR);
+    pad.close_discarding();
+    assert_eq!(reg_query(&key, "fWrap"), Some(1));
+    assert_eq!(reg_query(&key, "StatusBar"), Some(0));
+
+    let pad = Pad::launch_with_key("", Some(&key));
+    pad.wait_visible();
+    assert!(style(pad.edit()) & WS_HSCROLL == 0, "word wrap restored");
+    assert!(child_of_class(pad.hwnd, "msctls_statusbar32").is_none(), "status bar stays hidden");
+    pad.close_discarding();
+    reg_delete(&key);
+}
+
+#[test]
+fn junk_settings_are_survivable() {
+    let key = new_key();
+    // A window position on a monitor that doesn't exist, and nonsense values.
+    for (name, v) in [("iWindowPosX", 30000), ("iWindowPosY", 30000), ("iWindowPosDX", 800), ("iWindowPosDY", 600),
+                      ("iPointSize", u32::MAX), ("lfWeight", 123_456), ("iMarginLeft", i32::MAX as u32),
+                      ("iMarginTop", u32::MAX), ("fWrap", 7)] {
+        reg_set_dword(&key, name, v);
+    }
+    let pad = Pad::launch_with_key("", Some(&key));
+    pad.wait_visible();
+    assert!(pad.on_a_monitor(), "window was moved onto a monitor: {:?}", pad.rect());
+    assert!(pad.responsive());
+    pad.type_text("still works");
+    assert_eq!(pad.text(), "still works");
+    pad.close_discarding();
+    reg_delete(&key);
+}

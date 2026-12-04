@@ -1,7 +1,14 @@
-# Build and unit-test on every push to main and every pull request.
+# Build and test on every push to main and every pull request.
 #
 # Matches the local toolchain (CLAUDE.md §3): stable Rust, x86_64-pc-windows-gnu,
 # no MSVC. Docs-only changes are skipped.
+#
+# Test layers (CLAUDE.md §6):
+#   unit + fuzz  src/tests/   pure logic, encodings, settings; randomised properties
+#   end-to-end   tests/gui.rs drives the real exe with window messages
+#   monkey       tests/monkey.rs random keystrokes and commands against the exe
+# Everything runs twice: debug (overflow checks on) and release (what ships).
+# fuzz.yml runs much longer randomised campaigns nightly.
 name: CI
 
 on:
@@ -22,11 +29,14 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   TOOLCHAIN: stable-x86_64-pc-windows-gnu
+  RUSTFLAGS: -D warnings
+  RUST_BACKTRACE: 1
 
 jobs:
   test:
     name: Build and test (windows-gnu)
     runs-on: windows-latest
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
@@ -39,8 +49,19 @@ jobs:
           rustup override set $env:TOOLCHAIN
           rustc --version --verbose
 
-      - name: Unit tests
-        run: cargo test --locked
+      - name: Unit and fuzz tests (debug, overflow checks)
+        run: cargo test --locked --bin n7e_pad
+
+      - name: End-to-end tests (debug build of the exe)
+        run: cargo test --locked --test gui --test monkey
+
+      - name: All tests (release build)
+        # The seed is random here so every run explores new inputs; it is
+        # printed with any failure for replay (N7E_FUZZ_SEED=<seed>).
+        env:
+          N7E_FUZZ_SEED: random
+          N7E_FUZZ_ITERS: '50000'
+        run: cargo test --release --locked
 
       - name: Release build
         run: cargo build --release --locked
@@ -55,6 +76,10 @@ jobs:
           $bad = [regex]::Matches($text, '(?i)(comdlg32|shell32)\.dll') | ForEach-Object Value
           if ($bad) { Write-Error "Static import found: $($bad -join ', ')"; exit 1 }
           "{0:N0} bytes, no static comdlg32/shell32 import" -f (Get-Item $exe).Length
+
+      - name: Startup time
+        # Informational: the runner's timings are noisy, so this never fails.
+        run: ./tools/bench.ps1 -Exe target/release/n7e_pad.exe -Runs 15
 
       - name: Upload build
         uses: actions/upload-artifact@v4

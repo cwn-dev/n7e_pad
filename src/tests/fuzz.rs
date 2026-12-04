@@ -1,0 +1,346 @@
+//! Randomised property tests ("fuzzing" without external crates).
+//!
+//! Coverage-guided fuzzers (cargo-fuzz / libFuzzer) need nightly Rust, the
+//! MSVC toolchain and external crates, none of which this project uses, so
+//! these tests generate structured random input instead and check
+//! properties that must always hold: no panics, round trips, and agreement
+//! with simple reference implementations.
+//!
+//! `N7E_FUZZ_ITERS` sets the number of cases per property (default 10000).
+//! `N7E_FUZZ_SEED` sets the seed: a number (decimal or 0x-hex) or `random`.
+//! Each test prints its seed, which cargo shows when a test fails; rerun with
+//! that seed to reproduce.
+
+use super::Rng;
+use crate::logic::*;
+use crate::settings::Settings;
+use crate::text::{self, Encoding};
+
+fn iters() -> usize {
+    std::env::var("N7E_FUZZ_ITERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000)
+}
+
+fn rng(test: &str) -> Rng {
+    let v = std::env::var("N7E_FUZZ_SEED").unwrap_or_default();
+    let v = v.trim();
+    let base = if v.eq_ignore_ascii_case("random") {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64
+    } else if let Some(h) = v.strip_prefix("0x") {
+        u64::from_str_radix(h, 16).expect("N7E_FUZZ_SEED")
+    } else if !v.is_empty() {
+        v.parse().expect("N7E_FUZZ_SEED")
+    } else {
+        0x6E37_655F_7061_6421
+    };
+    // Give each test its own stream so they don't all see the same inputs.
+    let seed = test.bytes().fold(base, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3));
+    println!("{test}: N7E_FUZZ_SEED={base:#x} iterations={}", iters());
+    Rng::new(seed)
+}
+
+// ---------------------------------------------------------------- generators
+
+/// Characters chosen to hit the interesting cases: line breaks, tabs, NUL,
+/// case pairs, non-ASCII, BOM, noncharacters and both halves of surrogates.
+const UNITS: &[u16] = &[
+    b'a' as u16, b'b' as u16, b'A' as u16, b'B' as u16, b' ' as u16, b'\t' as u16, b'\r' as u16, b'\n' as u16,
+    b'_' as u16, b'.' as u16, b'"' as u16, b'/' as u16, b'p' as u16, b'P' as u16, b'0' as u16,
+    0, 0xE9, 0xC9, 0x3A3, 0x3C3, 0x4E2D, 0xFEFF, 0xFFFE, 0xFFFF, 0xD83D, 0xDE00,
+];
+
+fn units(r: &mut Rng, max: usize) -> Vec<u16> {
+    let n = r.below(max + 1);
+    (0..n).map(|_| if r.chance(8) { r.next() as u16 } else { r.pick(UNITS) }).collect()
+}
+
+/// Well-formed UTF-16 (pairs kept together), no NUL.
+fn valid_text(r: &mut Rng, max: usize) -> Vec<u16> {
+    let n = r.below(max + 1);
+    let mut s = String::new();
+    for _ in 0..n {
+        let c = match r.below(6) {
+            0 => r.pick(&['\r', '\n', '\t', ' ']),
+            1 => char::from_u32(0x20 + r.below(0x5F) as u32).unwrap(),
+            2 => r.pick(&['é', 'Σ', 'σ', 'ß', '中', '\u{FEFF}', '😀', '\u{10FFFF}']),
+            _ => loop {
+                if let Some(c) = char::from_u32(1 + r.below(0x10FFFF) as u32) { break c; }
+            },
+        };
+        s.push(c);
+    }
+    s.encode_utf16().collect()
+}
+
+fn bytes(r: &mut Rng, max: usize) -> Vec<u8> {
+    let n = r.below(max + 1);
+    let mut v: Vec<u8> = (0..n).map(|_| match r.below(4) {
+        0 => r.next() as u8,
+        1 => 0,
+        _ => { let pool = b"ab \r\n\xEF\xBB\xBF\xFF\xFE\xC3\xA9"; pool[r.below(pool.len())] }
+    }).collect();
+    // Sometimes start with a BOM.
+    if r.chance(4) {
+        let boms: [&[u8]; 3] = [b"\xEF\xBB\xBF", b"\xFF\xFE", b"\xFE\xFF"];
+        let mut b = r.pick(&boms).to_vec();
+        b.extend(v);
+        v = b;
+    }
+    v
+}
+
+// ---------------------------------------------------------------- reference implementations
+
+fn ref_find(t: &[u16], p: &[u16], from: usize, down: bool, fold: Option<&[u16]>) -> Option<usize> {
+    if p.is_empty() || p.len() > t.len() { return None; }
+    let eq = |a: u16, b: u16| match fold { Some(f) => f[a as usize] == f[b as usize], None => a == b };
+    let at = |i: usize| t[i..i + p.len()].iter().zip(p).all(|(&a, &b)| eq(a, b));
+    let last = t.len() - p.len();
+    if down { (from..=last).find(|&i| at(i)) } else { (0..=last).rev().find(|&i| i < from && at(i)) }
+}
+
+fn ref_replace_all(t: &[u16], p: &[u16], r: &[u16], fold: Option<&[u16]>) -> Option<(Vec<u16>, usize)> {
+    if p.is_empty() { return None; }
+    let (mut out, mut i, mut n) = (Vec::new(), 0, 0);
+    while i < t.len() {
+        if ref_find(t, p, i, true, fold) == Some(i) {
+            out.extend_from_slice(r);
+            i += p.len();
+            n += 1;
+        } else {
+            out.push(t[i]);
+            i += 1;
+        }
+    }
+    if n == 0 { None } else { Some((out, n)) }
+}
+
+// ---------------------------------------------------------------- properties
+
+#[test]
+fn fuzz_find_matches_reference() {
+    let mut r = rng("find");
+    let fold = fold_table();
+    for i in 0..iters() {
+        // A small alphabet makes matches common.
+        let alpha = [b'a' as u16, b'A' as u16, b'b' as u16, 0xE9, 0xC9, b'\n' as u16];
+        let t: Vec<u16> = (0..r.below(40)).map(|_| r.pick(&alpha)).collect();
+        let p: Vec<u16> = (0..r.below(4)).map(|_| r.pick(&alpha)).collect();
+        let from = r.below(t.len() + 3);
+        let down = r.chance(2);
+        let f = if r.chance(2) { Some(fold) } else { None };
+        let got = find_in(&t, &p, from, down, f);
+        assert_eq!(got, ref_find(&t, &p, from, down, f), "case {i}: t={t:?} p={p:?} from={from} down={down} ci={}", f.is_some());
+        if let Some(j) = got {
+            assert!(matches_at(&t, j, &p, f));
+            assert!(if down { j >= from } else { j < from });
+        }
+    }
+}
+
+#[test]
+fn fuzz_replace_all_matches_reference() {
+    let mut r = rng("replace_all");
+    let fold = fold_table();
+    for i in 0..iters() {
+        let alpha = [b'a' as u16, b'A' as u16, b'b' as u16, b'\r' as u16, b'\n' as u16];
+        let t: Vec<u16> = (0..r.below(40)).map(|_| r.pick(&alpha)).collect();
+        let p: Vec<u16> = (0..r.below(4)).map(|_| r.pick(&alpha)).collect();
+        let rep: Vec<u16> = (0..r.below(4)).map(|_| r.pick(&alpha)).collect();
+        let f = if r.chance(2) { Some(fold) } else { None };
+        let got = replace_all(&t, &p, &rep, f);
+        assert_eq!(got, ref_replace_all(&t, &p, &rep, f), "case {i}: t={t:?} p={p:?} r={rep:?}");
+        if let Some((out, n)) = got {
+            assert_eq!(out.len() as isize, t.len() as isize + n as isize * (rep.len() as isize - p.len() as isize));
+        }
+    }
+}
+
+#[test]
+fn fuzz_prev_word_start() {
+    let mut r = rng("prev_word");
+    for i in 0..iters() {
+        let t = units(&mut r, 30);
+        let caret = r.below(t.len() + 3);
+        let s = prev_word_start(&t, caret);
+        let c = caret.min(t.len());
+        assert!(s <= c, "case {i}: went forward");
+        if c > 0 { assert!(s < c, "case {i}: no progress in {t:?} at {caret}"); }
+        // It deletes at most one line break, and only as the whole deletion.
+        let cut = &t[s..c];
+        let breaks = cut.iter().filter(|&&u| u == b'\r' as u16 || u == b'\n' as u16).count();
+        if breaks > 0 {
+            assert!(cut == [b'\r' as u16, b'\n' as u16] || cut.len() == 1, "case {i}: deleted {cut:?}");
+        }
+    }
+}
+
+#[test]
+fn fuzz_split_cmdline() {
+    let mut r = rng("cmdline");
+    for i in 0..iters() {
+        let raw = units(&mut r, 40);
+        let (_, path) = split_cmdline(&raw);
+        if let Some(p) = &path {
+            assert!(!p.is_empty(), "case {i}");
+            assert!(!p.contains(&(b'"' as u16)), "case {i}: quotes left in {p:?}");
+            assert!(!p.contains(&0), "case {i}");
+            let last = *p.last().unwrap();
+            assert!(last != b' ' as u16 && last != b'\t' as u16, "case {i}: trailing blank");
+        }
+
+        // Round trip: any name without quotes, NUL or edge blanks survives being quoted.
+        let name: Vec<u16> = units(&mut r, 20).into_iter().filter(|&c| c != b'"' as u16 && c != 0).collect();
+        let trimmed: Vec<u16> = {
+            let is_blank = |c: &u16| *c == b' ' as u16 || *c == b'\t' as u16;
+            let start = name.iter().position(|c| !is_blank(c)).unwrap_or(name.len());
+            let end = name.iter().rposition(|c| !is_blank(c)).map(|e| e + 1).unwrap_or(start);
+            name[start..end].to_vec()
+        };
+        let mut line: Vec<u16> = "\"C:\\Program Files\\n7e_pad.exe\" ".encode_utf16().collect();
+        let print = r.chance(3);
+        if print { line.extend("/p ".encode_utf16()); }
+        line.push(b'"' as u16);
+        line.extend(&trimmed);
+        line.push(b'"' as u16);
+        let (p, path) = split_cmdline(&line);
+        assert_eq!(p, print, "case {i}");
+        assert_eq!(path, if trimmed.is_empty() { None } else { Some(trimmed.clone()) }, "case {i}: {line:?}");
+    }
+}
+
+#[test]
+fn fuzz_detect_and_decode_never_misbehave() {
+    let mut r = rng("decode");
+    let encs = [Encoding::Ansi, Encoding::Utf16Le, Encoding::Utf16Be, Encoding::Utf8, Encoding::Utf8Bom];
+    for i in 0..iters() {
+        let b = bytes(&mut r, 300);
+        let detected = text::detect(&b);
+        for enc in encs.iter().copied().chain(Some(detected)) {
+            let v = text::decode(&b, enc);
+            assert_eq!(v.last(), Some(&0), "case {i}: {enc:?} not terminated");
+            assert!(!v[..v.len() - 1].contains(&0), "case {i}: {enc:?} left an interior NUL, which truncates the edit control");
+        }
+        // BOM detection is exact.
+        match detected {
+            Encoding::Utf8Bom => assert!(b.starts_with(b"\xEF\xBB\xBF")),
+            Encoding::Utf16Be => assert!(b.starts_with(b"\xFE\xFF")),
+            Encoding::Utf8 => assert!(core::str::from_utf8(&b).is_ok(), "case {i}: claimed UTF-8"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn fuzz_unicode_round_trips() {
+    let mut r = rng("round_trip");
+    for i in 0..iters() {
+        // UTF-16 keeps every code unit, even lone surrogates (but not NUL,
+        // which the edit control can't hold).
+        let raw: Vec<u16> = units(&mut r, 60).into_iter().filter(|&c| c != 0).collect();
+        for enc in [Encoding::Utf16Le, Encoding::Utf16Be] {
+            let (b, lost) = text::encode(&raw, enc).unwrap();
+            assert!(!lost);
+            assert_eq!(text::detect(&b), enc, "case {i}: BOM detected");
+            let back = text::decode(&b, enc);
+            assert_eq!(&back[..back.len() - 1], &raw[..], "case {i}: {enc:?}");
+        }
+
+        // UTF-8 keeps every valid string.
+        let t = valid_text(&mut r, 60);
+        for enc in [Encoding::Utf8, Encoding::Utf8Bom] {
+            let (b, lost) = text::encode(&t, enc).unwrap();
+            assert!(!lost);
+            let d = text::detect(&b);
+            let back = text::decode(&b, d);
+            let back = &back[..back.len() - 1];
+            if enc == Encoding::Utf8 && t.first() == Some(&0xFEFF) {
+                // Text that starts with U+FEFF, saved without a BOM, reads back as a BOM.
+                assert_eq!((d, back), (Encoding::Utf8Bom, &t[1..]), "case {i}");
+            } else {
+                assert_eq!(d, enc, "case {i}: {t:?}");
+                assert_eq!(back, &t[..], "case {i}: {enc:?}");
+            }
+        }
+
+        // ANSI keeps ASCII exactly.
+        let ascii: Vec<u16> = (0..r.below(60)).map(|_| 1 + r.below(127) as u16).collect();
+        let (b, lost) = text::encode(&ascii, Encoding::Ansi).unwrap();
+        assert!(!lost);
+        let back = text::decode(&b, Encoding::Ansi);
+        assert_eq!(&back[..back.len() - 1], &ascii[..], "case {i}");
+    }
+}
+
+#[test]
+fn fuzz_print_helpers() {
+    let mut r = rng("print");
+    for i in 0..iters() {
+        let t = units(&mut r, 60);
+        let lines = print_lines(&t);
+        let mut breaks = 0;
+        let mut k = 0;
+        while k < t.len() {
+            if t[k] == b'\r' as u16 && t.get(k + 1) == Some(&(b'\n' as u16)) { breaks += 1; k += 2; continue; }
+            if t[k] == b'\r' as u16 || t[k] == b'\n' as u16 { breaks += 1; }
+            k += 1;
+        }
+        assert_eq!(lines.len(), breaks + 1, "case {i}");
+        for l in &lines {
+            assert!(!l.iter().any(|&c| c == b'\r' as u16 || c == b'\n' as u16 || c == b'\t' as u16), "case {i}");
+        }
+        // Wrapping always consumes the whole line in at least one step per call.
+        for l in &lines {
+            let mut rest: &[u16] = l;
+            let mut steps = 0;
+            while !rest.is_empty() {
+                let n = wrap_len(rest, r.below(12));
+                assert!((1..=rest.len()).contains(&n), "case {i}");
+                rest = &rest[n..];
+                steps += 1;
+                assert!(steps <= l.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn fuzz_zoom_and_url() {
+    let mut r = rng("zoom_url");
+    for i in 0..iters() {
+        let z = if r.chance(4) { r.next() as u32 } else { r.below(600) as u32 };
+        let up = zoom_in(z);
+        let down = zoom_out(z);
+        assert!((ZOOM_MIN..=ZOOM_MAX).contains(&up) && (ZOOM_MIN..=ZOOM_MAX).contains(&down), "case {i}: {z}");
+        if (ZOOM_MIN..ZOOM_MAX).contains(&z) { assert!(up > z, "case {i}: zoom in from {z}"); }
+        if (ZOOM_MIN + 1..=ZOOM_MAX).contains(&z) { assert!(down < z, "case {i}: zoom out from {z}"); }
+
+        let s = String::from_utf16_lossy(&units(&mut r, 30));
+        let q = url_query(&s);
+        assert!(q.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~+%".contains(&b)), "case {i}: {q}");
+    }
+}
+
+#[test]
+fn fuzz_settings_sanitize() {
+    let mut r = rng("settings");
+    for i in 0..iters() {
+        let mut s = Settings::default();
+        let mut any = || if r.chance(3) { r.next() as i32 } else { r.below(3000) as i32 - 1000 };
+        s.point10 = any(); s.weight = any();
+        s.x = any(); s.y = any(); s.w = any(); s.h = any();
+        s.margins.left = any(); s.margins.top = any(); s.margins.right = any(); s.margins.bottom = any();
+        s.italic = r.next() as u8;
+        for c in s.face.iter_mut() { *c = if r.chance(5) { 0 } else { r.next() as u16 }; }
+        s.sanitize();
+        assert!((10..=7200).contains(&s.point10), "case {i}");
+        assert!((0..=1000).contains(&s.weight), "case {i}");
+        assert!(s.italic <= 1 && s.face[31] == 0 && s.face[0] != 0, "case {i}");
+        let m = s.margins;
+        for v in [m.left, m.top, m.right, m.bottom] { assert!((0..=20_000).contains(&v), "case {i}"); }
+        // The print maths (margin * dpi / 1000) can't overflow at any real DPI.
+        assert!(m.left.checked_mul(9600).is_some());
+        if s.x != crate::ffi::CW_USEDEFAULT {
+            assert!(s.w > 0 && s.h > 0 && s.x.checked_add(s.w).is_some() && s.y.checked_add(s.h).is_some(), "case {i}");
+        }
+    }
+}
