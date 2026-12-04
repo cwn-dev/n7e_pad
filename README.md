@@ -12,6 +12,8 @@ A Rust version of Windows 10 Notepad (`C:\Windows\System32\notepad.exe`, 10.0.19
 | `src/settings.rs` | Saved preferences (`HKCU\Software\NotepadRs`) |
 | `src/ffi.rs` | Hand-written Win32 bindings |
 | `build.rs` | Embeds the app manifest (visual styles, Per-Monitor v2 DPI) without `rc.exe` |
+| `tools/` | Benchmark, screenshot and UI Automation test scripts, plus the Ghidra export script |
+| `CLAUDE.md` | Handover notes for future AI-assisted development: decisions, traps, how to test |
 
 The Rust code is a new implementation. It was written from what a Ghidra 12.2 decompilation showed about how Notepad works, not translated line by line. The decompiled C itself is not in this repository.
 
