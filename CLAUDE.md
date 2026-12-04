@@ -1,0 +1,139 @@
+# CLAUDE.md — handover notes for notepad-rs
+
+This file tells future Claude sessions how to work on this project: what it is, how to build and test it, why it was built this way, and what's left to do. Read it before changing anything.
+
+## 1. What this is
+
+**notepad-rs** is a Rust rewrite of Windows 10 Notepad: `C:\Windows\System32\notepad.exe`, version 10.0.19041, from Windows 10 IoT Enterprise LTSC 2021. It is a native Win32 GUI app with no external crates.
+
+The owner's requirements, in priority order:
+1. Behave like the original Notepad: same menus, shortcuts and file handling.
+2. **Stay fast, especially at startup.** This is an explicit requirement. Don't add anything that slows startup without measuring it (§6).
+
+The Forgejo repo is `craig/n7e_pad` (§8). The crate is still called `notepad-rs`; nobody has asked for it to be renamed.
+
+## 2. How it was produced (and the rule that follows from it)
+
+1. Ghidra 12.2, run headless, decompiled the original binary. Ghidra lives at `C:\Users\Craig\Desktop\ghidra_12.2_PUBLIC`; the export script is `tools/ExportDecomp.java`. That produced C for all 457 functions, plus the imports and strings.
+2. `tools/dumpres.ps1` dumped the original's string table, menu tree and command ids.
+3. The Rust code was then **written fresh** from those findings. It was **not** translated from the decompiled C.
+
+**Rule:** don't translate decompiled Microsoft code line by line into this repo, and never commit the decompiled output. A local `analysis/` folder may exist and is gitignored. Use decompiled code only to learn *how* something works, then write it yourself. The user accepted this approach.
+
+To re-run the analysis, use `analyzeHeadless.bat <projdir> np -import notepad.exe -scriptPath tools -postScript ExportDecomp.java <outdir>`. It takes a few minutes.
+
+### What the decompiled code showed (and the Rust code copies)
+| Finding | Where it lives in the Rust code |
+|---|---|
+| The text area is a stock `"Edit"` control, child id `0xF`, with no extended window style | `create_edit()` in `main.rs` |
+| `EM_SETEXTENDEDSTYLE` (0x150A) is called with `ES_EX_ALLOWEOL_ALL` (3), `ES_EX_CONVERT_EOL_ON_PASTE` (4) and `ES_EX_ZOOMABLE` (0x10). It is also called with flag `8`, whose meaning is unknown; it isn't copied | `create_edit()` |
+| Zoom uses the edit control's own `EM_GETZOOM`/`EM_SETZOOM` (0x4E0/0x4E1) messages, not font scaling | `zoom_percent()`, `set_zoom()` |
+| Line endings use `EM_SETENDOFLINE`/`EM_GETENDOFLINE` (0x150C/0x150D). The control keeps LF and CR natively, so **nothing is converted on load or save** | `set_document()` |
+| Status-bar Ln/Col is driven by `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)` on the caret, scoped to the process | `caret_event()`, `show_status()` |
+| Encoding is detected in this order: UTF-8 BOM, then FF FE, then FE FF, then `IsTextUnicode` (ignored for files under 100 bytes that only pass its statistics test), then strict UTF-8, then ANSI. See `FUN_140008074` in the decompilation | `text::detect()` |
+| Message loop order: accelerators, then `IsDialogMessage` for the Find dialog, then a second accelerator table, then translate and dispatch | `main()` loop. It uses one table. |
+| The command line is the whole remainder as one path with quotes stripped; `/p` means print | `parse_cmdline()` |
+| Command ids are listed below | `IDM_*` constants, which match the original exactly |
+
+Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, New Window 8, Undo 16, Find 21, Find Next 22, Replace 23, Go To 24, Select All 25, Time/Date 26, Status Bar 27, Search with Bing 28, Find Previous 29, Word Wrap 32, Font 33, Zoom In 34, Zoom Out 35, Restore Zoom 36, Help 64, About 65, Cut 768, Copy 769, Paste 770, Delete 771.
+
+## 3. Build environment (has several traps)
+
+- **Toolchain:** `stable-x86_64-pc-windows-gnu`, installed with rustup in `%USERPROFILE%\.cargo`. There is **no Visual Studio or MSVC on this machine**; the GNU toolchain was chosen so that none is needed. `cargo` may not be on PATH in a fresh shell, so prepend `$env:USERPROFILE\.cargo\bin`.
+- **MAX_PATH:** the project may sit in a very deep folder (the Claude scratch workspace), and build scripts then fail with "The system cannot find the path specified (os error 3)". Always set a short target directory:
+  ```powershell
+  $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+  $env:CARGO_TARGET_DIR = "$env:TEMP\notepad-rs-target"
+  cargo build --release
+  ```
+- **Don't use `#[link(kind = "raw-dylib")]`.** On the GNU target it needs `dlltool`, which needs an assembler (`as`), and the toolchain doesn't ship one. We link normally against the MinGW import libraries bundled in `lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained/`. Those cover kernel32, user32, gdi32, comctl32, comdlg32, shell32, advapi32, ole32, winspool and others. If you need a DLL that isn't covered, load it lazily (see below).
+- **No `windres` or `rc.exe`.** `build.rs` writes a COFF object with a `.rsrc` section by hand. It currently contains only the manifest (RT_MANIFEST id 1): Common Controls v6, PerMonitorV2 DPI, longPathAware and the Win10 supportedOS. To add more resources (an icon, version info), extend the resource directory tree in `build.rs`. Each data entry needs an `IMAGE_REL_AMD64_ADDR32NB` relocation. There is no icon yet; the window uses `IDI_APPLICATION`. Don't take Microsoft's icon.
+- **PowerShell 5.1 quirks:**
+  - Piping a here-string into a native exe doesn't work, so use `git commit -F <file>`.
+  - An empty string argument needs `'""'`.
+  - `2>&1` wraps stderr lines in error records, so pipe through `% { "$_" }`.
+
+## 4. Code map
+
+| File | Responsibility |
+|---|---|
+| `src/main.rs` | `App` state (one global), window procedure, menus and accelerators, commands, find/replace, Go To dialog (in-memory `DLGTEMPLATE`), status bar, word wrap, file open/save flow, command line |
+| `src/text.rs` | `read_file`, `detect`, `decode`, `encode`, `write_file`. `Encoding` enum: Ansi, Utf16Le, Utf16Be, Utf8, Utf8Bom |
+| `src/print.rs` | `page_setup()`, `print(interactive)`: wraps lines with `GetTextExtentExPointW`, expands tabs to 8, header is the file name and footer is "Page N" |
+| `src/settings.rs` | Preferences in `HKCU\Software\NotepadRs`: font, wrap, status bar, window position, margins (in thousandths of an inch) |
+| `src/ffi.rs` | Hand-written Win32 types, functions and constants; the `wz!("…")` macro (compile-time UTF-16 string stored in a static); the `lazy_fn!` macro |
+| `build.rs` | Manifest resource object (see §3) |
+| `tools/` | Benchmark, screenshot, UI Automation and Ghidra helper scripts (§6) |
+
+### Conventions and invariants
+- **Global state:** `app()` returns `&'static mut App` from an `UnsafeCell` static. The UI is single-threaded, so that is sound in practice. Re-entrancy through `SendMessage` is real, so **don't hold an `app()` borrow across a call that can re-enter the window procedure** if you can avoid it: call `app()` again afterwards.
+- **Wide strings:** use `wz!("literal")` for constants; it is evaluated at compile time with no allocation. Use `wide(&str)` for strings built at runtime.
+- **Reading the text:** `with_text(|&[u16]| …)` borrows the edit control's buffer directly through `EM_GETHANDLE` and `LocalLock`, without copying. Don't send messages that change the text inside that closure.
+- **Selection:** use `get_sel()`, which passes pointers to `EM_GETSEL`. The packed return value of `EM_GETSEL` truncates at 65535.
+- **Undo:** text changes go through `EM_REPLACESEL(TRUE, …)` so they can be undone. Replace All builds the new text once and does a single `EM_REPLACESEL`, giving one undo step and avoiding O(n²) work.
+- **Line numbers:** use the `EM_FILELINE*` messages, which count physical lines even when word wrap is on. Use `EM_GETCARETINDEX` for the caret; selection start and end can't tell you which end the caret is at.
+- **Word wrap** recreates the edit control, because wrapping depends on its window styles. `toggle_wrap()` carries over the text, selection, modified flag, zoom and EOL mode. **Undo history is lost**, as in the original. Any new state stored on the control must also be carried over there.
+- **Saving** opens the file with `OPEN_ALWAYS`, writes it and calls `SetEndOfFile`. This writes in place and keeps the file's ACLs, attributes and hard links. Don't switch to write-temp-then-rename without thinking about that.
+- **Unsaved-changes flag:** the edit control's `EM_GETMODIFY` is the single source of truth. The title bar shows `*` when modified; `App.title_dirty` only avoids redundant `SetWindowText` calls.
+
+## 5. Startup-performance decisions (don't regress these)
+
+1. **No crates.** Release profile: `lto = true`, `codegen-units = 1`, `panic = "abort"`, `opt-level = 3`, `strip = true`. The binary is about 390 KB, mostly Rust's `std` formatting.
+2. **Only core DLLs are imported at load time:** KERNEL32, USER32, GDI32, COMCTL32, ADVAPI32, plus what `std` brings in (msvcrt, ntdll). **comdlg32 and shell32 load lazily** through `lazy_fn!`. It calls `LoadLibraryExW(…, LOAD_LIBRARY_SEARCH_SYSTEM32)` and caches the `GetProcAddress` result in an `AtomicUsize`. Check after any change with `tools/` or a strings scan of the exe: comdlg32 and shell32 should appear only as UTF-16 strings, not as ASCII import entries.
+3. **`WS_EX_ACCEPTFILES` replaces `DragAcceptFiles`**, which would load shell32 at startup. `DragQueryFileW` is lazy.
+4. **The status bar is created lazily**, along with `InitCommonControlsEx` and the caret WinEvent hook, and only when it's visible. The hook is removed when the status bar is hidden.
+5. **The case-folding table for Find** (64K `u16`, built with `CharLowerBuffW`) is built on the first case-insensitive search, not at startup.
+6. **Loading a file** takes one `ReadFile` into a buffer of the right size, one `MultiByteToWideChar` and one `WM_SETTEXT`, with no line-ending conversion. Pure-ASCII and UTF-8 files go through `str::from_utf8` validation. `IsTextUnicode` is skipped unless the first 4 KB contains a NUL byte.
+
+**Baseline** (`tools/bench.ps1`, launch until `WaitForInputIdle` and the main window exists; the times include about 50 ms of `Start-Process` overhead):
+
+| | system notepad.exe | notepad-rs |
+|---|---|---|
+| Empty window | 82 ms median | 77 ms median |
+| 22 MB file (400k lines) | 279 ms | 209 ms |
+
+Re-run this after any change that touches startup or loading. Adding a crate, a COM call or a new static import at startup needs a measurement to justify it.
+
+## 6. Testing
+
+There are no automated unit tests yet. That's a reasonable next step: `text::detect`, `decode`/`encode` round-trips and `find_in` are pure functions and easy to test. Current manual and scripted checks, all in `tools/`:
+
+- `bench.ps1 -Exe <exe> [-File <path>] [-Runs N]` measures startup time and prints the window title.
+- `snap.ps1 -Exe <exe> -File <path> -Out <png> [-Keys "<SendKeys>"]` launches the app, sends keystrokes and saves a PNG of the window. Read the PNG to check the UI visually. Example keys: `"^{END}"`, `"^{ADD}"` (zoom in), `"^s"` (save). It kills the process afterwards. **Computer-use tools can't target this exe**, because it isn't a Start-menu app, so use this script.
+- `uia.ps1` dumps the UI Automation tree; the edit control's text shows up as the Pane name. The status-bar parts are *not* exposed to UI Automation, so use `snap.ps1` for those.
+- Save round-trip check: copy a fixture, open it with `snap.ps1` using keys such as `"^{END}x{ENTER}^s"`, then hex-dump the file. Confirmed so far: LF files stay LF, including new lines typed with Enter; UTF-16 LE keeps its BOM and CRLF.
+
+The fixtures used so far are generated on the fly: UTF-8 with LF and non-ASCII text, UTF-16 LE with BOM, ANSI (`caf\xE9`), and a 22 MB CRLF file.
+
+**Never tested by hand:** Print, Page Setup, Find/Replace dialogs, Font dialog, Go To, Ctrl+Backspace, drag-and-drop, `/p`, the prompt to create a missing file, and moving the window to a monitor with a different DPI.
+
+## 7. Known gaps and future work
+
+Highest value first:
+1. **Encoding picker in Open/Save As.** The user deferred this explicitly; it's noted in the README. Options are an `OFN_ENABLEHOOK | OFN_ENABLETEMPLATEHANDLE` child dialog built in memory, or `IFileDialogCustomize` (COM, loaded only when the dialog opens). Wire the choice into `text::encode` on save and use it in place of `detect` on open.
+2. Unit tests for `text.rs` and `find_in` (see §6).
+3. Find: no wrap-around or whole-word option (the standard dialog hides whole-word). The original has strings for "Found next from the top/bottom".
+4. Page Setup: no custom header or footer fields. The original supports `&f &p &d &t &l &c &r` codes.
+5. The title bar shows the extension (`big.txt`); the original follows Explorer's "hide known extensions" setting. Don't fix this by loading shell32 at startup (it breaks §5); `SHGetFileInfo` is shell32.
+6. No app icon (see §3), no Send Feedback item, and the About box is a plain `MessageBox`.
+7. Possible speed-up: the Find case-insensitive search is a naive O(n·m) scan with a fast first-character check, which is fine for normal files.
+
+## 8. Git and publishing workflow
+
+- **Remote:** `ssh://git@git.sv1.uk/craig/n7e_pad.git`, a self-hosted Forgejo. Branch `main`.
+- **SSH:** Forgejo's SSH is **not on port 22**; port 22 is the Debian host's own sshd, which will reject the key. `~/.ssh/config` maps `git.sv1.uk` to the LAN host on **port 49173** and uses `~/.ssh/id_ed25519_notepad_rs`. That key has no passphrase and authenticates as Forgejo user `claude`. The repo's local `core.sshCommand` points at the same key.
+- **Commit identity and signing:** set in the **repo's local** git config, not globally, so the owner's other repos aren't affected:
+  - `user.name = n7e_dev1`, `user.email = dev1@n7e.dev`, chosen by the user.
+  - `commit.gpgsign = true` and `tag.gpgsign = true` with key `A215AB19694C35BDCF2D3CF797618EE7915DE924` (ed25519, no passphrase).
+  - `gpg.program = C:/Program Files/Git/usr/bin/gpg.exe`.
+- **GnuPG quirk:** Git for Windows' GnuPG 2.4 defaults to `keyboxd`, which isn't shipped. `~/.gnupg/common.conf` has `use-keyboxd` removed. If gpg errors with "No Keybox daemon running", that's the cause.
+- Git for Windows 2.56.1 lives at `C:\Program Files\Git`. Add `C:\Program Files\Git\cmd` to PATH if `git` isn't found.
+- **Commit messages:** write them to a file and use `git commit -F`. End every message with the trailer `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Check the signature with `git log --show-signature -1`.
+- **Never commit** `/target/`, `/dist/` or `/analysis/` (decompiled code); they're in `.gitignore`.
+- **Pushing is outward-facing:** get the user's go-ahead before pushing unless they've already asked for it in the current request.
+
+## 9. The user's working style (as seen so far)
+
+- Wants to be told before anything is installed, and explicitly approved installs. Rust was installed with rustup (GNU) and Git for Windows from the official release; both downloads were checked against hashes and signatures before running.
+- Prefers decisions recorded and deferred items noted rather than silently dropped.
+- Is comfortable with a technical level of detail.
