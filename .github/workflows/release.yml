@@ -1,0 +1,85 @@
+# When a GitHub release is published, build notepad-rs.exe from the release's
+# tag and attach it (plus a zip and SHA-256 checksums) to the release page.
+#
+# Re-running the workflow, or running it by hand for an existing tag,
+# overwrites the assets (gh release upload --clobber).
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and upload to
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TOOLCHAIN: stable-x86_64-pc-windows-gnu
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  build:
+    name: Build and upload
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Install Rust (GNU toolchain)
+        run: |
+          rustup toolchain install $env:TOOLCHAIN --profile minimal
+          rustup override set $env:TOOLCHAIN
+          rustc --version --verbose
+
+      - name: Check tag matches Cargo.toml version
+        # Warn only: a mismatch shouldn't block publishing the build.
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
+                  Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($env:TAG.TrimStart('v') -ne $ver) {
+            "::warning::Tag $env:TAG does not match Cargo.toml version $ver"
+          }
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      - name: Release build
+        run: cargo build --release --locked
+
+      - name: Check startup imports
+        # CLAUDE.md §5: comdlg32 and shell32 must not be static imports.
+        run: |
+          $exe = 'target/release/notepad-rs.exe'
+          $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($exe))
+          $bad = [regex]::Matches($text, '(?i)(comdlg32|shell32)\.dll') | ForEach-Object Value
+          if ($bad) { Write-Error "Static import found: $($bad -join ', ')"; exit 1 }
+
+      - name: Package
+        run: |
+          $name = "notepad-rs-$env:TAG-x86_64-windows"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/notepad-rs.exe "dist/$name.exe"
+          $stage = New-Item -ItemType Directory -Force "stage/$name"
+          Copy-Item target/release/notepad-rs.exe, README.md $stage
+          if (Test-Path LICENSE*) { Copy-Item LICENSE* $stage }
+          Compress-Archive -Path $stage -DestinationPath "dist/$name.zip" -Force
+          Push-Location dist
+          Get-ChildItem -File | Where-Object Name -ne SHA256SUMS.txt | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower(), $_.Name
+          } | Set-Content -Encoding ascii SHA256SUMS.txt
+          Get-Content SHA256SUMS.txt
+          Pop-Location
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload $env:TAG (Get-ChildItem dist -File).FullName --clobber --repo $env:GITHUB_REPOSITORY
