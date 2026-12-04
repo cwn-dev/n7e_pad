@@ -32,7 +32,8 @@ To re-run the analysis, use `analyzeHeadless.bat <projdir> np -import notepad.ex
 | Status-bar Ln/Col is driven by `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)` on the caret, scoped to the process | `caret_event()`, `show_status()` |
 | Encoding is detected in this order: UTF-8 BOM, then FF FE, then FE FF, then `IsTextUnicode` (ignored for files under 100 bytes that only pass its statistics test), then strict UTF-8, then ANSI. See `FUN_140008074` in the decompilation | `text::detect()` |
 | Message loop order: accelerators, then `IsDialogMessage` for the Find dialog, then a second accelerator table, then translate and dispatch | `main()` loop. It uses one table. |
-| The command line is the whole remainder as one path with quotes stripped; `/p` means print | `parse_cmdline()` |
+| The command line is the whole remainder of `GetCommandLineW` after the quote-aware program name, as one path with quotes stripped; `/p` means print. Runs of spaces are kept | `logic::split_cmdline()` |
+| Loaded text has every NUL replaced with a space | `logic::nul_to_space()`, called from `text::decode()` |
 | Command ids are listed below | `IDM_*` constants, which match the original exactly |
 
 Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, New Window 8, Undo 16, Find 21, Find Next 22, Replace 23, Go To 24, Select All 25, Time/Date 26, Status Bar 27, Search with Bing 28, Find Previous 29, Word Wrap 32, Font 33, Zoom In 34, Zoom Out 35, Restore Zoom 36, Help 64, About 65, Cut 768, Copy 769, Paste 770, Delete 771.
@@ -58,9 +59,11 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 | File | Responsibility |
 |---|---|
 | `src/main.rs` | `App` state (one global), window procedure, menus and accelerators, commands, find/replace, Go To dialog (in-memory `DLGTEMPLATE`), status bar, word wrap, file open/save flow, command line |
-| `src/text.rs` | `read_file`, `detect`, `decode`, `encode`, `write_file`. `Encoding` enum: Ansi, Utf16Le, Utf16Be, Utf8, Utf8Bom |
+| `src/logic.rs` | Pure text logic with no window state, split out so it can be tested: `find_in`, `replace_all`, `prev_word_start` (Ctrl+Backspace), zoom steps, `url_query`, `split_cmdline`, `print_lines`/`wrap_len`, `nul_to_space`, `fold_table`. **Put new logic here, not in `main.rs`, and test it** |
+| `src/text.rs` | `read_file`, `detect`, `decode`, `encode`, `write_file`. `Encoding` enum: Ansi, Utf16Le, Utf16Be, Utf8, Utf8Bom. `decode` turns NULs into spaces (as the original does; the edit control would otherwise stop at the first one and Save would truncate the file). `encode` returns `None` on conversion failure so an empty file is never written |
+| `src/tests/` | Unit and property-fuzz tests (§6). `tests/` holds the end-to-end and monkey tests of the built exe |
 | `src/print.rs` | `page_setup()`, `print(interactive)`: wraps lines with `GetTextExtentExPointW`, expands tabs to 8, header is the file name and footer is "Page N" |
-| `src/settings.rs` | Preferences in `HKCU\Software\NotepadRs`: font, wrap, status bar, window position, margins (in thousandths of an inch) |
+| `src/settings.rs` | Preferences in `HKCU\Software\NotepadRs` (or `N7E_PAD_SETTINGS_KEY`, §6): font, wrap, status bar, window position, margins (in thousandths of an inch). `sanitize()` clamps everything read from the registry; `main()` also drops a saved position that isn't on any monitor |
 | `src/ffi.rs` | Hand-written Win32 types, functions and constants; the `wz!("…")` macro (compile-time UTF-16 string stored in a static); the `lazy_fn!` macro |
 | `build.rs` | Resource object: manifest and app icon (see §3) |
 | `tools/` | Benchmark, screenshot, UI Automation and Ghidra helper scripts (§6) |
@@ -80,7 +83,7 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 
 ## 5. Startup-performance decisions (don't regress these)
 
-1. **No crates.** Release profile: `lto = true`, `codegen-units = 1`, `panic = "abort"`, `opt-level = 3`, `strip = true`. The binary is about 390 KB, mostly Rust's `std` formatting.
+1. **No crates.** Release profile: `lto = true`, `codegen-units = 1`, `panic = "abort"`, `opt-level = 3`, `strip = true`. The binary is about 410 KB, mostly Rust's `std` formatting.
 2. **Only core DLLs are imported at load time:** KERNEL32, USER32, GDI32, COMCTL32, ADVAPI32, plus what `std` brings in (msvcrt, ntdll). **comdlg32 and shell32 load lazily** through `lazy_fn!`. It calls `LoadLibraryExW(…, LOAD_LIBRARY_SEARCH_SYSTEM32)` and caches the `GetProcAddress` result in an `AtomicUsize`. Check after any change with `tools/` or a strings scan of the exe: comdlg32 and shell32 should appear only as UTF-16 strings, not as ASCII import entries.
 3. **`WS_EX_ACCEPTFILES` replaces `DragAcceptFiles`**, which would load shell32 at startup. `DragQueryFileW` is lazy.
 4. **The status bar is created lazily**, along with `InitCommonControlsEx` and the caret WinEvent hook, and only when it's visible. The hook is removed when the status bar is hidden.
@@ -98,7 +101,22 @@ Re-run this after any change that touches startup or loading. Adding a crate, a 
 
 ## 6. Testing
 
-There are no automated unit tests yet. That's a reasonable next step: `text::detect`, `decode`/`encode` round-trips and `find_in` are pure functions and easy to test. Current manual and scripted checks, all in `tools/`:
+`cargo test` runs four layers of automated tests (set `CARGO_TARGET_DIR` as in §3). CI (`.github/workflows/ci.yml`) runs them all on every push, in debug (overflow checks on) and in release.
+
+| Layer | Where | What it covers |
+|---|---|---|
+| Unit | `src/tests/unit.rs` | `logic`, `text` (detect/decode/encode, files on disk, hard links), `settings::sanitize`, `wz!`, the Go To dialog template (actually instantiated) |
+| Property fuzzing | `src/tests/fuzz.rs` | Random input against reference implementations and invariants: find/replace vs naive versions, decode never leaves a NUL, UTF-16/UTF-8/ANSI round trips, Ctrl+Backspace always progresses, command-line round trips, print wrapping, settings clamping |
+| End-to-end | `tests/gui.rs` | Launches the real exe and drives it with window messages: every encoding and line-ending kept on save, NUL handling, missing-file prompt (Yes/No/Cancel), close prompts, Replace All (one undo step), Find Next/Previous/not found, Go To (incl. out of range), word wrap state carry-over, settings persistence, junk/off-screen registry values |
+| Monkey | `tests/monkey.rs` | Thousands of random keystrokes, selections and menu commands; checks the app stays alive and responsive with no error box, and that Save writes exactly the on-screen text |
+
+Knobs: `N7E_FUZZ_ITERS` (cases per property, default 10000), `N7E_MONKEY_STEPS` (default 1500), `N7E_FUZZ_SEED` (number, `0x…` or `random`; each test prints its seed, so replay a failure with that value). `.github/workflows/fuzz.yml` runs 2M cases per property and 20k monkey steps nightly with random seeds. A 1M-case run takes about 10 s in release.
+
+Why no cargo-fuzz: libFuzzer needs nightly, MSVC and external crates (§3, §5 rule them out), so fuzzing is done with the in-repo property tests instead.
+
+How the end-to-end tests work (`tests/common/mod.rs`): only messages Windows marshals between processes are used (WM_GETTEXT/WM_SETTEXT, WM_CHAR, WM_COMMAND, EM_SETSEL, EM_GETSEL with null pointers). Commands that open a modal dialog must be **posted** (`command_async`), or the test blocks. Each instance gets its own registry key through **`N7E_PAD_SETTINGS_KEY`** (the app reads `HKCU\Software\<value>` instead of `NotepadRs`), so tests never touch real settings; they don't use the clipboard. Traps found while writing them: an MB_OK message box's button has id `IDCANCEL`, not `IDOK`; a dialog can close while you query it (use `try_get_text`); and `nul.txt` (any reserved device name, even with an extension) can't be used as a fixture name. These tests need an interactive desktop, which GitHub's Windows runners have.
+
+Older scripted checks, all in `tools/`:
 
 - `bench.ps1 -Exe <exe> [-File <path>] [-Runs N]` measures startup time and prints the window title.
 - `snap.ps1 -Exe <exe> -File <path> -Out <png> [-Keys "<SendKeys>"]` launches the app, sends keystrokes and saves a PNG of the window. Read the PNG to check the UI visually. Example keys: `"^{END}"`, `"^{ADD}"` (zoom in), `"^s"` (save). It kills the process afterwards. **Computer-use tools can't target this exe**, because it isn't a Start-menu app, so use this script.
@@ -107,18 +125,19 @@ There are no automated unit tests yet. That's a reasonable next step: `text::det
 
 The fixtures used so far are generated on the fly: UTF-8 with LF and non-ASCII text, UTF-16 LE with BOM, ANSI (`caf\xE9`), and a 22 MB CRLF file.
 
-**Never tested by hand:** Print, Page Setup, Find/Replace dialogs, Font dialog, Go To, Ctrl+Backspace, drag-and-drop, `/p`, the prompt to create a missing file, and moving the window to a monitor with a different DPI.
+**Not covered by any test yet:** Print, Page Setup, Font dialog, Open/Save As dialogs, drag-and-drop (WM_DROPFILES needs an HDROP in the target process), `/p` (would print to the real default printer), clipboard commands, and moving the window to a monitor with a different DPI.
 
 ## 7. Known gaps and future work
 
 Highest value first:
 1. **Encoding picker in Open/Save As.** The user deferred this explicitly; it's noted in the README. Options are an `OFN_ENABLEHOOK | OFN_ENABLETEMPLATEHANDLE` child dialog built in memory, or `IFileDialogCustomize` (COM, loaded only when the dialog opens). Wire the choice into `text::encode` on save and use it in place of `detect` on open.
-2. Unit tests for `text.rs` and `find_in` (see §6).
+2. `.LOG`: the original appends the time and date when it opens a file whose text starts with `.LOG` (seen in the decompiled loader next to the NUL→space loop). Not implemented.
 3. Find: no wrap-around or whole-word option (the standard dialog hides whole-word). The original has strings for "Found next from the top/bottom".
 4. Page Setup: no custom header or footer fields. The original supports `&f &p &d &t &l &c &r` codes.
 5. The title bar shows the extension (`big.txt`); the original follows Explorer's "hide known extensions" setting. Don't fix this by loading shell32 at startup (it breaks §5); `SHGetFileInfo` is shell32.
 6. No Send Feedback item, and the About box is a plain `MessageBox` (it could show the logo now that there is one).
 7. Possible speed-up: the Find case-insensitive search is a naive O(n·m) scan with a fast first-character check, which is fine for normal files.
+8. Known lossy edges, documented by tests rather than fixed: an odd trailing byte in a UTF-16 file is dropped; unpaired surrogates become U+FFFD when saved as UTF-8 (no warning, unlike ANSI); text starting with U+FEFF saved as UTF-8 without BOM reads back as UTF-8 with BOM.
 
 ## 8. Git and publishing workflow
 

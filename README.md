@@ -89,12 +89,16 @@ cargo build --release
 
 The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`.
 
+`cargo test` runs the unit tests, randomised property ("fuzz") tests, and end-to-end tests that launch the app and drive it like a user would. The end-to-end tests need a normal desktop session and use their own registry key, so your settings aren't touched. See `CLAUDE.md` §6 for the details and for running longer fuzz campaigns.
+
 ### What's where
 
 | Path | Contents |
 |---|---|
 | `src/main.rs` | Window, menus, accelerators, commands, find/replace, Go To dialog |
+| `src/logic.rs` | Find/replace, word deletion, command-line parsing and other pure text logic |
 | `src/text.rs` | File I/O, encoding detection and conversion |
+| `src/tests/`, `tests/` | Unit and fuzz tests; end-to-end and monkey tests of the built app |
 | `src/print.rs` | Page Setup and printing |
 | `src/settings.rs` | Saved preferences (`HKCU\Software\NotepadRs`) |
 | `src/ffi.rs` | Hand-written Win32 bindings |

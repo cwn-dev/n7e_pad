@@ -20,28 +20,6 @@ pub fn page_setup() {
     *dn = p.hDevNames;
 }
 
-/// Split into physical lines, expand tabs to 8 columns.
-fn lines(text: &[u16]) -> Vec<Vec<u16>> {
-    let mut out = Vec::new();
-    let mut cur: Vec<u16> = Vec::new();
-    let mut i = 0;
-    while i < text.len() {
-        let c = text[i];
-        if c == 13 || c == 10 {
-            out.push(core::mem::take(&mut cur));
-            if c == 13 && i + 1 < text.len() && text[i + 1] == 10 { i += 1; }
-        } else if c == 9 {
-            let n = 8 - cur.len() % 8;
-            cur.extend(core::iter::repeat(b' ' as u16).take(n));
-        } else {
-            cur.push(c);
-        }
-        i += 1;
-    }
-    out.push(cur);
-    out
-}
-
 /// `interactive == false` prints straight to the default printer (`notepad /p`).
 pub fn print(interactive: bool) {
     let (dm, dn) = app_devices();
@@ -135,7 +113,7 @@ unsafe fn render(dc: HDC, text: &[u16]) -> bool {
         *y += lh;
     };
 
-    'outer: for line in lines(text) {
+    'outer: for line in crate::logic::print_lines(text) {
         let mut rest: &[u16] = &line;
         loop {
             if failed { break 'outer; }
@@ -143,11 +121,7 @@ unsafe fn render(dc: HDC, text: &[u16]) -> bool {
             let mut fit = 0i32;
             let mut sz = POINT::default();
             GetTextExtentExPointW(dc, rest.as_ptr(), rest.len() as i32, width, &mut fit, core::ptr::null_mut(), &mut sz);
-            let mut n = (fit.max(1) as usize).min(rest.len());
-            if n < rest.len() {
-                // Break at the last space if there is one.
-                if let Some(sp) = rest[..n].iter().rposition(|&c| c == b' ' as u16) { if sp > 0 { n = sp + 1; } }
-            }
+            let n = crate::logic::wrap_len(rest, fit.max(0) as usize);
             emit(&rest[..n], &mut y, &mut page, &mut page_open, &mut failed);
             rest = &rest[n..];
             if rest.is_empty() { break; }

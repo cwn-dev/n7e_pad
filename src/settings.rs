@@ -31,7 +31,43 @@ impl Default for Settings {
     }
 }
 
-macro_rules! key { () => { wz!("Software\\NotepadRs") } }
+/// `HKCU\Software\NotepadRs`, or `HKCU\Software\<N7E_PAD_SETTINGS_KEY>` when
+/// that variable is set. The integration tests use it so they never touch the
+/// user's real settings.
+fn key() -> Vec<u16> {
+    match std::env::var_os("N7E_PAD_SETTINGS_KEY") {
+        Some(v) if !v.is_empty() => {
+            use std::os::windows::ffi::OsStrExt;
+            "Software\\".encode_utf16().chain(v.encode_wide()).chain(Some(0)).collect()
+        }
+        _ => wide("Software\\NotepadRs"),
+    }
+}
+
+impl Settings {
+    /// Let Windows choose the window position and size.
+    pub fn forget_position(&mut self) {
+        self.x = CW_USEDEFAULT; self.y = CW_USEDEFAULT; self.w = CW_USEDEFAULT; self.h = CW_USEDEFAULT;
+    }
+
+    /// Clamp values read from the registry, which anyone can edit, to ranges
+    /// the rest of the program can rely on (no overflow in the print maths,
+    /// no zero-sized or absurdly large window, a NUL-terminated face name).
+    pub fn sanitize(&mut self) {
+        if !(10..=7200).contains(&self.point10) { self.point10 = 110; }
+        if !(0..=1000).contains(&self.weight) { self.weight = 400; }
+        self.italic = (self.italic != 0) as u8;
+        self.face[31] = 0;
+        if self.face[0] == 0 { self.face = Settings::default().face; }
+        let pos_ok = self.w != CW_USEDEFAULT && self.h != CW_USEDEFAULT
+            && (1..=32767).contains(&self.w) && (1..=32767).contains(&self.h)
+            && (-32768..=32767).contains(&self.x) && (-32768..=32767).contains(&self.y);
+        if !pos_ok { self.forget_position(); }
+        // Margins: 0 to 20 inches, in thousandths.
+        let m = &mut self.margins;
+        for v in [&mut m.left, &mut m.top, &mut m.right, &mut m.bottom] { *v = (*v).clamp(0, 20_000); }
+    }
+}
 
 unsafe fn get_dword(k: HKEY, name: *const u16) -> Option<i32> {
     let mut v = 0u32; let mut len = 4u32; let mut ty = 0u32;
@@ -48,14 +84,14 @@ pub fn load() -> Settings {
     let mut s = Settings::default();
     unsafe {
         let mut k: HKEY = 0;
-        if RegOpenKeyExW(HKEY_CURRENT_USER, key!(), 0, KEY_READ, &mut k) != 0 { return s; }
+        if RegOpenKeyExW(HKEY_CURRENT_USER, key().as_ptr(), 0, KEY_READ, &mut k) != 0 { return s; }
         let mut face = [0u16; 32]; let mut len = 64u32; let mut ty = 0u32;
         if RegQueryValueExW(k, wz!("lfFaceName"), null_mut(), &mut ty, face.as_mut_ptr().cast(), &mut len) == 0 && ty == REG_SZ && face[0] != 0 {
             face[31] = 0;
             s.face = face;
         }
         macro_rules! rd { ($n:literal, $f:expr) => { if let Some(v) = get_dword(k, wz!($n)) { $f(v) } } }
-        rd!("iPointSize", |v: i32| if (10..=7200).contains(&v) { s.point10 = v });
+        rd!("iPointSize", |v: i32| s.point10 = v);
         rd!("lfWeight", |v: i32| s.weight = v);
         rd!("lfItalic", |v: i32| s.italic = v as u8);
         rd!("lfCharSet", |v: i32| s.charset = v as u8);
@@ -73,14 +109,14 @@ pub fn load() -> Settings {
         rd!("iMarginBottom", |v: i32| s.margins.bottom = v);
         RegCloseKey(k);
     }
-    if s.w <= 0 || s.h <= 0 { s.x = CW_USEDEFAULT; s.y = CW_USEDEFAULT; s.w = CW_USEDEFAULT; s.h = CW_USEDEFAULT; }
+    s.sanitize();
     s
 }
 
 pub fn save(s: &Settings) {
     unsafe {
         let mut k: HKEY = 0;
-        if RegCreateKeyExW(HKEY_CURRENT_USER, key!(), 0, core::ptr::null(), 0, KEY_WRITE, null_mut(), &mut k, null_mut()) != 0 { return; }
+        if RegCreateKeyExW(HKEY_CURRENT_USER, key().as_ptr(), 0, core::ptr::null(), 0, KEY_WRITE, null_mut(), &mut k, null_mut()) != 0 { return; }
         let n = s.face.iter().position(|&c| c == 0).unwrap_or(31);
         RegSetValueExW(k, wz!("lfFaceName"), 0, REG_SZ, s.face.as_ptr().cast(), ((n + 1) * 2) as u32);
         set_dword(k, wz!("iPointSize"), s.point10);

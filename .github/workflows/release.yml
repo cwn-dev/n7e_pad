@@ -53,8 +53,8 @@ jobs:
             "::warning::Tag $env:TAG does not match Cargo.toml version $ver"
           }
 
-      - name: Unit tests
-        run: cargo test --locked
+      - name: Tests (unit, fuzz, end-to-end; release build)
+        run: cargo test --release --locked
 
       - name: Release build
         run: cargo build --release --locked

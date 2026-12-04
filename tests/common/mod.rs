@@ -1,0 +1,351 @@
+//! Drives the real n7e_pad.exe from outside, through window messages, the
+//! way a user (or UI automation) would. Only messages that Windows marshals
+//! between processes are used: WM_GETTEXT/WM_SETTEXT, WM_CHAR, WM_COMMAND,
+//! EM_SETSEL and EM_GETSEL with null pointers.
+//!
+//! Every instance gets its own registry key (N7E_PAD_SETTINGS_KEY), so the
+//! tests never read or overwrite the user's own settings, and they don't
+//! touch the clipboard.
+#![allow(dead_code, non_snake_case, clippy::upper_case_acronyms)]
+
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+pub type HWND = isize;
+
+#[link(name = "user32")]
+extern "system" {
+    fn EnumWindows(cb: unsafe extern "system" fn(HWND, isize) -> i32, l: isize) -> i32;
+    fn GetWindowThreadProcessId(h: HWND, pid: *mut u32) -> u32;
+    fn GetClassNameW(h: HWND, buf: *mut u16, n: i32) -> i32;
+    fn IsWindowVisible(h: HWND) -> i32;
+    fn IsWindow(h: HWND) -> i32;
+    fn FindWindowExW(parent: HWND, after: HWND, class: *const u16, title: *const u16) -> HWND;
+    fn GetDlgItem(h: HWND, id: i32) -> HWND;
+    fn PostMessageW(h: HWND, m: u32, w: usize, l: isize) -> i32;
+    fn SendMessageTimeoutW(h: HWND, m: u32, w: usize, l: isize, flags: u32, ms: u32, res: *mut usize) -> isize;
+    fn MonitorFromWindow(h: HWND, flags: u32) -> isize;
+    fn GetMenu(h: HWND) -> isize;
+    fn GetMenuState(m: isize, id: u32, flags: u32) -> u32;
+    fn GetWindowRect(h: HWND, r: *mut [i32; 4]) -> i32;
+    fn GetWindowLongPtrW(h: HWND, i: i32) -> isize;
+}
+
+/// GWL_STYLE of any window (readable across processes).
+pub fn style(h: HWND) -> u32 { unsafe { GetWindowLongPtrW(h, -16) as u32 } }
+pub const WS_HSCROLL: u32 = 0x0010_0000;
+
+/// A visible child window of `parent` with this class, if any.
+pub fn child_of_class(parent: HWND, class: &str) -> Option<HWND> {
+    let h = unsafe { FindWindowExW(parent, 0, wz(class).as_ptr(), std::ptr::null()) };
+    (h != 0 && unsafe { IsWindowVisible(h) } != 0).then_some(h)
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetACP() -> u32;
+}
+
+pub const WM_SETTEXT: u32 = 0x000C;
+pub const WM_GETTEXT: u32 = 0x000D;
+pub const WM_GETTEXTLENGTH: u32 = 0x000E;
+pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_NULL: u32 = 0x0000;
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_KEYUP: u32 = 0x0101;
+pub const WM_CHAR: u32 = 0x0102;
+pub const WM_COMMAND: u32 = 0x0111;
+pub const EM_GETSEL: u32 = 0x00B0;
+pub const EM_SETSEL: u32 = 0x00B1;
+pub const EM_GETMODIFY: u32 = 0x00B8;
+pub const EM_CANUNDO: u32 = 0x00C6;
+pub const BM_CLICK: u32 = 0x00F5;
+
+pub const IDOK: i32 = 1;
+pub const IDCANCEL: i32 = 2;
+pub const IDYES: i32 = 6;
+pub const IDNO: i32 = 7;
+
+// Command ids (same as the app and the original Notepad).
+pub const IDM_NEW: u16 = 1;
+pub const IDM_SAVE: u16 = 3;
+pub const IDM_EXIT: u16 = 7;
+pub const IDM_UNDO: u16 = 16;
+pub const IDM_FIND: u16 = 21;
+pub const IDM_FINDNEXT: u16 = 22;
+pub const IDM_REPLACE: u16 = 23;
+pub const IDM_GOTO: u16 = 24;
+pub const IDM_SELECTALL: u16 = 25;
+pub const IDM_TIMEDATE: u16 = 26;
+pub const IDM_STATUSBAR: u16 = 27;
+pub const IDM_FINDPREV: u16 = 29;
+pub const IDM_WRAP: u16 = 32;
+pub const IDM_ZOOMIN: u16 = 34;
+pub const IDM_ZOOMOUT: u16 = 35;
+pub const IDM_ZOOMRESET: u16 = 36;
+pub const IDM_DELETE: u16 = 771;
+
+const SMTO_ABORTIFHUNG: u32 = 2;
+pub const TIMEOUT: Duration = Duration::from_secs(10);
+
+pub fn acp() -> u32 { unsafe { GetACP() } }
+
+fn wz(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
+
+/// Poll `f` until it returns `Some`, or panic after `TIMEOUT`.
+pub fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(v) = f() { return v; }
+        if start.elapsed() > TIMEOUT { panic!("timed out waiting for {what}"); }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+/// Top-level windows of a process: (hwnd, class, visible).
+pub fn process_windows(pid: u32) -> Vec<(HWND, String, bool)> {
+    struct Ctx { pid: u32, out: Vec<(HWND, String, bool)> }
+    unsafe extern "system" fn cb(h: HWND, l: isize) -> i32 {
+        let ctx = &mut *(l as *mut Ctx);
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, &mut pid);
+        if pid == ctx.pid {
+            let mut buf = [0u16; 64];
+            let n = GetClassNameW(h, buf.as_mut_ptr(), 64).max(0) as usize;
+            ctx.out.push((h, String::from_utf16_lossy(&buf[..n]), IsWindowVisible(h) != 0));
+        }
+        1
+    }
+    let mut ctx = Ctx { pid, out: Vec::new() };
+    unsafe { EnumWindows(cb, &mut ctx as *mut Ctx as isize) };
+    ctx.out
+}
+
+pub fn send(h: HWND, m: u32, w: usize, l: isize) -> usize {
+    let mut r = 0usize;
+    let ok = unsafe { SendMessageTimeoutW(h, m, w, l, SMTO_ABORTIFHUNG, TIMEOUT.as_millis() as u32, &mut r) };
+    assert!(ok != 0, "window {h:#x} did not answer message {m:#x}: hung or gone");
+    r
+}
+
+pub fn post(h: HWND, m: u32, w: usize, l: isize) {
+    assert!(unsafe { PostMessageW(h, m, w, l) } != 0, "PostMessage {m:#x} failed");
+}
+
+/// Like `get_text`, but `None` if the window is gone (dialogs close under us).
+pub fn try_get_text(h: HWND) -> Option<String> {
+    let mut n = 0usize;
+    if unsafe { SendMessageTimeoutW(h, WM_GETTEXTLENGTH, 0, 0, SMTO_ABORTIFHUNG, 2000, &mut n) } == 0 { return None; }
+    let mut buf = vec![0u16; n + 1];
+    let mut got = 0usize;
+    if unsafe { SendMessageTimeoutW(h, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize, SMTO_ABORTIFHUNG, 2000, &mut got) } == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..got.min(n)]))
+}
+
+pub fn get_text(h: HWND) -> String {
+    let n = send(h, WM_GETTEXTLENGTH, 0, 0);
+    let mut buf = vec![0u16; n + 1];
+    let got = send(h, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize).min(n);
+    String::from_utf16_lossy(&buf[..got])
+}
+
+pub fn set_text(h: HWND, s: &str) {
+    let w = wz(s);
+    send(h, WM_SETTEXT, 0, w.as_ptr() as isize);
+}
+
+pub fn dlg_item(h: HWND, id: i32) -> HWND { unsafe { GetDlgItem(h, id) } }
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// A scratch folder for one test, removed when dropped.
+pub struct TempDir(pub PathBuf);
+impl TempDir {
+    pub fn new(tag: &str) -> TempDir {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("n7e_pad_it_{}_{}_{}", std::process::id(), tag, n));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+    pub fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let p = self.0.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+/// A running n7e_pad.exe.
+pub struct Pad {
+    pub child: Child,
+    pub pid: u32,
+    pub hwnd: HWND,
+    pub key: String,
+    owns_key: bool,
+}
+
+impl Pad {
+    /// Launch with a raw command-line tail (passed exactly as given).
+    pub fn launch_raw(args: &str) -> Pad { Pad::launch_with_key(args, None) }
+
+    /// Launch with a file path, quoted.
+    pub fn open(path: &Path) -> Pad { Pad::launch_raw(&format!("\"{}\"", path.display())) }
+
+    pub fn empty() -> Pad { Pad::launch_raw("") }
+
+    /// `key`: use this settings key (the caller deletes it) instead of a
+    /// private one that is deleted on drop.
+    pub fn launch_with_key(args: &str, key: Option<&str>) -> Pad { Pad::launch_opts(args, key, None) }
+
+    pub fn launch_opts(args: &str, key: Option<&str>, cwd: Option<&Path>) -> Pad {
+        let owns_key = key.is_none();
+        let key = key.map(str::to_owned).unwrap_or_else(new_key);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_n7e_pad"));
+        cmd.env("N7E_PAD_SETTINGS_KEY", &key);
+        if let Some(d) = cwd { cmd.current_dir(d); }
+        if !args.is_empty() { cmd.raw_arg(args); }
+        let child = cmd.spawn().expect("launch n7e_pad");
+        let pid = child.id();
+        let hwnd = wait_for("main window", || {
+            process_windows(pid).into_iter().find(|(_, c, _)| c == "NotepadRs").map(|(h, _, _)| h)
+        });
+        Pad { child, pid, hwnd, key, owns_key }
+    }
+
+    /// Wait until the main window is showing (after any startup prompt).
+    pub fn wait_visible(&self) -> &Self {
+        wait_for("main window visible", || (unsafe { IsWindowVisible(self.hwnd) } != 0).then_some(()));
+        self
+    }
+
+    pub fn edit(&self) -> HWND {
+        let e = unsafe { FindWindowExW(self.hwnd, 0, wz("Edit").as_ptr(), std::ptr::null()) };
+        assert!(e != 0, "no edit control");
+        e
+    }
+
+    pub fn text(&self) -> String { get_text(self.edit()) }
+    pub fn title(&self) -> String { get_text(self.hwnd) }
+    pub fn modified(&self) -> bool { send(self.edit(), EM_GETMODIFY, 0, 0) != 0 }
+    pub fn can_undo(&self) -> bool { send(self.edit(), EM_CANUNDO, 0, 0) != 0 }
+
+    /// Selection (start, end), via the packed return value (fine below 64K).
+    pub fn sel(&self) -> (usize, usize) {
+        let r = send(self.edit(), EM_GETSEL, 0, 0);
+        (r & 0xFFFF, (r >> 16) & 0xFFFF)
+    }
+    pub fn set_sel(&self, s: usize, e: isize) { send(self.edit(), EM_SETSEL, s, e); }
+    pub fn caret_to_end(&self) { let n = self.text().encode_utf16().count(); self.set_sel(n, n as isize); }
+
+    /// Type text into the edit control as WM_CHARs.
+    pub fn type_text(&self, s: &str) {
+        let e = self.edit();
+        for u in s.encode_utf16() { send(e, WM_CHAR, u as usize, 1); }
+    }
+
+    /// Run a menu command and wait for it (don't use for commands that open a dialog).
+    pub fn command(&self, id: u16) { send(self.hwnd, WM_COMMAND, id as usize, 0); }
+
+    /// Start a command that opens a dialog; returns at once.
+    pub fn command_async(&self, id: u16) { post(self.hwnd, WM_COMMAND, id as usize, 0); }
+
+    pub fn alive(&mut self) -> bool { self.child.try_wait().unwrap().is_none() }
+
+    /// Answers WM_NULL within the timeout (a hung UI thread fails this).
+    pub fn responsive(&self) -> bool {
+        let mut r = 0usize;
+        unsafe { SendMessageTimeoutW(self.hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 5000, &mut r) != 0 }
+    }
+
+    /// A visible dialog (#32770) of this process whose title is `title`.
+    pub fn dialog(&self, title: &str) -> HWND {
+        wait_for(&format!("dialog {title:?}"), || self.find_dialog(title))
+    }
+    pub fn find_dialog(&self, title: &str) -> Option<HWND> {
+        process_windows(self.pid).into_iter()
+            .find(|(h, c, v)| *v && c == "#32770" && try_get_text(*h).as_deref() == Some(title))
+            .map(|(h, _, _)| h)
+    }
+
+    /// The text of a visible message box (title "Notepad").
+    pub fn message_box(&self) -> (HWND, String) {
+        let h = self.dialog("Notepad");
+        (h, get_text(dlg_item(h, 0xFFFF)))
+    }
+
+    pub fn press(&self, dlg: HWND, id: i32) { post(dlg, WM_COMMAND, id as usize, 0); }
+
+    pub fn has_message_box(&self) -> bool { self.find_dialog("Notepad").is_some() }
+
+    pub fn menu_checked(&self, id: u16) -> bool {
+        unsafe { GetMenuState(GetMenu(self.hwnd), id as u32, 0) & 8 != 0 }
+    }
+
+    pub fn on_a_monitor(&self) -> bool { unsafe { MonitorFromWindow(self.hwnd, 0) != 0 } }
+
+    pub fn rect(&self) -> [i32; 4] { let mut r = [0; 4]; unsafe { GetWindowRect(self.hwnd, &mut r) }; r }
+
+    /// Wait for the process to exit; returns its exit code.
+    pub fn wait_exit(&mut self) -> i32 {
+        let start = Instant::now();
+        loop {
+            if let Some(s) = self.child.try_wait().unwrap() { return s.code().unwrap_or(-1); }
+            if start.elapsed() > TIMEOUT { panic!("n7e_pad did not exit"); }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    /// Close; if there are unsaved changes, answer the prompt with Don't Save.
+    pub fn close_discarding(mut self) {
+        post(self.hwnd, WM_CLOSE, 0, 0);
+        let start = Instant::now();
+        while self.alive() && start.elapsed() < TIMEOUT {
+            if let Some(h) = self.find_dialog("Notepad") { self.press(h, IDNO); }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(self.wait_exit(), 0);
+    }
+
+    pub fn reg_query(&self, name: &str) -> Option<u32> { reg_query(&self.key, name) }
+}
+
+impl Drop for Pad {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        if self.owns_key { reg_delete(&self.key); }
+    }
+}
+
+pub fn reg_path(key: &str) -> String { format!(r"HKCU\Software\{key}") }
+
+pub fn reg_query(key: &str, name: &str) -> Option<u32> {
+    let out = Command::new("reg").args(["query", &reg_path(key), "/v", name]).output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    let hex = s.split_whitespace().skip_while(|w| *w != "REG_DWORD").nth(1)?;
+    u32::from_str_radix(hex.trim_start_matches("0x"), 16).ok()
+}
+
+pub fn reg_set_dword(key: &str, name: &str, v: u32) {
+    let ok = Command::new("reg").args(["add", &reg_path(key), "/v", name, "/t", "REG_DWORD", "/d", &v.to_string(), "/f"])
+        .output().unwrap().status.success();
+    assert!(ok, "reg add failed");
+}
+
+pub fn reg_delete(key: &str) {
+    let _ = Command::new("reg").args(["delete", &reg_path(key), "/f"]).output();
+}
+
+/// A fresh, unique settings key name for tests that relaunch.
+pub fn new_key() -> String {
+    format!("n7e_pad_test_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}

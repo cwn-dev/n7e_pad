@@ -22,7 +22,11 @@ impl Encoding {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum LoadError { NotFound, AccessDenied, Other, TooLarge }
+
+/// Largest file we will open, in bytes.
+pub const MAX_FILE_SIZE: i64 = 0x7FFF_FFFE;
 
 pub fn read_file(path: &[u16]) -> Result<Vec<u8>, LoadError> {
     unsafe {
@@ -36,9 +40,13 @@ pub fn read_file(path: &[u16]) -> Result<Vec<u8>, LoadError> {
             });
         }
         let mut size = 0i64;
-        GetFileSizeEx(h, &mut size);
+        if GetFileSizeEx(h, &mut size) == 0 || size < 0 {
+            // Not a regular file (a device, say): don't show it as empty.
+            CloseHandle(h);
+            return Err(LoadError::Other);
+        }
         // The edit control tops out around 2^31 chars; refuse anything larger.
-        if size > 0x7FFF_FFFE {
+        if size > MAX_FILE_SIZE {
             CloseHandle(h);
             return Err(LoadError::TooLarge);
         }
@@ -81,45 +89,54 @@ pub fn detect(b: &[u8]) -> Encoding {
 
 fn memchr0(b: &[u8]) -> bool { b.iter().take(4096).any(|&c| c == 0) }
 
-/// Decode to NUL-terminated UTF-16 ready for WM_SETTEXT.
+/// Decode to NUL-terminated UTF-16 ready for WM_SETTEXT. A BOM is removed
+/// only if it matches `enc`. NUL characters inside the text become spaces,
+/// as in the original; otherwise the edit control would stop at the first
+/// one and saving would truncate the file.
 pub fn decode(b: &[u8], enc: Encoding) -> Vec<u16> {
-    match enc {
+    let mut v = match enc {
         Encoding::Utf16Le | Encoding::Utf16Be => {
-            let body = if b.len() >= 2 && ((b[0] == 0xFF && b[1] == 0xFE) || (b[0] == 0xFE && b[1] == 0xFF)) { &b[2..] } else { b };
+            let le = enc == Encoding::Utf16Le;
+            let bom: &[u8] = if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] };
+            let body = b.strip_prefix(bom).unwrap_or(b);
             let mut v: Vec<u16> = Vec::with_capacity(body.len() / 2 + 1);
-            if enc == Encoding::Utf16Le {
+            if le {
                 v.extend(body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
             } else {
                 v.extend(body.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])));
             }
-            v.push(0);
             v
         }
         Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Ansi => {
-            let body = if enc == Encoding::Utf8Bom { &b[3..] } else { b };
+            let body = if enc == Encoding::Utf8Bom { b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b) } else { b };
             let cp = if enc == Encoding::Ansi { CP_ACP } else { CP_UTF8 };
             mb_to_wide(cp, body)
         }
-    }
+    };
+    crate::logic::nul_to_space(&mut v);
+    v.push(0);
+    v
 }
 
+/// Without the terminating NUL.
 fn mb_to_wide(cp: u32, s: &[u8]) -> Vec<u16> {
-    if s.is_empty() { return vec![0]; }
+    if s.is_empty() { return Vec::new(); }
     unsafe {
         // Converting in one call is fastest, but the API takes i32 lengths;
         // anything we accept already fits (size is capped in read_file).
-        let n = MultiByteToWideChar(cp, 0, s.as_ptr(), s.len() as i32, null_mut(), 0);
+        let len = s.len().min(i32::MAX as usize) as i32;
+        let n = MultiByteToWideChar(cp, 0, s.as_ptr(), len, null_mut(), 0).max(0);
         let mut v: Vec<u16> = Vec::with_capacity(n as usize + 1);
-        MultiByteToWideChar(cp, 0, s.as_ptr(), s.len() as i32, v.as_mut_ptr(), n);
-        v.set_len(n as usize);
-        v.push(0);
+        let got = MultiByteToWideChar(cp, 0, s.as_ptr(), len, v.as_mut_ptr(), n).max(0);
+        v.set_len(got.min(n) as usize);
         v
     }
 }
 
 /// Encode text for saving. Returns `(bytes, lost_chars)`; `lost_chars` is set
-/// when saving as ANSI would replace characters with '?'.
-pub fn encode(text: &[u16], enc: Encoding) -> (Vec<u8>, bool) {
+/// when saving as ANSI would replace characters with '?'. `None` means the
+/// conversion failed, so the caller must not write an empty or partial file.
+pub fn encode(text: &[u16], enc: Encoding) -> Option<(Vec<u8>, bool)> {
     unsafe {
         match enc {
             Encoding::Utf16Le | Encoding::Utf16Be => {
@@ -127,21 +144,24 @@ pub fn encode(text: &[u16], enc: Encoding) -> (Vec<u8>, bool) {
                 let le = enc == Encoding::Utf16Le;
                 out.extend_from_slice(if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
                 for &c in text { out.extend_from_slice(&if le { c.to_le_bytes() } else { c.to_be_bytes() }); }
-                (out, false)
+                Some((out, false))
             }
             Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Ansi => {
                 let mut out = Vec::new();
                 if enc == Encoding::Utf8Bom { out.extend_from_slice(&[0xEF, 0xBB, 0xBF]); }
-                if text.is_empty() { return (out, false); }
+                if text.is_empty() { return Some((out, false)); }
+                let len = i32::try_from(text.len()).ok()?;
                 let cp = if enc == Encoding::Ansi { CP_ACP } else { CP_UTF8 };
                 let mut used: BOOL = 0;
                 let used_ptr = if enc == Encoding::Ansi { &mut used as *mut BOOL } else { null_mut() };
-                let n = WideCharToMultiByte(cp, 0, text.as_ptr(), text.len() as i32, null_mut(), 0, null(), null_mut());
+                let n = WideCharToMultiByte(cp, 0, text.as_ptr(), len, null_mut(), 0, null(), null_mut());
+                if n <= 0 { return None; }
                 let start = out.len();
                 out.reserve(n as usize);
-                WideCharToMultiByte(cp, 0, text.as_ptr(), text.len() as i32, out.as_mut_ptr().add(start), n, null(), used_ptr);
+                let got = WideCharToMultiByte(cp, 0, text.as_ptr(), len, out.as_mut_ptr().add(start), n, null(), used_ptr);
+                if got != n { return None; }
                 out.set_len(start + n as usize);
-                (out, used != 0)
+                Some((out, used != 0))
             }
         }
     }
@@ -157,10 +177,10 @@ pub fn write_file(path: &[u16], data: &[u8]) -> Result<(), u32> {
         while off < data.len() {
             let chunk = ((data.len() - off).min(1 << 30)) as u32;
             let mut w = 0u32;
-            if WriteFile(h, data.as_ptr().add(off), chunk, &mut w, null_mut()) == 0 {
+            if WriteFile(h, data.as_ptr().add(off), chunk, &mut w, null_mut()) == 0 || w == 0 {
                 let e = GetLastError();
                 CloseHandle(h);
-                return Err(e);
+                return Err(if e == 0 { 29 /* ERROR_WRITE_FAULT */ } else { e });
             }
             off += w as usize;
         }

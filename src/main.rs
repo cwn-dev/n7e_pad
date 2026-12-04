@@ -5,13 +5,16 @@
 //! extended styles for mixed line endings and zoom), an optional status bar,
 //! a modeless Find/Replace dialog, and a WinEvent hook on caret movement to
 //! refresh "Ln, Col".
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 #[macro_use]
 mod ffi;
+mod logic;
 mod print;
 mod settings;
 mod text;
+#[cfg(test)]
+mod tests;
 
 use core::cell::UnsafeCell;
 use core::ptr::{null, null_mut};
@@ -101,8 +104,7 @@ fn msgbox(owner: HWND, text: &str, flags: u32) -> i32 {
 fn display_name() -> String {
     let a = app();
     if a.path.is_empty() { return "Untitled".into(); }
-    let start = a.path.iter().rposition(|&c| c == '\\' as u16 || c == '/' as u16).map(|i| i + 1).unwrap_or(0);
-    String::from_utf16_lossy(&a.path[start..])
+    String::from_utf16_lossy(logic::file_name(&a.path))
 }
 
 fn update_title() {
@@ -179,7 +181,7 @@ fn zoom_percent() -> u32 {
 }
 
 fn set_zoom(pct: u32) {
-    let pct = pct.clamp(10, 500);
+    let pct = pct.clamp(logic::ZOOM_MIN, logic::ZOOM_MAX);
     unsafe {
         if pct == 100 { send(app().edit, EM_SETZOOM, 0, 0); } else { send(app().edit, EM_SETZOOM, pct as usize, 100); }
     }
@@ -207,24 +209,7 @@ fn delete_prev_word() {
     let (s, e) = get_sel();
     if s != e { replace_sel(&[]); return; }
     if s == 0 { return; }
-    let start = with_text(|t| {
-        let is_space = |c: u16| c == b' ' as u16 || c == b'\t' as u16;
-        let is_nl = |c: u16| c == b'\r' as u16 || c == b'\n' as u16;
-        let is_word = |c: u16| (c as u32) > 127 || (c as u8 as char).is_ascii_alphanumeric() || c == b'_' as u16;
-        let mut i = s.min(t.len());
-        if i > 0 && is_nl(t[i - 1]) {
-            i -= 1;
-            if i > 0 && t[i] == b'\n' as u16 && t[i - 1] == b'\r' as u16 { i -= 1; }
-            return i;
-        }
-        while i > 0 && is_space(t[i - 1]) { i -= 1; }
-        if i > 0 && is_word(t[i - 1]) {
-            while i > 0 && is_word(t[i - 1]) { i -= 1; }
-        } else if i > 0 && !is_nl(t[i - 1]) {
-            i -= 1;
-        }
-        i
-    });
+    let start = with_text(|t| logic::prev_word_start(t, s));
     unsafe { send(app().edit, EM_SETSEL, start, s as isize) };
     replace_sel(&[]);
 }
@@ -382,7 +367,7 @@ fn new_document() {
     set_document(&[0], Encoding::Utf8, Vec::new());
 }
 
-fn fmt_name(template: &str, name: &str) -> String { template.replace("%%", name) }
+use logic::fmt_name;
 
 /// Returns false if the load failed (an error has been shown).
 fn load_file(path: Vec<u16>) -> bool {
@@ -429,12 +414,20 @@ fn check_save() -> bool {
 fn write_to(path: &[u16]) -> bool {
     let a = app();
     let mut enc = a.encoding;
-    let (mut data, lost) = with_text(|t| text::encode(t, enc));
+    let encode_failed = || {
+        msgbox(app().hwnd, "Not enough memory available to complete this operation.", MB_OK | MB_ICONERROR);
+        false
+    };
+    let Some((mut data, lost)) = with_text(|t| text::encode(t, enc)) else { return encode_failed() };
     if lost {
         let r = msgbox(a.hwnd, "This file contains characters that can't be saved in the ANSI encoding and would be lost.\n\nSave as UTF-8 instead?\n\nYes = save as UTF-8\nNo = save as ANSI anyway\nCancel = don't save",
                        MB_YESNOCANCEL | MB_ICONWARNING);
         match r {
-            IDYES => { enc = Encoding::Utf8; data = with_text(|t| text::encode(t, enc)).0; }
+            IDYES => {
+                enc = Encoding::Utf8;
+                let Some((d, _)) = with_text(|t| text::encode(t, enc)) else { return encode_failed() };
+                data = d;
+            }
             IDNO => {}
             _ => return false,
         }
@@ -509,62 +502,11 @@ fn open_dialog() {
 
 // ---------------------------------------------------------------- find / replace
 
-static FOLD: Global2 = Global2(UnsafeCell::new(None));
-struct Global2(UnsafeCell<Option<Box<[u16]>>>);
-unsafe impl Sync for Global2 {}
-
-/// 64K-entry lowercase table built once with CharLowerBuffW (locale-correct, O(1) per char).
-fn fold_table() -> &'static [u16] {
-    unsafe {
-        let slot = &mut *FOLD.0.get();
-        if slot.is_none() {
-            let mut t: Vec<u16> = (0..=0xFFFFu32).map(|c| c as u16).collect();
-            // Leave surrogates alone; lowercase the rest in one call.
-            CharLowerBuffW(t.as_mut_ptr(), 0xD800);
-            CharLowerBuffW(t.as_mut_ptr().add(0xE000), 0x2000);
-            *slot = Some(t.into_boxed_slice());
-        }
-        slot.as_deref().unwrap_unchecked()
-    }
-}
-
 fn pattern() -> Vec<u16> {
-    let b = &app().find_buf;
-    b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())].to_vec()
+    logic::until_nul(&app().find_buf).to_vec()
 }
 
-fn matches_at(t: &[u16], i: usize, p: &[u16], fold: Option<&[u16]>) -> bool {
-    if i + p.len() > t.len() { return false; }
-    match fold {
-        None => &t[i..i + p.len()] == p,
-        Some(f) => t[i..i + p.len()].iter().zip(p).all(|(&a, &b)| f[a as usize] == f[b as usize]),
-    }
-}
-
-fn find_in(t: &[u16], p: &[u16], from: usize, down: bool, case: bool) -> Option<usize> {
-    if p.is_empty() || p.len() > t.len() { return None; }
-    let fold = if case { None } else { Some(fold_table()) };
-    let last = t.len() - p.len();
-    if down {
-        let first = p[0];
-        let ff = fold.map(|f| f[first as usize]);
-        let mut i = from;
-        while i <= last {
-            let c = t[i];
-            let hit = match (fold, ff) { (Some(f), Some(x)) => f[c as usize] == x, _ => c == first };
-            if hit && matches_at(t, i, p, fold) { return Some(i); }
-            i += 1;
-        }
-        None
-    } else {
-        let mut i = from.min(last + 1);
-        while i > 0 {
-            i -= 1;
-            if matches_at(t, i, p, fold) { return Some(i); }
-        }
-        None
-    }
-}
+fn fold(case: bool) -> Option<&'static [u16]> { if case { None } else { Some(logic::fold_table()) } }
 
 fn search(down: bool) -> bool {
     let a = app();
@@ -572,7 +514,7 @@ fn search(down: bool) -> bool {
     if p.is_empty() { open_find(false); return false; }
     let case = a.fr.Flags & FR_MATCHCASE != 0;
     let (s, e) = get_sel();
-    let found = with_text(|t| find_in(t, &p, if down { e } else { s }, down, case));
+    let found = with_text(|t| logic::find_in(t, &p, if down { e } else { s }, down, fold(case)));
     match found {
         Some(i) => { set_sel(i, i + p.len()); true }
         None => {
@@ -593,9 +535,9 @@ fn open_find(replace: bool) {
         }
         // Seed with a short single-line selection, like the original.
         let (s, e) = get_sel();
-        if e > s && e - s < 128 {
-            let sel = with_text(|t| t[s.min(t.len())..e.min(t.len())].to_vec());
-            if !sel.iter().any(|&c| c == 13 || c == 10) {
+        if e > s {
+            let sel = with_text(|t| logic::find_seed(&t[s.min(t.len())..e.min(t.len())]).map(|x| x.to_vec()));
+            if let Some(sel) = sel {
                 a.find_buf = [0; 256];
                 a.find_buf[..sel.len()].copy_from_slice(&sel);
             }
@@ -621,29 +563,17 @@ fn on_find_msg() {
     let case = f & FR_MATCHCASE != 0;
     if f & FR_FINDNEXT != 0 { search(down); return; }
     let p = pattern();
-    let r = { let b = &a.repl_buf; b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())].to_vec() };
+    let r = logic::until_nul(&a.repl_buf).to_vec();
     if f & FR_REPLACE != 0 {
         let (s, e) = get_sel();
-        let selected_matches = e - s == p.len() && with_text(|t| matches_at(t, s, &p, if case { None } else { Some(fold_table()) }));
+        let selected_matches = e - s == p.len() && with_text(|t| logic::matches_at(t, s, &p, fold(case)));
         if selected_matches { replace_sel(&r); }
         search(true);
     } else if f & FR_REPLACEALL != 0 {
         if p.is_empty() { return; }
-        let out = with_text(|t| {
-            let mut out: Vec<u16> = Vec::with_capacity(t.len());
-            let mut i = 0; let mut n = 0;
-            while let Some(j) = find_in(t, &p, i, true, case) {
-                out.extend_from_slice(&t[i..j]);
-                out.extend_from_slice(&r);
-                i = j + p.len();
-                n += 1;
-            }
-            if n == 0 { return None; }
-            out.extend_from_slice(&t[i..]);
-            Some(out)
-        });
+        let out = with_text(|t| logic::replace_all(t, &p, &r, fold(case)));
         match out {
-            Some(o) => unsafe {
+            Some((o, _)) => unsafe {
                 // One EM_REPLACESEL keeps Replace All as a single undo step and avoids O(n^2) edits.
                 send(a.edit, EM_SETSEL, 0, -1);
                 replace_sel(&o);
@@ -747,15 +677,7 @@ fn search_web() {
     let (s, e) = get_sel();
     if s == e { return; }
     let sel = with_text(|t| String::from_utf16_lossy(&t[s.min(t.len())..e.min(t.len()).min(s + 2048)]));
-    let mut q = String::new();
-    for b in sel.trim().bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => q.push(b as char),
-            b' ' => q.push('+'),
-            _ => q.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    open_url(&format!("https://www.bing.com/search?q={}", q));
+    open_url(&format!("https://www.bing.com/search?q={}", logic::url_query(&sel)));
 }
 
 fn choose_font() {
@@ -840,8 +762,8 @@ fn command(id: u16) {
             IDM_WRAP => toggle_wrap(),
             IDM_FONT => choose_font(),
             IDM_STATUSBAR => show_status(!a.s.status_bar),
-            IDM_ZOOMIN => set_zoom((zoom_percent() / 10 + 1) * 10),
-            IDM_ZOOMOUT => set_zoom(((zoom_percent() + 9) / 10).saturating_sub(1) * 10),
+            IDM_ZOOMIN => set_zoom(logic::zoom_in(zoom_percent())),
+            IDM_ZOOMOUT => set_zoom(logic::zoom_out(zoom_percent())),
             IDM_ZOOMRESET => set_zoom(100),
             IDM_HELP => open_url("https://www.bing.com/search?q=get+help+with+notepad+in+windows"),
             IDM_ABOUT => about(),
@@ -1016,14 +938,21 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
 /// Mimic the original's command line: everything after the exe is one path
 /// (quotes stripped); a leading /p or /P prints it to the default printer.
 fn parse_cmdline() -> (bool, Option<Vec<u16>>) {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let mut print = false;
-    let mut parts: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-    if parts.first().map(|s| s.eq_ignore_ascii_case("/p")).unwrap_or(false) { print = true; parts.remove(0); }
-    if parts.is_empty() { return (print, None); }
-    let joined = parts.join(" ");
-    let p = std::path::absolute(&joined).unwrap_or_else(|_| joined.clone().into());
-    (print, Some(p.to_string_lossy().encode_utf16().collect()))
+    let raw = unsafe {
+        let p = GetCommandLineW();
+        if p.is_null() { return (false, None); }
+        let mut n = 0;
+        while *p.add(n) != 0 { n += 1; }
+        core::slice::from_raw_parts(p, n)
+    };
+    let (print, path) = logic::split_cmdline(raw);
+    // OsString keeps unpaired surrogates, which are legal in NTFS names.
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let path = path.map(|p| match std::path::absolute(std::ffi::OsString::from_wide(&p)) {
+        Ok(abs) => abs.as_os_str().encode_wide().collect(),
+        Err(_) => p,
+    });
+    (print, path)
 }
 
 fn exists(p: &[u16]) -> bool {
@@ -1055,6 +984,12 @@ fn main() {
         RegisterClassExW(&wc);
         a.menu = build_menu();
         a.accel = build_accel();
+        // A saved position on a monitor that has since gone away would open
+        // the window off-screen; let Windows place it instead.
+        if a.s.x != CW_USEDEFAULT {
+            let r = RECT { left: a.s.x, top: a.s.y, right: a.s.x.saturating_add(a.s.w), bottom: a.s.y.saturating_add(a.s.h) };
+            if MonitorFromRect(&r, 0 /* MONITOR_DEFAULTTONULL */) == 0 { a.s.forget_position(); }
+        }
         let s = &a.s;
         // WS_EX_ACCEPTFILES instead of DragAcceptFiles: keeps shell32 off the startup path.
         a.hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, wz!("NotepadRs"), wz!(""), WS_OVERLAPPEDWINDOW,
