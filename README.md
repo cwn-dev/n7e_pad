@@ -31,10 +31,10 @@ A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as
 
 ## Install
 
-Download `notepad-rs.exe` from the Releases page and run it. There is no installer. Preferences are stored in `HKCU\Software\NotepadRs`.
+Download `n7e_pad-<version>-x86_64-windows.exe` (or the `.zip`) from the Releases page and run it. There is no installer. Preferences are stored in `HKCU\Software\NotepadRs`.
 
 ```powershell
-notepad-rs.exe "C:\path\to\file.txt"
+n7e_pad.exe "C:\path\to\file.txt"
 ```
 
 To build it yourself, see [Building from source](#building-from-source).
@@ -83,11 +83,11 @@ Measured with `tools/bench.ps1` (launch until the window is ready; times include
 Requires the Rust `stable-x86_64-pc-windows-gnu` toolchain. Visual Studio is not needed.
 
 ```powershell
-$env:CARGO_TARGET_DIR = "$env:TEMP\notepad-rs-target"   # keeps paths under MAX_PATH
+$env:CARGO_TARGET_DIR = "$env:TEMP\n7e_pad-target"   # keeps paths under MAX_PATH
 cargo build --release
 ```
 
-The executable ends up in `$env:CARGO_TARGET_DIR\release\notepad-rs.exe`.
+The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`.
 
 ### What's where
 

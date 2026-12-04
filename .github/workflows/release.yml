@@ -1,4 +1,4 @@
-# When a GitHub release is published, build notepad-rs.exe from the release's
+# When a GitHub release is published, build n7e_pad.exe from the release's
 # tag and attach it (plus a zip and SHA-256 checksums) to the release page.
 #
 # Re-running the workflow, or running it by hand for an existing tag,
@@ -21,6 +21,9 @@ env:
   CARGO_TERM_COLOR: always
   TOOLCHAIN: stable-x86_64-pc-windows-gnu
   TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  # build.rs bakes this into Help > About (leading "v" stripped), so the app
+  # always reports the release's own version.
+  RELEASE_VERSION: ${{ github.event.release.tag_name || inputs.tag }}
 
 jobs:
   build:
@@ -41,7 +44,8 @@ jobs:
           rustc --version --verbose
 
       - name: Check tag matches Cargo.toml version
-        # Warn only: a mismatch shouldn't block publishing the build.
+        # Warn only: About shows the tag either way, but local builds show the
+        # Cargo.toml version, so the two should be kept in step.
         run: |
           $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
                   Select-Object -First 1).Matches[0].Groups[1].Value
@@ -58,18 +62,18 @@ jobs:
       - name: Check startup imports
         # CLAUDE.md §5: comdlg32 and shell32 must not be static imports.
         run: |
-          $exe = 'target/release/notepad-rs.exe'
+          $exe = 'target/release/n7e_pad.exe'
           $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($exe))
           $bad = [regex]::Matches($text, '(?i)(comdlg32|shell32)\.dll') | ForEach-Object Value
           if ($bad) { Write-Error "Static import found: $($bad -join ', ')"; exit 1 }
 
       - name: Package
         run: |
-          $name = "notepad-rs-$env:TAG-x86_64-windows"
+          $name = "n7e_pad-$env:TAG-x86_64-windows"
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/notepad-rs.exe "dist/$name.exe"
+          Copy-Item target/release/n7e_pad.exe "dist/$name.exe"
           $stage = New-Item -ItemType Directory -Force "stage/$name"
-          Copy-Item target/release/notepad-rs.exe, README.md $stage
+          Copy-Item target/release/n7e_pad.exe, README.md $stage
           if (Test-Path LICENSE*) { Copy-Item LICENSE* $stage }
           Compress-Archive -Path $stage -DestinationPath "dist/$name.zip" -Force
           Push-Location dist

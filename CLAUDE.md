@@ -1,16 +1,16 @@
-# CLAUDE.md — handover notes for notepad-rs
+# CLAUDE.md — handover notes for n7e pad
 
 This file tells future Claude sessions how to work on this project: what it is, how to build and test it, why it was built this way, and what's left to do. Read it before changing anything.
 
 ## 1. What this is
 
-**notepad-rs** is a Rust rewrite of Windows 10 Notepad: `C:\Windows\System32\notepad.exe`, version 10.0.19041, from Windows 10 IoT Enterprise LTSC 2021. It is a native Win32 GUI app with no external crates.
+**n7e pad** (crate and executable `n7e_pad`) is a Rust rewrite of Windows 10 Notepad: `C:\Windows\System32\notepad.exe`, version 10.0.19041, from Windows 10 IoT Enterprise LTSC 2021. It is a native Win32 GUI app with no external crates.
 
 The owner's requirements, in priority order:
 1. Behave like the original Notepad: same menus, shortcuts and file handling.
 2. **Stay fast, especially at startup.** This is an explicit requirement. Don't add anything that slows startup without measuring it (§6).
 
-The Forgejo repo is `craig/n7e_pad` (§8). The crate is still called `notepad-rs`; nobody has asked for it to be renamed.
+The Forgejo repo is `craig/n7e_pad` (§8). The crate and executable were renamed from `notepad-rs` to `n7e_pad` on 2026-12-04. The registry key `HKCU\Software\NotepadRs` and the window class `NotepadRs` kept the old name.
 
 ## 2. How it was produced (and the rule that follows from it)
 
@@ -43,7 +43,7 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 - **MAX_PATH:** the project may sit in a very deep folder (the Claude scratch workspace), and build scripts then fail with "The system cannot find the path specified (os error 3)". Always set a short target directory:
   ```powershell
   $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
-  $env:CARGO_TARGET_DIR = "$env:TEMP\notepad-rs-target"
+  $env:CARGO_TARGET_DIR = "$env:TEMP\n7e_pad-target"
   cargo build --release
   ```
 - **Don't use `#[link(kind = "raw-dylib")]`.** On the GNU target it needs `dlltool`, which needs an assembler (`as`), and the toolchain doesn't ship one. We link normally against the MinGW import libraries bundled in `lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained/`. Those cover kernel32, user32, gdi32, comctl32, comdlg32, shell32, advapi32, ole32, winspool and others. If you need a DLL that isn't covered, load it lazily (see below).
@@ -89,7 +89,7 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 
 **Baseline** (`tools/bench.ps1`, launch until `WaitForInputIdle` and the main window exists; the times include about 50 ms of `Start-Process` overhead):
 
-| | system notepad.exe | notepad-rs |
+| | system notepad.exe | n7e_pad |
 |---|---|---|
 | Empty window | 82 ms median | 77 ms median |
 | 22 MB file (400k lines) | 279 ms | 209 ms |
