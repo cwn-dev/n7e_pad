@@ -1044,9 +1044,11 @@ fn main() {
         let a = app();
         a.fr.Flags = FR_DOWN;
 
+        // Icon group 1 is embedded by build.rs. With hIconSm = 0, Windows picks the
+        // small (title bar) size from the same group.
         let wc = WNDCLASSEXW {
             cbSize: core::mem::size_of::<WNDCLASSEXW>() as u32, style: 0, lpfnWndProc: wndproc,
-            cbClsExtra: 0, cbWndExtra: 0, hInstance: hinst, hIcon: LoadIconW(0, IDI_APPLICATION),
+            cbClsExtra: 0, cbWndExtra: 0, hInstance: hinst, hIcon: LoadIconW(hinst, 1 as *const u16),
             hCursor: LoadCursorW(0, IDC_ARROW), hbrBackground: 6 /* COLOR_WINDOW+1 */,
             lpszMenuName: null(), lpszClassName: wz!("NotepadRs"), hIconSm: 0,
         };
