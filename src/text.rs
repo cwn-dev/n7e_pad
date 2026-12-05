@@ -56,9 +56,8 @@ pub fn read_file(path: &[u16]) -> Result<Vec<u8>, LoadError> {
             let want = ((size as usize - total).min(1 << 30)) as u32;
             let mut got = 0u32;
             if ReadFile(h, buf.as_mut_ptr().add(total), want, &mut got, null_mut()) == 0 {
-                let e = GetLastError();
                 CloseHandle(h);
-                let _ = e; return Err(LoadError::Other);
+                return Err(LoadError::Other);
             }
             if got == 0 { break; }
             total += got as usize;
@@ -137,32 +136,37 @@ fn mb_to_wide(cp: u32, s: &[u8]) -> Vec<u16> {
 /// when saving as ANSI would replace characters with '?'. `None` means the
 /// conversion failed, so the caller must not write an empty or partial file.
 pub fn encode(text: &[u16], enc: Encoding) -> Option<(Vec<u8>, bool)> {
-    unsafe {
-        match enc {
-            Encoding::Utf16Le | Encoding::Utf16Be => {
-                let mut out = Vec::with_capacity(text.len() * 2 + 2);
-                let le = enc == Encoding::Utf16Le;
-                out.extend_from_slice(if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
-                for &c in text { out.extend_from_slice(&if le { c.to_le_bytes() } else { c.to_be_bytes() }); }
-                Some((out, false))
-            }
-            Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Ansi => {
-                let mut out = Vec::new();
-                if enc == Encoding::Utf8Bom { out.extend_from_slice(&[0xEF, 0xBB, 0xBF]); }
-                if text.is_empty() { return Some((out, false)); }
-                let len = i32::try_from(text.len()).ok()?;
-                let cp = if enc == Encoding::Ansi { CP_ACP } else { CP_UTF8 };
-                let mut used: BOOL = 0;
-                let used_ptr = if enc == Encoding::Ansi { &mut used as *mut BOOL } else { null_mut() };
-                let n = WideCharToMultiByte(cp, 0, text.as_ptr(), len, null_mut(), 0, null(), null_mut());
+    match enc {
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            let mut out = Vec::with_capacity(text.len() * 2 + 2);
+            let le = enc == Encoding::Utf16Le;
+            out.extend_from_slice(if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
+            for &c in text { out.extend_from_slice(&if le { c.to_le_bytes() } else { c.to_be_bytes() }); }
+            Some((out, false))
+        }
+        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Ansi => {
+            let mut out = Vec::new();
+            if enc == Encoding::Utf8Bom { out.extend_from_slice(&[0xEF, 0xBB, 0xBF]); }
+            if text.is_empty() { return Some((out, false)); }
+            let len = i32::try_from(text.len()).ok()?;
+            // As in the original: without WC_NO_BEST_FIT_CHARS, Windows silently saves a
+            // look-alike (Ł as L) and doesn't report it. UTF-8, which can also be the
+            // ANSI code page, accepts neither that flag nor the report.
+            let cp = if enc == Encoding::Ansi { unsafe { GetACP() } } else { CP_UTF8 };
+            let lossy = cp != CP_UTF8;
+            let flags = if lossy { WC_NO_BEST_FIT_CHARS } else { 0 };
+            let mut used: BOOL = 0;
+            let used_ptr: *mut BOOL = if lossy { &mut used } else { null_mut() };
+            unsafe {
+                let n = WideCharToMultiByte(cp, flags, text.as_ptr(), len, null_mut(), 0, null(), null_mut());
                 if n <= 0 { return None; }
                 let start = out.len();
                 out.reserve(n as usize);
-                let got = WideCharToMultiByte(cp, 0, text.as_ptr(), len, out.as_mut_ptr().add(start), n, null(), used_ptr);
+                let got = WideCharToMultiByte(cp, flags, text.as_ptr(), len, out.as_mut_ptr().add(start), n, null(), used_ptr);
                 if got != n { return None; }
                 out.set_len(start + n as usize);
-                Some((out, used != 0))
             }
+            Some((out, used != 0))
         }
     }
 }

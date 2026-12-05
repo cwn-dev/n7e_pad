@@ -31,7 +31,8 @@ To re-run the analysis, use `analyzeHeadless.bat <projdir> np -import notepad.ex
 | Line endings use `EM_SETENDOFLINE`/`EM_GETENDOFLINE` (0x150C/0x150D). The control keeps LF and CR natively, so **nothing is converted on load or save** | `set_document()` |
 | Status-bar Ln/Col is driven by `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)` on the caret, scoped to the process | `caret_event()`, `show_status()` |
 | Encoding is detected in this order: UTF-8 BOM, then FF FE, then FE FF, then `IsTextUnicode` (ignored for files under 100 bytes that only pass its statistics test), then strict UTF-8, then ANSI. See `FUN_140008074` in the decompilation | `text::detect()` |
-| Message loop order: accelerators, then `IsDialogMessage` for the Find dialog, then a second accelerator table, then translate and dispatch | `main()` loop. It uses one table. |
+| Message loop order: a first accelerator table, then `IsDialogMessage` for the Find dialog, then the `SlipUpAcc` table, then translate and dispatch. The first table's handle is never set (the only `LoadAcceleratorsW` fills the second), so in effect `IsDialogMessage` comes first and shortcuts don't fire while the Find dialog has focus | `main()` loop, with one table |
+| Saving as ANSI converts with `GetACP()`, `WC_NO_BEST_FIT_CHARS` (0x400) and `lpUsedDefaultChar`, so a character Windows would swap for a look-alike (Ł → L) counts as lost and brings up the prompt. UTF-8 takes flags 0. On a UTF-8 ACP (65001) the original's call fails and it prompts on every ANSI save; ours converts as UTF-8 | `text::encode()` |
 | The command line is the whole remainder of `GetCommandLineW` after the quote-aware program name, as one path with quotes stripped; `/p` means print. Runs of spaces are kept | `logic::split_cmdline()` |
 | Loaded text has every NUL replaced with a space | `logic::nul_to_space()`, called from `text::decode()` |
 | Open and Save As use `IFileOpenDialog`/`IFileSaveDialog` + `IFileDialogCustomize`: visual group 2 "&Encoding:" (string 46) holding combo 1, items Auto-Detect (0, Open only), ANSI (1), UTF-16 LE (2), UTF-16 BE (3), UTF-8 (5), UTF-8 with BOM (4) in that order, plus GB18030 (6) when the ACP is 936 (not copied). Open makes the group prominent and starts on Auto-Detect; Save As selects the current encoding, else `iDefaultEncoding` (default 5, UTF-8). `FOS_FORCEFILESYSTEM`; Save As uses `SetSaveAsItem` for an existing path. If COM fails (not Cancel) it falls back to `GetOpenFileNameW` with hook + dialog template 15; see `FUN_140008240`, `FUN_140008794`, `FUN_140008af8` | `filedlg.rs`. The fallback here is the plain dialog with no picker |
@@ -76,6 +77,7 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 
 ### Conventions and invariants
 - **Global state:** `app()` returns `&'static mut App` from an `UnsafeCell` static. The UI is single-threaded, so that is sound in practice. Re-entrancy through `SendMessage` is real, so **don't hold an `app()` borrow across a call that can re-enter the window procedure** if you can avoid it: call `app()` again afterwards.
+- **`unsafe`:** nearly all of it is Win32 FFI and can't go. Put it around the FFI calls rather than whole functions, so safe code isn't hidden inside (`command()`, `text::encode()`). The two hazards the compiler can't check are `app()`'s aliased `&mut` (above) and `with_text`'s closure rule (below). Making `app()` sound would mean moving `App`'s fields into `Cell`s; not judged worth it (2026-12-05).
 - **Wide strings:** use `wz!("literal")` for constants; it is evaluated at compile time with no allocation. Use `wide(&str)` for strings built at runtime.
 - **Reading the text:** `with_text(|&[u16]| …)` borrows the edit control's buffer directly through `EM_GETHANDLE` and `LocalLock`, without copying. Don't send messages that change the text inside that closure.
 - **Selection:** use `get_sel()`, which passes pointers to `EM_GETSEL`. The packed return value of `EM_GETSEL` truncates at 65535.
@@ -92,7 +94,7 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 3. **`WS_EX_ACCEPTFILES` replaces `DragAcceptFiles`**, which would load shell32 at startup. `DragQueryFileW` is lazy.
 4. **The status bar is created lazily**, along with `InitCommonControlsEx` and the caret WinEvent hook, and only when it's visible. The hook is removed when the status bar is hidden.
 5. **The case-folding table for Find** (64K `u16`, built with `CharLowerBuffW`) is built on the first case-insensitive search, not at startup.
-6. **Loading a file** takes one `ReadFile` into a buffer of the right size, one `MultiByteToWideChar` and one `WM_SETTEXT`, with no line-ending conversion. Pure-ASCII and UTF-8 files go through `str::from_utf8` validation. `IsTextUnicode` is skipped unless the first 4 KB contains a NUL byte.
+6. **Loading a file** takes one `ReadFile` into a buffer of the right size, `MultiByteToWideChar` (a sizing call, then the conversion) and one `WM_SETTEXT`, with no line-ending conversion. Converting straight into a buffer as long as the input (UTF-8 and the ANSI code pages never yield more UTF-16 units than bytes) would skip the sizing call; untried. Pure-ASCII and UTF-8 files go through `str::from_utf8` validation. `IsTextUnicode` is skipped unless the first 4 KB contains a NUL byte.
 
 **Baseline** (`tools/bench.ps1`, launch until `WaitForInputIdle` and the main window exists; the times include about 50 ms of `Start-Process` overhead):
 
@@ -111,7 +113,7 @@ Re-run this after any change that touches startup or loading. Adding a crate, a 
 |---|---|---|
 | Unit | `src/tests/unit.rs` | `logic`, `text` (detect/decode/encode, files on disk, hard links), `settings::sanitize`, `wz!`, the Go To dialog template (actually instantiated) |
 | Property fuzzing | `src/tests/fuzz.rs` | Random input against reference implementations and invariants: find/replace vs naive versions, decode never leaves a NUL, UTF-16/UTF-8/ANSI round trips, Ctrl+Backspace always progresses, command-line round trips, print wrapping, settings clamping |
-| End-to-end | `tests/gui.rs` | Launches the real exe and drives it with window messages: every encoding and line-ending kept on save, NUL handling, missing-file prompt (Yes/No/Cancel), close prompts, Replace All (one undo step), Find Next/Previous/not found, wrap-around (status text, saved options), Go To (incl. out of range), word wrap state carry-over, settings persistence, junk/off-screen registry values |
+| End-to-end | `tests/gui.rs` | Launches the real exe and drives it with window messages: every encoding and line-ending kept on save, the ANSI-loss prompt (also for look-alikes such as Ł), NUL handling, missing-file prompt (Yes/No/Cancel), close prompts, Replace (only a selected match, then the next), Replace All (one undo step), Find Next/Previous/not found, wrap-around (status text, saved options), Go To (incl. out of range), word wrap state carry-over, settings persistence, the saved window position reopening exactly (normal and maximized), junk/off-screen registry values |
 | Monkey | `tests/monkey.rs` | Thousands of random keystrokes, selections and menu commands; checks the app stays alive and responsive with no error box, and that Save writes exactly the on-screen text |
 
 Knobs: `N7E_FUZZ_ITERS` (cases per property, default 10000), `N7E_MONKEY_STEPS` (default 1500), `N7E_FUZZ_SEED` (number, `0x…` or `random`; each test prints its seed, so replay a failure with that value). `.github/workflows/fuzz.yml` runs 2M cases per property and 20k monkey steps nightly with random seeds. A 1M-case run takes about 10 s in release.
@@ -129,7 +131,7 @@ Older scripted checks, all in `tools/`:
 
 The fixtures used so far are generated on the fly: UTF-8 with LF and non-ASCII text, UTF-16 LE with BOM, ANSI (`caf\xE9`), and a 22 MB CRLF file.
 
-**Not covered by any test yet:** Print, Page Setup, Font dialog, the plain fallback Open/Save As dialogs, drag-and-drop (WM_DROPFILES needs an HDROP in the target process), `/p` (would print to the real default printer), clipboard commands, and moving the window to a monitor with a different DPI.
+**Not covered by any test yet:** Print, Page Setup, Font dialog, the plain fallback Open/Save As dialogs, drag-and-drop (WM_DROPFILES needs an HDROP in the target process), `/p` (would print to the real default printer), clipboard commands, moving the window to a monitor with a different DPI, and the out-of-memory paths (Open and Word Wrap keep the document when the edit control can't take the text). The window-position test only catches the creep it guards against (saved workspace coordinates read as screen ones; see `main()`) when the taskbar is at the top or left.
 
 ## 7. Known gaps and future work
 
