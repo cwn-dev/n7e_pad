@@ -427,6 +427,7 @@ pub const ERROR_ACCESS_DENIED: u32 = 5;
 pub const CP_ACP: u32 = 0;
 pub const CP_UTF8: u32 = 65001;
 pub const MB_ERR_INVALID_CHARS: u32 = 8;
+pub const WC_NO_BEST_FIT_CHARS: u32 = 0x400;
 
 pub const HKEY_CURRENT_USER: HKEY = 0x8000_0001u32 as i32 as isize;
 pub const KEY_READ: u32 = 0x20019;

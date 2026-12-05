@@ -322,9 +322,15 @@ fn encode_each_encoding() {
 fn encode_ansi_reports_loss() {
     let (b, lost) = text::encode(&w("plain"), Encoding::Ansi).unwrap();
     assert_eq!((b, lost), (b"plain".to_vec(), false));
+    if unsafe { GetACP() } != 1252 { return; }
     // CJK and emoji aren't in any single-byte Western code page.
     let (_, lost) = text::encode(&w("\u{4E2D}\u{1F600}"), Encoding::Ansi).unwrap();
-    if unsafe { GetACP() } == 1252 { assert!(lost); }
+    assert!(lost);
+    // Ł isn't in 1252 either, but Windows has a look-alike for it (L) that it
+    // would save without saying so. It must be reported like any other loss.
+    assert_eq!(text::encode(&w("\u{141}"), Encoding::Ansi).unwrap(), (b"?".to_vec(), true));
+    // What 1252 does hold is kept, including 0x80..0x9F.
+    assert_eq!(text::encode(&w("\u{20AC}\u{e9}"), Encoding::Ansi).unwrap(), (b"\x80\xE9".to_vec(), false));
 }
 
 #[test]
