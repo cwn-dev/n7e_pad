@@ -18,7 +18,7 @@ A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as
 - CRLF, LF and CR line endings are kept as they are.
 - UTF-8, UTF-16 and ANSI are detected on open and preserved on save, or picked in the Open and Save As dialogs' Encoding box.
 - Files are saved in place, so permissions, attributes and hard links are kept.
-- Find, Replace (Replace All is a single undo step) and Go To.
+- Find with wrap-around, Replace (Replace All is a single undo step) and Go To.
 - Zoom, word wrap, font selection and a status bar.
 - Printing and Page Setup.
 - Plugins: DLLs dropped into a `plugins` folder next to the exe. Vim keys come as one (see [Vim keys](#vim-keys) and [Plugins](#plugins)).
@@ -79,9 +79,12 @@ The plugin gets the keystrokes and mouse clicks sent to the text area, and a cal
 
 ## Not implemented yet
 
-- Custom header and footer in Page Setup. Printing uses the file name as the header and "Page N" as the footer.
-- Wrap-around in Find, and the Send Feedback menu item.
-- Hiding known extensions in the title bar (the original shows `file`, this shows `file.txt`).
+- The Send Feedback menu item.
+
+## Differences by design
+
+- The title bar always shows the file's extension (`file.txt`), even when Explorer hides known extensions.
+- Page Setup has no custom header and footer fields. Printing uses the file name as the header and "Page N" as the footer.
 
 ---
 

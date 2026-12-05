@@ -481,6 +481,10 @@ pub const FR_REPLACEALL: u32 = 0x20;
 pub const FR_DIALOGTERM: u32 = 0x40;
 pub const FR_HIDEWHOLEWORD: u32 = 0x10000;
 pub const FR_NOWHOLEWORD: u32 = 0x1000;
+/// Windows 10 1809+: show the "Wrap around" check box in Find / Replace.
+pub const FR_SHOWWRAPAROUND: u32 = 0x40000;
+/// The "Wrap around" check box state (in and out).
+pub const FR_WRAPAROUND: u32 = 0x100000;
 
 pub const PD_RETURNDC: u32 = 0x100;
 pub const PD_NOPAGENUMS: u32 = 0x8;

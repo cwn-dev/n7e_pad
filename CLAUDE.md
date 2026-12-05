@@ -35,6 +35,7 @@ To re-run the analysis, use `analyzeHeadless.bat <projdir> np -import notepad.ex
 | The command line is the whole remainder of `GetCommandLineW` after the quote-aware program name, as one path with quotes stripped; `/p` means print. Runs of spaces are kept | `logic::split_cmdline()` |
 | Loaded text has every NUL replaced with a space | `logic::nul_to_space()`, called from `text::decode()` |
 | Open and Save As use `IFileOpenDialog`/`IFileSaveDialog` + `IFileDialogCustomize`: visual group 2 "&Encoding:" (string 46) holding combo 1, items Auto-Detect (0, Open only), ANSI (1), UTF-16 LE (2), UTF-16 BE (3), UTF-8 (5), UTF-8 with BOM (4) in that order, plus GB18030 (6) when the ACP is 936 (not copied). Open makes the group prominent and starts on Auto-Detect; Save As selects the current encoding, else `iDefaultEncoding` (default 5, UTF-8). `FOS_FORCEFILESYSTEM`; Save As uses `SetSaveAsItem` for an existing path. If COM fails (not Cancel) it falls back to `GetOpenFileNameW` with hook + dialog template 15; see `FUN_140008240`, `FUN_140008794`, `FUN_140008af8` | `filedlg.rs`. The fallback here is the plain dialog with no picker |
+| Find / Replace pass `FR_SHOWWRAPAROUND` (0x40000, Windows 10 1809+ comdlg32) for the "Wrap around" box, plus `FR_WRAPAROUND` (0x100000) and `FR_MATCHCASE` from settings; Find sets `FR_DOWN` unless `fReverse`, Replace always. Each FINDMSGSTRING message stores direction, match case and wrap back. `fReverse`, `fWrapAround`, `fMatchCase` are saved only if Find/Replace was used this session. A wrapped hit puts string 55 " Found next from the top" (down) or 54 " Found next from the bottom" (up) in status-bar part 0; a normal hit and closing the dialog clear it. See `FUN_14001c898` | `search()`, `open_find()`, `on_find_msg()`, `logic::find_next()`, `settings.rs` |
 | Command ids are listed below | `IDM_*` constants, which match the original exactly |
 
 Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, New Window 8, Undo 16, Find 21, Find Next 22, Replace 23, Go To 24, Select All 25, Time/Date 26, Status Bar 27, Search with Bing 28, Find Previous 29, Word Wrap 32, Font 33, Zoom In 34, Zoom Out 35, Restore Zoom 36, Help 64, About 65, Cut 768, Copy 769, Paste 770, Delete 771.
@@ -54,6 +55,7 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
   - Piping a here-string into a native exe doesn't work, so use `git commit -F <file>`.
   - An empty string argument needs `'""'`.
   - `2>&1` wraps stderr lines in error records, so pipe through `% { "$_" }`.
+  - `Get-Content -Raw` reads BOM-less UTF-8 as ANSI (mangling `§`, `→`, `—`), and `Set-Content -Encoding utf8` adds a BOM. Edit files with the editor tools, or `[IO.File]::ReadAllText`/`WriteAllText` with `New-Object Text.UTF8Encoding $false`. Write commit message files the same way, or the subject starts with a BOM.
 
 ## 4. Code map
 
@@ -138,7 +140,7 @@ Re-run this after any change that touches startup or loading. Adding a crate, a 
 | Unit | `src/tests/unit.rs` | `logic`, `text` (detect/decode/encode, files on disk, hard links), `settings::sanitize`, `wz!`, the Go To dialog template (actually instantiated) |
 | Vim engine | `plugins/vim/src/engine.rs` (`mod tests`; `cargo test -p n7e_vim`) | Key sequences against a plain buffer: motions, operators, text objects, `.` repeat, Visual mode, search, ex commands |
 | Property fuzzing | `src/tests/fuzz.rs` | Random input against reference implementations and invariants: find/replace vs naive versions, decode never leaves a NUL, UTF-16/UTF-8/ANSI round trips, Ctrl+Backspace always progresses, command-line round trips, print wrapping, settings clamping |
-| End-to-end | `tests/gui.rs` | Launches the real exe and drives it with window messages: every encoding and line-ending kept on save, NUL handling, missing-file prompt (Yes/No/Cancel), close prompts, Replace All (one undo step), Find Next/Previous/not found, Go To (incl. out of range), word wrap state carry-over, settings persistence, junk/off-screen registry values, plugins (Vim keys only with `vim.dll`, editing, `:w`, `:q!`, `u` after each kind of change; a plugin gets keystrokes; empty, non-DLL, export-less, refusing, wrong-version and short-struct DLLs are skipped quietly and listed as not loaded in About) |
+| End-to-end | `tests/gui.rs` | Launches the real exe and drives it with window messages: every encoding and line-ending kept on save, NUL handling, missing-file prompt (Yes/No/Cancel), close prompts, Replace All (one undo step), Find Next/Previous/not found, wrap-around (status text, saved options), Go To (incl. out of range), word wrap state carry-over, settings persistence, junk/off-screen registry values, plugins (Vim keys only with `vim.dll`, editing, `:w`, `:q!`, `u` after each kind of change; a plugin gets keystrokes; empty, non-DLL, export-less, refusing, wrong-version and short-struct DLLs are skipped quietly and listed as not loaded in About) |
 | Monkey | `tests/monkey.rs` | Thousands of random keystrokes, selections and menu commands; checks the app stays alive and responsive with no error box, and that Save writes exactly the on-screen text. `monkey_vim` does the same with `plugins\vim.dll` loaded (no `:`, so it can't type `:q`) |
 
 **Plugins in the end-to-end tests:** Cargo doesn't build another member's `cdylib` for an integration test, so `plugin_build_dir()` in `tests/common/mod.rs` runs `cargo build -p n7e_vim -p n7e_testplug` once per test binary, in its own target folder (`<target>\plugin-tests`) so it never waits on the outer cargo's lock, in the same profile as the tests. `Install` copies the exe into a temp folder with the chosen `plugins\` files, so tests with and without plugins can run side by side; tests that don't use `Install` run the exe from the target folder, which has no `plugins` folder.
@@ -165,13 +167,15 @@ The fixtures used so far are generated on the fly: UTF-8 with LF and non-ASCII t
 Highest value first:
 1. Encoding picker leftovers (the picker itself was added on 2026-12-05): no GB18030 item for the 936 code page, no `iDefaultEncoding` setting (new files are always UTF-8, the original's default), and the COM-failure fallback has no picker (the original's uses a hook + template). The ANSI-loss prompt is our own Yes/No/Cancel wording, not the original's string 27 (OK/Cancel).
 2. `.LOG`: the original appends the time and date when it opens a file whose text starts with `.LOG` (seen in the decompiled loader next to the NUL→space loop). Not implemented.
-3. Find: no wrap-around or whole-word option (the standard dialog hides whole-word). The original has strings for "Found next from the top/bottom".
-4. Page Setup: no custom header or footer fields. The original supports `&f &p &d &t &l &c &r` codes.
-5. The title bar shows the extension (`big.txt`); the original follows Explorer's "hide known extensions" setting. Don't fix this by loading shell32 at startup (it breaks §5); `SHGetFileInfo` is shell32.
-6. No Send Feedback item. The About box is an in-memory dialog (icon, version, the list of plugins from `logic::plugin_list`).
-7. Possible speed-up: the Find case-insensitive search is a naive O(n·m) scan with a fast first-character check, which is fine for normal files.
-8. Known lossy edges, documented by tests rather than fixed: an odd trailing byte in a UTF-16 file is dropped; unpaired surrogates become U+FFFD when saved as UTF-8 (no warning, unlike ANSI); text starting with U+FEFF saved as UTF-8 without BOM reads back as UTF-8 with BOM.
-9. Vim keys: plain-text search only (no regex), one unnamed register (not the clipboard), single-level undo (the control's), no macros, marks, Replace mode or visual block. On the first line, `u` after `O` removes the typed text but leaves the new empty line. `Ctrl+F` and `Ctrl+E` stay Notepad's Find and Bing search, so Vim's page-down and scroll-line keys are missing; `Ctrl+B` is there.
+3. Find: no whole-word option (the original hides it too, with `FR_HIDEWHOLEWORD`). The original also treats a Select All selection as "search from the top"; not copied.
+4. No Send Feedback item. The About box is an in-memory dialog (icon, version, the list of plugins from `logic::plugin_list`).
+5. Possible speed-up: the Find case-insensitive search is a naive O(n·m) scan with a fast first-character check, which is fine for normal files.
+6. Known lossy edges, documented by tests rather than fixed: an odd trailing byte in a UTF-16 file is dropped; unpaired surrogates become U+FFFD when saved as UTF-8 (no warning, unlike ANSI); text starting with U+FEFF saved as UTF-8 without BOM reads back as UTF-8 with BOM.
+7. Vim keys: plain-text search only (no regex), one unnamed register (not the clipboard), single-level undo (the control's), no macros, marks, Replace mode or visual block. On the first line, `u` after `O` removes the typed text but leaves the new empty line. `Ctrl+F` and `Ctrl+E` stay Notepad's Find and Bing search, so Vim's page-down and scroll-line keys are missing; `Ctrl+B` is there.
+
+**Decided not to do** (the user, 2026-12-05; listed under "Differences by design" in the README):
+- Hiding known extensions in the title bar. The original follows Explorer's setting; n7e pad always shows the extension.
+- Custom header and footer in Page Setup (the original's `&f &p &d &t &l &c &r` codes). Printing keeps the file name header and "Page N" footer.
 
 ## 8. Git and publishing workflow
 

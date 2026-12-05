@@ -134,6 +134,16 @@ fn fuzz_find_matches_reference() {
             assert!(matches_at(&t, j, &p, f));
             assert!(if down { j >= from } else { j < from });
         }
+        // Wrap-around: the same hit when there is one past the selection,
+        // otherwise the first (down) or last (up) match in the whole text.
+        let (s, e) = { let a = r.below(t.len() + 1); let b = r.below(t.len() + 1); (a.min(b), a.max(b)) };
+        let wrap = r.chance(2);
+        let want = match ref_find(&t, &p, if down { e } else { s }, down, f) {
+            Some(j) => Some((j, false)),
+            None if wrap => ref_find(&t, &p, if down { 0 } else { t.len() }, down, f).map(|j| (j, true)),
+            None => None,
+        };
+        assert_eq!(find_next(&t, &p, s, e, down, wrap, f), want, "case {i}: t={t:?} p={p:?} sel={s}..{e} down={down} wrap={wrap}");
     }
 }
 

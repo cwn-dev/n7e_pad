@@ -491,6 +491,47 @@ fn find_next_previous_and_not_found() {
 }
 
 #[test]
+fn find_wraps_around_when_enabled() {
+    let key = new_key();
+    reg_set_dword(&key, "fWrapAround", 1);
+    let d = TempDir::new("wrap_find");
+    let pad = Pad::launch_with_key(&format!("\"{}\"", d.file("f.txt", b"ab xx ab xx ab").display()), Some(&key));
+    pad.wait_visible();
+    let status = child_of_class(pad.hwnd, "msctls_statusbar32").expect("status bar");
+    // SB_GETTEXTLENGTHW: low word is the length of part 0.
+    let part0_len = || send(status, 0x40C, 0, 0) & 0xFFFF;
+
+    // Seed the pattern through the dialog; the Wrap around box comes up checked.
+    pad.set_sel(0, 2);
+    pad.command_async(IDM_FIND);
+    let dlg = pad.dialog("Find");
+    let wrap_box = descendants(dlg).into_iter().find(|&h| try_get_text(h).is_some_and(|s| s.replace('&', "") == "Wrap around"))
+        .expect("Wrap around check box");
+    assert_eq!(send(wrap_box, BM_GETCHECK, 0, 0), 1, "checked from fWrapAround");
+    pad.press(dlg, IDCANCEL);
+    wait_for("find closed", || pad.find_dialog("Find").is_none().then_some(()));
+
+    pad.set_sel(12, 14);
+    pad.command(IDM_FINDNEXT);
+    assert!(!pad.has_message_box(), "no Cannot find box");
+    assert_eq!(pad.sel(), (0, 2), "wrapped to the top");
+    assert_eq!(part0_len(), " Found next from the top".len());
+    pad.command(IDM_FINDNEXT);
+    assert_eq!(pad.sel(), (6, 8));
+    assert_eq!(part0_len(), 0, "cleared by a find that didn't wrap");
+
+    pad.set_sel(0, 2);
+    pad.command(IDM_FINDPREV);
+    assert_eq!(pad.sel(), (12, 14), "wrapped to the bottom");
+    assert_eq!(part0_len(), " Found next from the bottom".len());
+    pad.close_discarding();
+    assert_eq!(reg_query(&key, "fWrapAround"), Some(1), "saved after Find was used");
+    assert_eq!(reg_query(&key, "fMatchCase"), Some(0));
+    assert_eq!(reg_query(&key, "fReverse"), Some(0));
+    reg_delete(&key);
+}
+
+#[test]
 fn go_to_line() {
     let d = TempDir::new("goto");
     let pad = Pad::open(&d.file("g.txt", b"l1\r\nl2\nl3"));
