@@ -9,6 +9,7 @@
 
 #[macro_use]
 mod ffi;
+mod filedlg;
 mod logic;
 mod print;
 mod settings;
@@ -457,13 +458,16 @@ fn new_document() {
 use logic::fmt_name;
 
 /// Returns false if the load failed (an error has been shown).
-fn load_file(path: Vec<u16>) -> bool {
+fn load_file(path: Vec<u16>) -> bool { load_file_as(path, None) }
+
+/// `forced`: the encoding picked in the Open dialog; `None` detects it.
+fn load_file_as(path: Vec<u16>, forced: Option<Encoding>) -> bool {
     let mut z = path.clone();
     z.push(0);
     let name = String::from_utf16_lossy(&path);
     match text::read_file(&z) {
         Ok(bytes) => {
-            let enc = text::detect(&bytes);
+            let enc = forced.unwrap_or_else(|| text::detect(&bytes));
             let wide_text = text::decode(&bytes, enc);
             drop(bytes);
             set_document(&wide_text, enc, path);
@@ -498,9 +502,8 @@ fn check_save() -> bool {
     }
 }
 
-fn write_to(path: &[u16]) -> bool {
+fn write_to(path: &[u16], mut enc: Encoding) -> bool {
     let a = app();
-    let mut enc = a.encoding;
     let encode_failed = || {
         msgbox(app().hwnd, "Not enough memory available to complete this operation.", MB_OK | MB_ICONERROR);
         false
@@ -547,8 +550,16 @@ fn save(force_dialog: bool) -> bool {
     let a = app();
     if !force_dialog && !a.path.is_empty() {
         let p = a.path.clone();
-        return write_to(&p);
+        return write_to(&p, a.encoding);
     }
+    let (hwnd, enc, cur) = (a.hwnd, a.encoding, a.path.clone());
+    match filedlg::save_as(hwnd, &cur, enc) {
+        filedlg::Outcome::Chosen((p, e)) => return write_to(&p, e),
+        filedlg::Outcome::Cancelled => return false,
+        filedlg::Outcome::Unavailable => {}
+    }
+    // Plain dialog without an encoding picker: keep the current encoding.
+    let a = app();
     let mut buf = vec![0u16; 32768];
     let initial: Vec<u16> = if a.path.is_empty() { "*.txt".encode_utf16().collect() } else { a.path.clone() };
     buf[..initial.len().min(32767)].copy_from_slice(&initial[..initial.len().min(32767)]);
@@ -565,11 +576,17 @@ fn save(force_dialog: bool) -> bool {
     if unsafe { GetSaveFileNameW(&mut ofn) } == 0 { return false; }
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     let p = buf[..n].to_vec();
-    write_to(&p)
+    write_to(&p, enc)
 }
 
 fn open_dialog() {
     if !check_save() { return; }
+    match filedlg::open(app().hwnd) {
+        filedlg::Outcome::Chosen((p, e)) => { load_file_as(p, e); return; }
+        filedlg::Outcome::Cancelled => return,
+        filedlg::Outcome::Unavailable => {}
+    }
+    // Plain dialog without an encoding picker: detect the encoding.
     let a = app();
     let mut buf = vec![0u16; 32768];
     let filter = file_filter();
