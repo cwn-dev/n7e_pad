@@ -209,6 +209,98 @@ fn saving_a_shorter_text_truncates_the_file() {
     pad.close_discarding();
 }
 
+// ---------------------------------------------------------------- encoding picker (Open / Save As)
+
+#[test]
+fn open_dialog_offers_the_originals_encodings() {
+    let pad = Pad::empty();
+    pad.wait_visible();
+    pad.command_async(IDM_OPEN);
+    let dlg = pad.dialog("Open");
+    assert_eq!(combo_items(encoding_combo(dlg)),
+               ["Auto-Detect", "ANSI", "UTF-16 LE", "UTF-16 BE", "UTF-8", "UTF-8 with BOM"]);
+    assert_eq!(chosen_encoding(dlg), "Auto-Detect");
+    pad.press(dlg, IDCANCEL);
+    wait_for("Open dialog closed", || pad.find_dialog("Open").is_none().then_some(()));
+    assert!(pad.responsive());
+    pad.close_discarding();
+}
+
+#[test]
+fn opening_with_a_chosen_encoding_skips_detection() {
+    let d = TempDir::new("openas");
+    let p = d.file("abcd.txt", b"abcd");
+    let pad = Pad::empty();
+    pad.wait_visible();
+    // Forced UTF-16 LE: the four bytes become two characters.
+    pad.command_async(IDM_OPEN);
+    let dlg = pad.dialog("Open");
+    choose_encoding(dlg, "UTF-16 LE");
+    submit_file_dialog(dlg, &p);
+    wait_for("file loaded as UTF-16 LE", || (pad.text() == "\u{6261}\u{6463}").then_some(()));
+    assert_eq!(pad.title(), "abcd.txt - Notepad");
+    // Auto-Detect again: plain ASCII.
+    pad.command_async(IDM_OPEN);
+    let dlg = pad.dialog("Open");
+    assert_eq!(chosen_encoding(dlg), "Auto-Detect", "the choice isn't sticky, as in the original");
+    submit_file_dialog(dlg, &p);
+    wait_for("file loaded as detected", || (pad.text() == "abcd").then_some(()));
+    pad.close_discarding();
+}
+
+#[test]
+fn save_as_preselects_the_current_encoding() {
+    let d = TempDir::new("preselect");
+    let p = d.file("be.txt", b"\xFE\xFF\0b\0e");
+    let pad = Pad::open(&p);
+    pad.wait_visible();
+    pad.command_async(IDM_SAVEAS);
+    let dlg = pad.dialog("Save As");
+    assert_eq!(combo_items(encoding_combo(dlg)), ["ANSI", "UTF-16 LE", "UTF-16 BE", "UTF-8", "UTF-8 with BOM"],
+               "no Auto-Detect when saving");
+    assert_eq!(chosen_encoding(dlg), "UTF-16 BE");
+    pad.press(dlg, IDCANCEL);
+    wait_for("Save As closed", || pad.find_dialog("Save As").is_none().then_some(()));
+    // A new document defaults to UTF-8.
+    pad.command(IDM_NEW);
+    pad.command_async(IDM_SAVEAS);
+    let dlg = pad.dialog("Save As");
+    assert_eq!(chosen_encoding(dlg), "UTF-8");
+    pad.press(dlg, IDCANCEL);
+    wait_for("Save As closed", || pad.find_dialog("Save As").is_none().then_some(()));
+    pad.close_discarding();
+}
+
+#[test]
+fn save_as_writes_the_chosen_encoding_and_keeps_it() {
+    let d = TempDir::new("saveas");
+    let cases: [(&str, &[u8]); 5] = [
+        ("ANSI", b"hi!"),
+        ("UTF-16 LE", b"\xFF\xFEh\0i\0!\0"),
+        ("UTF-16 BE", b"\xFE\xFF\0h\0i\0!"),
+        ("UTF-8", b"hi!"),
+        ("UTF-8 with BOM", b"\xEF\xBB\xBFhi!"),
+    ];
+    for (i, (label, want)) in cases.into_iter().enumerate() {
+        let p = d.0.join(format!("out{i}.txt"));
+        let pad = Pad::empty();
+        pad.wait_visible();
+        pad.type_text("hi");
+        pad.command_async(IDM_SAVEAS);
+        let dlg = pad.dialog("Save As");
+        choose_encoding(dlg, label);
+        submit_file_dialog(dlg, &p);
+        wait_for("saved", || (!pad.modified() && p.exists()).then_some(()));
+        assert_eq!(pad.title(), format!("out{i}.txt - Notepad"));
+        // A plain Save afterwards keeps the encoding picked in Save As.
+        pad.caret_to_end();
+        pad.type_text("!");
+        pad.command(IDM_SAVE);
+        assert_eq!(std::fs::read(&p).unwrap(), want, "{label}");
+        pad.close_discarding();
+    }
+}
+
 // ---------------------------------------------------------------- closing
 
 #[test]
