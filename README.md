@@ -8,7 +8,7 @@
 A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as the original, in a single ~400 KB executable with no dependencies.
 
 <p align="center">
-  <img src="docs/screenshots/main.png" alt="n7e pad with a text file open and the status bar showing line, column, zoom, line endings and encoding" width="700">
+  <img src="docs/screenshots/main.png" alt="n7e pad with a text file open and the status bar showing line, column, zoom, line endings and encoding" width="719">
 </p>
 
 ## Features
@@ -22,12 +22,10 @@ A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as
 - Zoom, word wrap, font selection and a status bar.
 - Printing and Page Setup.
 
-<table>
-  <tr>
-    <td><img src="docs/screenshots/edit-menu.png" alt="The Edit menu"></td>
-    <td><img src="docs/screenshots/find.png" alt="The Replace dialog"></td>
-  </tr>
-</table>
+<p align="center">
+  <img src="docs/screenshots/edit-menu.png" alt="The Edit menu" width="387">
+  <img src="docs/screenshots/find.png" alt="The Replace dialog" width="387">
+</p>
 
 ## Install
 
