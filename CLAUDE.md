@@ -10,7 +10,7 @@ The owner's requirements, in priority order:
 1. Behave like the original Notepad: same menus, shortcuts and file handling.
 2. **Stay fast, especially at startup.** This is an explicit requirement. Don't add anything that slows startup without measuring it (§6).
 
-The Forgejo repo is `craig/n7e_pad` (§8). The crate and executable were renamed from `notepad-rs` to `n7e_pad` on 2026-12-04. The registry key `HKCU\Software\NotepadRs` and the window class `NotepadRs` kept the old name.
+The Forgejo repo is `craig/n7e_pad` (§8). The crate and executable were renamed from `notepad-rs` to `n7e_pad` on 2026-12-04. The window class `NotepadRs` kept the old name. The registry key was renamed to `HKCU\Software\n7e_pad` on 2026-12-05; `settings::load` falls back to the old `HKCU\Software\NotepadRs` key when the new one does not exist yet, so earlier preferences carry over (the next save writes the new key).
 
 ## 2. How it was produced (and the rule that follows from it)
 
@@ -67,7 +67,7 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 | `src/text.rs` | `read_file`, `detect`, `decode`, `encode`, `write_file`. `Encoding` enum: Ansi, Utf16Le, Utf16Be, Utf8, Utf8Bom. `decode` turns NULs into spaces (as the original does; the edit control would otherwise stop at the first one and Save would truncate the file). `encode` returns `None` on conversion failure so an empty file is never written |
 | `src/tests/` | Unit and property-fuzz tests (§6). `tests/` holds the end-to-end and monkey tests of the built exe |
 | `src/print.rs` | `page_setup()`, `print(interactive)`: wraps lines with `GetTextExtentExPointW`, expands tabs to 8, header is the file name and footer is "Page N" |
-| `src/settings.rs` | Preferences in `HKCU\Software\NotepadRs` (or `N7E_PAD_SETTINGS_KEY`, §6): font, wrap, status bar, window position, margins (in thousandths of an inch). `sanitize()` clamps everything read from the registry; `main()` also drops a saved position that isn't on any monitor |
+| `src/settings.rs` | Preferences in `HKCU\Software\n7e_pad` (read from the old `NotepadRs` key if the new one is missing; or `N7E_PAD_SETTINGS_KEY`, §6): font, wrap, status bar, window position, margins (in thousandths of an inch). `sanitize()` clamps everything read from the registry; `main()` also drops a saved position that isn't on any monitor |
 | `src/ffi.rs` | Hand-written Win32 types, functions and constants; the `wz!("…")` macro (compile-time UTF-16 string stored in a static); the `lazy_fn!` macro |
 | `build.rs` | Resource object: manifest and app icon (see §3) |
 | `tools/` | Benchmark, screenshot, UI Automation and Ghidra helper scripts (§6) |
@@ -145,7 +145,7 @@ Knobs: `N7E_FUZZ_ITERS` (cases per property, default 10000), `N7E_MONKEY_STEPS` 
 
 Why no cargo-fuzz: libFuzzer needs nightly, MSVC and external crates (§3, §5 rule them out), so fuzzing is done with the in-repo property tests instead.
 
-How the end-to-end tests work (`tests/common/mod.rs`): only messages Windows marshals between processes are used (WM_GETTEXT/WM_SETTEXT, WM_CHAR, WM_COMMAND, EM_SETSEL, EM_GETSEL with null pointers). Commands that open a modal dialog must be **posted** (`command_async`), or the test blocks. Each instance gets its own registry key through **`N7E_PAD_SETTINGS_KEY`** (the app reads `HKCU\Software\<value>` instead of `NotepadRs`), so tests never touch real settings; they don't use the clipboard. Traps found while writing them: an MB_OK message box's button has id `IDCANCEL`, not `IDOK`; a dialog can close while you query it (use `try_get_text`); and `nul.txt` (any reserved device name, even with an extension) can't be used as a fixture name. These tests need an interactive desktop, which GitHub's Windows runners have.
+How the end-to-end tests work (`tests/common/mod.rs`): only messages Windows marshals between processes are used (WM_GETTEXT/WM_SETTEXT, WM_CHAR, WM_COMMAND, EM_SETSEL, EM_GETSEL with null pointers). Commands that open a modal dialog must be **posted** (`command_async`), or the test blocks. Each instance gets its own registry key through **`N7E_PAD_SETTINGS_KEY`** (the app reads `HKCU\Software\<value>` instead of `n7e_pad`), so tests never touch real settings; they don't use the clipboard. Traps found while writing them: an MB_OK message box's button has id `IDCANCEL`, not `IDOK`; a dialog can close while you query it (use `try_get_text`); and `nul.txt` (any reserved device name, even with an extension) can't be used as a fixture name. These tests need an interactive desktop, which GitHub's Windows runners have.
 
 Older scripted checks, all in `tools/`:
 
