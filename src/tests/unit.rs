@@ -451,3 +451,21 @@ fn about_dialog_template_is_well_formed() {
         }
     }
 }
+
+// ---------------------------------------------------------------- encoding picker
+
+#[test]
+fn picker_ids_match_the_originals_numbering() {
+    use crate::filedlg::{from_picker_id, picker_id, picker_items};
+    // The original's internal numbers: 1 ANSI, 2 UTF-16 LE, 3 UTF-16 BE, 4 UTF-8 with BOM, 5 UTF-8.
+    let all = [(1, Encoding::Ansi), (2, Encoding::Utf16Le), (3, Encoding::Utf16Be), (4, Encoding::Utf8Bom), (5, Encoding::Utf8)];
+    for (id, e) in all {
+        assert_eq!(picker_id(e), id);
+        assert_eq!(from_picker_id(id), Some(e));
+    }
+    assert_eq!(from_picker_id(0), None, "Auto-Detect");
+    assert_eq!(from_picker_id(6), None, "GB18030 isn't supported");
+    let shown: Vec<_> = picker_items(true).collect();
+    assert_eq!(shown, [(0, "Auto-Detect"), (1, "ANSI"), (2, "UTF-16 LE"), (3, "UTF-16 BE"), (5, "UTF-8"), (4, "UTF-8 with BOM")]);
+    assert_eq!(picker_items(false).count(), 5);
+}

@@ -16,7 +16,7 @@ A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as
 - The original's menu layout, keyboard shortcuts and dialogs.
 - Starts about as fast as the system Notepad and loads large files faster (22 MB in ~210 ms against ~280 ms).
 - CRLF, LF and CR line endings are kept as they are.
-- UTF-8, UTF-16 and ANSI are detected on open and preserved on save.
+- UTF-8, UTF-16 and ANSI are detected on open and preserved on save, or picked in the Open and Save As dialogs' Encoding box.
 - Files are saved in place, so permissions, attributes and hard links are kept.
 - Find, Replace (Replace All is a single undo step) and Go To.
 - Zoom, word wrap, font selection and a status bar.
@@ -79,7 +79,6 @@ The plugin gets the keystrokes and mouse clicks sent to the text area, and a cal
 
 ## Not implemented yet
 
-- Encoding selection in the Open and Save As dialogs. Files keep their detected encoding; new files are saved as UTF-8.
 - Custom header and footer in Page Setup. Printing uses the file name as the header and "Page N" as the footer.
 - Wrap-around in Find, and the Send Feedback menu item.
 - Hiding known extensions in the title bar (the original shows `file`, this shows `file.txt`).
@@ -97,6 +96,7 @@ The Rust code is a new implementation. It was written from what a Ghidra 12.2 de
 - A stock `Edit` control (control id 15) with the extended styles the original sets: mixed line endings, line-ending conversion on paste, and native zoom.
 - Line endings are detected from the file and kept as they are when saving: CRLF, LF or CR.
 - Encoding is detected in the original's order: UTF-8 BOM → UTF-16 LE/BE BOM → `IsTextUnicode` → strict UTF-8 → ANSI.
+- Open and Save As are the Vista-style `IFileDialog` with an "Encoding:" combo added through `IFileDialogCustomize`, laid out as the original's. Open defaults to Auto-Detect; Save As starts on the file's current encoding (UTF-8 for a new file).
 - The status bar's Ln/Col is driven by a `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)` on the caret, like the original.
 - Same menu layout, command ids and keyboard shortcuts.
 - Command line: a single path, an extension-less name falling back to `name.txt`, an offer to create a missing file, and `/p` to print.
@@ -140,6 +140,7 @@ The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`, with the 
 | `plugins/vim/` | The Vim keys plugin (`vim.dll`): a key-by-key engine with no Win32 calls, its tests, and the adapter to the plugin API |
 | `plugins/testplug/` | A plugin used only by the end-to-end tests |
 | `src/text.rs` | File I/O, encoding detection and conversion |
+| `src/filedlg.rs` | Open and Save As dialogs with the Encoding box (COM, loaded on first use) |
 | `src/tests/`, `tests/` | Unit and fuzz tests; end-to-end and monkey tests of the built app |
 | `src/print.rs` | Page Setup and printing |
 | `src/settings.rs` | Saved preferences (`HKCU\Software\n7e_pad`) |
@@ -149,12 +150,3 @@ The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`, with the 
 | `docs/screenshots/` | The screenshots on this page |
 | `tools/` | Benchmark, screenshot and UI Automation test scripts, plus the Ghidra export script |
 | `CLAUDE.md` | Handover notes for future AI-assisted development: decisions, traps, how to test |
-
-### Planned: encoding picker in Open/Save As
-
-Deferred on 2026-12-04. The idea is an "Encoding:" combo box (Auto-Detect, ANSI, UTF-16 LE, UTF-16 BE, UTF-8, UTF-8 with BOM) like the original's. Options:
-
-- an `OFN_ENABLEHOOK | OFN_ENABLETEMPLATEHANDLE` child dialog built in memory, like the Go To dialog; or
-- `IFileDialogCustomize::AddComboBox` (COM, loaded only when the dialog opens).
-
-On Save, write with the chosen `Encoding` in `text::encode`. On Open, skip `text::detect` when a specific encoding is chosen. The status bar already shows the current encoding.
