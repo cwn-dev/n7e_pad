@@ -41,9 +41,12 @@ To build it yourself, see [Building from source](#building-from-source).
 
 ## Not implemented yet
 
-- Custom header and footer in Page Setup. Printing uses the file name as the header and "Page N" as the footer.
 - Wrap-around in Find, and the Send Feedback menu item.
-- Hiding known extensions in the title bar (the original shows `file`, this shows `file.txt`).
+
+## Differences by design
+
+- The title bar always shows the file's extension (`file.txt`), even when Explorer hides known extensions.
+- Page Setup has no custom header and footer fields. Printing uses the file name as the header and "Page N" as the footer.
 
 ---
 
