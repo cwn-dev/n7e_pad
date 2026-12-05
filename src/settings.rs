@@ -16,6 +16,8 @@ pub struct Settings {
     pub maximized: bool,
     /// Page margins in thousandths of an inch.
     pub margins: RECT,
+    /// Vim-style modal editing. Off by default; switched in Help > About.
+    pub vim: bool,
 }
 
 impl Default for Settings {
@@ -27,6 +29,7 @@ impl Default for Settings {
             wrap: false, status_bar: true,
             x: CW_USEDEFAULT, y: CW_USEDEFAULT, w: CW_USEDEFAULT, h: CW_USEDEFAULT, maximized: false,
             margins: RECT { left: 750, top: 1000, right: 750, bottom: 1000 },
+            vim: false,
         }
     }
 }
@@ -107,6 +110,7 @@ pub fn load() -> Settings {
         rd!("iMarginTop", |v: i32| s.margins.top = v);
         rd!("iMarginRight", |v: i32| s.margins.right = v);
         rd!("iMarginBottom", |v: i32| s.margins.bottom = v);
+        rd!("VimMode", |v: i32| s.vim = v != 0);
         RegCloseKey(k);
     }
     s.sanitize();
@@ -135,6 +139,7 @@ pub fn save(s: &Settings) {
         set_dword(k, wz!("iMarginTop"), s.margins.top);
         set_dword(k, wz!("iMarginRight"), s.margins.right);
         set_dword(k, wz!("iMarginBottom"), s.margins.bottom);
+        set_dword(k, wz!("VimMode"), s.vim as i32);
         RegCloseKey(k);
     }
 }

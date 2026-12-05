@@ -60,6 +60,7 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 |---|---|
 | `src/main.rs` | `App` state (one global), window procedure, menus and accelerators, commands, find/replace, Go To dialog (in-memory `DLGTEMPLATE`), status bar, word wrap, file open/save flow, command line |
 | `src/logic.rs` | Pure text logic with no window state, split out so it can be tested: `find_in`, `replace_all`, `prev_word_start` (Ctrl+Backspace), zoom steps, `url_query`, `split_cmdline`, `print_lines`/`wrap_len`, `nul_to_space`, `fold_table`. **Put new logic here, not in `main.rs`, and test it** |
+| `src/vim.rs` | Optional Vim keys (off by default; checkbox in the About dialog, registry value `VimMode`). A pure engine: `Vim::feed(key, &Ctx { text, caret, eol, page })` returns `Effect`s (`Edit`, `Select`, `Undo`, `Save`, `Quit`, `Scroll`, `Replay`, `Wrap`) that `vim_apply()` in `main.rs` carries out. No Win32 calls, so it is unit-tested against a plain buffer at the bottom of the file. Arrow keys arrive as `K_*` private-use codes |
 | `src/text.rs` | `read_file`, `detect`, `decode`, `encode`, `write_file`. `Encoding` enum: Ansi, Utf16Le, Utf16Be, Utf8, Utf8Bom. `decode` turns NULs into spaces (as the original does; the edit control would otherwise stop at the first one and Save would truncate the file). `encode` returns `None` on conversion failure so an empty file is never written |
 | `src/tests/` | Unit and property-fuzz tests (§6). `tests/` holds the end-to-end and monkey tests of the built exe |
 | `src/print.rs` | `page_setup()`, `print(interactive)`: wraps lines with `GetTextExtentExPointW`, expands tabs to 8, header is the file name and footer is "Page N" |
@@ -80,6 +81,9 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 - **Word wrap** recreates the edit control, because wrapping depends on its window styles. `toggle_wrap()` carries over the text, selection, modified flag, zoom and EOL mode. **Undo history is lost**, as in the original. Any new state stored on the control must also be carried over there.
 - **Saving** opens the file with `OPEN_ALWAYS`, writes it and calls `SetEndOfFile`. This writes in place and keeps the file's ACLs, attributes and hard links. Don't switch to write-temp-then-rename without thinking about that.
 - **Unsaved-changes flag:** the edit control's `EM_GETMODIFY` is the single source of truth. The title bar shows `*` when modified; `App.title_dirty` only avoids redundant `SetWindowText` calls.
+- **Calling the stock edit proc:** always go through `edit_call()`, which counts nesting in `App.edit_depth`. The edit control **undoes typed text by sending itself `WM_CHAR` backspaces**; Vim mode only treats messages as keystrokes when `edit_depth == 0`, otherwise Normal mode swallowed those backspaces and `u` silently did nothing. Found by `vim_undo_reverts_whole_commands`.
+- **Vim mode and undo:** the control's undo is one level that toggles. An insert command and the typing after it come out as one step only if the typing starts where the command's `EM_REPLACESEL` ended, which is why `O` breaks the line *above* at its end (except on line 1). `cw`/`cc` (delete, then type at the same place) also merge.
+- **Vim block caret:** `vim_caret()` replaces the control's caret with `CreateCaret` after `WM_SETFOCUS`, `WM_SETFONT`, `EM_SETZOOM` and Ctrl+wheel, since the control recreates its caret on those. Visual and Insert modes use the normal thin caret.
 
 ## 5. Startup-performance decisions (don't regress these)
 
@@ -106,9 +110,10 @@ Re-run this after any change that touches startup or loading. Adding a crate, a 
 | Layer | Where | What it covers |
 |---|---|---|
 | Unit | `src/tests/unit.rs` | `logic`, `text` (detect/decode/encode, files on disk, hard links), `settings::sanitize`, `wz!`, the Go To dialog template (actually instantiated) |
+| Vim engine | `src/vim.rs` (`mod tests`) | Key sequences against a plain buffer: motions, operators, text objects, `.` repeat, Visual mode, search, ex commands |
 | Property fuzzing | `src/tests/fuzz.rs` | Random input against reference implementations and invariants: find/replace vs naive versions, decode never leaves a NUL, UTF-16/UTF-8/ANSI round trips, Ctrl+Backspace always progresses, command-line round trips, print wrapping, settings clamping |
-| End-to-end | `tests/gui.rs` | Launches the real exe and drives it with window messages: every encoding and line-ending kept on save, NUL handling, missing-file prompt (Yes/No/Cancel), close prompts, Replace All (one undo step), Find Next/Previous/not found, Go To (incl. out of range), word wrap state carry-over, settings persistence, junk/off-screen registry values |
-| Monkey | `tests/monkey.rs` | Thousands of random keystrokes, selections and menu commands; checks the app stays alive and responsive with no error box, and that Save writes exactly the on-screen text |
+| End-to-end | `tests/gui.rs` | Launches the real exe and drives it with window messages: every encoding and line-ending kept on save, NUL handling, missing-file prompt (Yes/No/Cancel), close prompts, Replace All (one undo step), Find Next/Previous/not found, Go To (incl. out of range), word wrap state carry-over, settings persistence, junk/off-screen registry values, Vim keys (About checkbox, persistence, editing and `:w`, `u` after each kind of change) |
+| Monkey | `tests/monkey.rs` | Thousands of random keystrokes, selections and menu commands; checks the app stays alive and responsive with no error box, and that Save writes exactly the on-screen text. `monkey_vim` does the same with Vim keys on (no `:`, so it can't type `:q`) |
 
 Knobs: `N7E_FUZZ_ITERS` (cases per property, default 10000), `N7E_MONKEY_STEPS` (default 1500), `N7E_FUZZ_SEED` (number, `0x…` or `random`; each test prints its seed, so replay a failure with that value). `.github/workflows/fuzz.yml` runs 2M cases per property and 20k monkey steps nightly with random seeds. A 1M-case run takes about 10 s in release.
 
@@ -135,9 +140,10 @@ Highest value first:
 3. Find: no wrap-around or whole-word option (the standard dialog hides whole-word). The original has strings for "Found next from the top/bottom".
 4. Page Setup: no custom header or footer fields. The original supports `&f &p &d &t &l &c &r` codes.
 5. The title bar shows the extension (`big.txt`); the original follows Explorer's "hide known extensions" setting. Don't fix this by loading shell32 at startup (it breaks §5); `SHGetFileInfo` is shell32.
-6. No Send Feedback item, and the About box is a plain `MessageBox` (it could show the logo now that there is one).
+6. No Send Feedback item. The About box is an in-memory dialog (icon, version, the Vim keys checkbox).
 7. Possible speed-up: the Find case-insensitive search is a naive O(n·m) scan with a fast first-character check, which is fine for normal files.
 8. Known lossy edges, documented by tests rather than fixed: an odd trailing byte in a UTF-16 file is dropped; unpaired surrogates become U+FFFD when saved as UTF-8 (no warning, unlike ANSI); text starting with U+FEFF saved as UTF-8 without BOM reads back as UTF-8 with BOM.
+9. Vim keys: plain-text search only (no regex), one unnamed register (not the clipboard), single-level undo (the control's), no macros, marks, Replace mode or visual block. On the first line, `u` after `O` removes the typed text but leaves the new empty line. `Ctrl+F` and `Ctrl+E` stay Notepad's Find and Bing search, so Vim's page-down and scroll-line keys are missing; `Ctrl+B` is there.
 
 ## 8. Git and publishing workflow
 

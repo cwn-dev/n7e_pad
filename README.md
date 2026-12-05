@@ -21,6 +21,7 @@ A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as
 - Find, Replace (Replace All is a single undo step) and Go To.
 - Zoom, word wrap, font selection and a status bar.
 - Printing and Page Setup.
+- Optional Vim keys, off by default (see [Vim keys](#vim-keys)).
 
 <table>
   <tr>
@@ -38,6 +39,28 @@ n7e_pad.exe "C:\path\to\file.txt"
 ```
 
 To build it yourself, see [Building from source](#building-from-source).
+
+## Vim keys
+
+Turn them on with the **Vim keys** box in **Help > About Notepad**. The setting takes effect immediately and is remembered. The editor then starts in Normal mode with a block cursor; the status bar shows the mode, any half-typed command, and the `:` or `/` line as you type it. If the status bar is hidden, the command line appears in the title bar instead.
+
+| | Supported |
+|---|---|
+| Modes | Normal, Insert (`i a I A o O`), Visual (`v`), Visual Line (`V`), `Esc` / `Ctrl+[` |
+| Motions | `h j k l`, arrows, `w b e W B E`, `0 ^ $`, `gg G`, `{ }`, `%`, `f F t T ; ,`, `Enter + -`, counts (`3w`) |
+| Operators | `d c y > < g~ gu gU` with any motion or text object, doubled for whole lines (`dd`, `>>`) |
+| Text objects | `iw aw iW aW`, `i" a" i' a'`, `i( a( ib`, `i[ a[`, `i{ a{ iB`, `i< a<` |
+| Edits | `x X s S D C Y r J ~ p P`, `.` repeat, `u` undo |
+| Search | `/ ? n N * #` (plain text, wraps around) |
+| Scrolling | `Ctrl+D Ctrl+U Ctrl+B`, `zz zt zb` |
+| Ex commands | `:w :q :q! :wq :x`, `:N` (go to line), `:s/a/b/g` with `%`, `N,M` or `'<,'>` ranges, `:d`, `:y`, `:set wrap` / `nowrap` |
+
+Limits, mostly set by the Windows edit control underneath:
+
+- Undo is one level deep. `u` undoes the last change (an insert and its typing count as one), and `u` again or `Ctrl+R` redoes it.
+- One unnamed register, separate from the Windows clipboard. `Ctrl+C`, `Ctrl+V`, `Ctrl+X` and `Ctrl+Z` keep their Windows meaning, and every Notepad shortcut (`Ctrl+F`, `Ctrl+S`, …) still works.
+- Search and `:s` match plain text, not regular expressions.
+- No macros, marks, named registers, Replace mode or visual block mode.
 
 ## Not implemented yet
 
@@ -97,6 +120,7 @@ The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`.
 |---|---|
 | `src/main.rs` | Window, menus, accelerators, commands, find/replace, Go To dialog |
 | `src/logic.rs` | Find/replace, word deletion, command-line parsing and other pure text logic |
+| `src/vim.rs` | The optional Vim keys: a key-by-key engine with no Win32 calls, and its tests |
 | `src/text.rs` | File I/O, encoding detection and conversion |
 | `src/tests/`, `tests/` | Unit and fuzz tests; end-to-end and monkey tests of the built app |
 | `src/print.rs` | Page Setup and printing |

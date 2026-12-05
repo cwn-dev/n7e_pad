@@ -230,6 +230,11 @@ extern "system" {
     pub fn ReleaseDC(h: HWND, dc: HDC) -> i32;
     pub fn SetForegroundWindow(h: HWND) -> BOOL;
     pub fn IsIconic(h: HWND) -> BOOL;
+    pub fn GetFocus() -> HWND;
+    pub fn CreateCaret(h: HWND, bmp: HANDLE, w: i32, hh: i32) -> BOOL;
+    pub fn ShowCaret(h: HWND) -> BOOL;
+    pub fn SetCaretPos(x: i32, y: i32) -> BOOL;
+    pub fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, ini: u32) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -498,3 +503,24 @@ pub const WINEVENT_OUTOFCONTEXT: u32 = 0;
 pub const TIME_NOSECONDS: u32 = 2;
 pub const DATE_SHORTDATE: u32 = 1;
 pub const WHEEL_DELTA: i32 = 120;
+
+// Vim mode (block caret, mouse, scrolling) and the About dialog.
+pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const EM_LINESCROLL: u32 = 0x00B6;
+pub const EM_GETFIRSTVISIBLELINE: u32 = 0x00CE;
+pub const EM_POSFROMCHAR: u32 = 0x00D6;
+pub const BM_GETCHECK: u32 = 0x00F0;
+pub const BM_SETCHECK: u32 = 0x00F1;
+pub const BN_CLICKED: u16 = 0;
+pub const BS_AUTOCHECKBOX: u32 = 3;
+pub const SS_ICON: u32 = 3;
+pub const STM_SETICON: u32 = 0x0170;
+pub const SPI_GETCARETWIDTH: u32 = 0x2006;
+pub const VK_END: i32 = 0x23;
+pub const VK_HOME: i32 = 0x24;
+pub const VK_LEFT: i32 = 0x25;
+pub const VK_UP: i32 = 0x26;
+pub const VK_RIGHT: i32 = 0x27;
+pub const VK_DOWN: i32 = 0x28;
+pub const VK_DELETE: i32 = 0x2E;
