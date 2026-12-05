@@ -1,4 +1,4 @@
-﻿//! Persisted preferences in HKCU\Software\NotepadRs.
+﻿//! Persisted preferences in HKCU\Software\n7e_pad.
 
 use crate::ffi::*;
 use core::ptr::null_mut;
@@ -31,16 +31,18 @@ impl Default for Settings {
     }
 }
 
-/// `HKCU\Software\NotepadRs`, or `HKCU\Software\<N7E_PAD_SETTINGS_KEY>` when
+/// `HKCU\Software\n7e_pad`, or `HKCU\Software\<N7E_PAD_SETTINGS_KEY>` when
 /// that variable is set. The integration tests use it so they never touch the
-/// user's real settings.
-fn key() -> Vec<u16> {
+/// user's real settings. The second value is the pre-rename key
+/// (`HKCU\Software\NotepadRs`), read only when the main key doesn't exist yet,
+/// so preferences saved by older builds carry over. Tests get no fallback.
+fn key() -> (Vec<u16>, Option<Vec<u16>>) {
     match std::env::var_os("N7E_PAD_SETTINGS_KEY") {
         Some(v) if !v.is_empty() => {
             use std::os::windows::ffi::OsStrExt;
-            "Software\\".encode_utf16().chain(v.encode_wide()).chain(Some(0)).collect()
+            ("Software\\".encode_utf16().chain(v.encode_wide()).chain(Some(0)).collect(), None)
         }
-        _ => wide("Software\\NotepadRs"),
+        _ => (wide("Software\\n7e_pad"), Some(wide("Software\\NotepadRs"))),
     }
 }
 
@@ -84,7 +86,10 @@ pub fn load() -> Settings {
     let mut s = Settings::default();
     unsafe {
         let mut k: HKEY = 0;
-        if RegOpenKeyExW(HKEY_CURRENT_USER, key().as_ptr(), 0, KEY_READ, &mut k) != 0 { return s; }
+        let (main, legacy) = key();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, main.as_ptr(), 0, KEY_READ, &mut k) != 0
+            && legacy.map_or(true, |l| RegOpenKeyExW(HKEY_CURRENT_USER, l.as_ptr(), 0, KEY_READ, &mut k) != 0)
+        { return s; }
         let mut face = [0u16; 32]; let mut len = 64u32; let mut ty = 0u32;
         if RegQueryValueExW(k, wz!("lfFaceName"), null_mut(), &mut ty, face.as_mut_ptr().cast(), &mut len) == 0 && ty == REG_SZ && face[0] != 0 {
             face[31] = 0;
@@ -116,7 +121,7 @@ pub fn load() -> Settings {
 pub fn save(s: &Settings) {
     unsafe {
         let mut k: HKEY = 0;
-        if RegCreateKeyExW(HKEY_CURRENT_USER, key().as_ptr(), 0, core::ptr::null(), 0, KEY_WRITE, null_mut(), &mut k, null_mut()) != 0 { return; }
+        if RegCreateKeyExW(HKEY_CURRENT_USER, key().0.as_ptr(), 0, core::ptr::null(), 0, KEY_WRITE, null_mut(), &mut k, null_mut()) != 0 { return; }
         let n = s.face.iter().position(|&c| c == 0).unwrap_or(31);
         RegSetValueExW(k, wz!("lfFaceName"), 0, REG_SZ, s.face.as_ptr().cast(), ((n + 1) * 2) as u32);
         set_dword(k, wz!("iPointSize"), s.point10);
