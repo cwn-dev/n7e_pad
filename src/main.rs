@@ -108,6 +108,10 @@ unsafe impl Sync for Global {}
 static APP: Global = Global(UnsafeCell::new(None));
 
 /// The UI is single-threaded; all access happens on the window thread.
+/// Re-entrant window messages mean two of these references can be live at
+/// once, which Rust's aliasing rules don't allow: this is sound in practice
+/// only because no `&mut App` is ever passed as a function argument and
+/// fields are re-read after calls that may re-enter (CLAUDE.md §4).
 #[inline(always)]
 fn app() -> &'static mut App { unsafe { (*APP.0.get()).as_mut().unwrap_unchecked() } }
 
@@ -329,7 +333,14 @@ fn toggle_wrap() {
     a.edit = create_edit();
     unsafe {
         send(a.edit, EM_SETENDOFLINE, a.eol, 0);
-        send(a.edit, WM_SETTEXT, 0, buf.as_ptr() as isize);
+        // As in the original: if the new control can't take the text (out of
+        // memory), keep the old one, or the document would be lost.
+        if send(a.edit, WM_SETTEXT, 0, buf.as_ptr() as isize) == 0 {
+            DestroyWindow(a.edit);
+            a.edit = old;
+            a.s.wrap = !a.s.wrap;
+            return;
+        }
         drop(buf);
         send(a.edit, EM_SETMODIFY, modified as usize, 0);
         if zoom != 100 { send(a.edit, EM_SETZOOM, zoom as usize, 100); }
@@ -430,11 +441,12 @@ fn layout() {
 
 // ---------------------------------------------------------------- files
 
-fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>) {
+/// Show `text` (NUL-terminated). False if the edit control ran out of memory.
+fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>) -> bool {
     let a = app();
     unsafe {
         send(a.edit, EM_SETENDOFLINE, EC_ENDOFLINE_DETECTFROMCONTENT, 0);
-        send(a.edit, WM_SETTEXT, 0, text.as_ptr() as isize);
+        if send(a.edit, WM_SETTEXT, 0, text.as_ptr() as isize) == 0 { return false; }
         let mut eol = send(a.edit, EM_GETENDOFLINE, 0, 0) as usize;
         if eol == EC_ENDOFLINE_DETECTFROMCONTENT { eol = EC_ENDOFLINE_CRLF; }
         send(a.edit, EM_SETENDOFLINE, eol, 0);
@@ -449,6 +461,7 @@ fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>) {
     update_title();
     update_status(true);
     plugins::document_loaded();
+    true
 }
 
 fn new_document() {
@@ -465,25 +478,28 @@ fn load_file_as(path: Vec<u16>, forced: Option<Encoding>) -> bool {
     let mut z = path.clone();
     z.push(0);
     let name = String::from_utf16_lossy(&path);
-    match text::read_file(&z) {
+    let err = match text::read_file(&z) {
         Ok(bytes) => {
             let enc = forced.unwrap_or_else(|| text::detect(&bytes));
             let wide_text = text::decode(&bytes, enc);
             drop(bytes);
-            set_document(&wide_text, enc, path);
-            true
+            if set_document(&wide_text, enc, path) { return true; }
+            // The edit control has dropped the old text. Don't leave the file's
+            // name on an empty document: Save would then empty the file.
+            drop(wide_text);
+            new_document();
+            text::LoadError::TooLarge
         }
-        Err(e) => {
-            let msg = match e {
-                text::LoadError::NotFound => fmt_name("Cannot find the %% file.", &name),
-                text::LoadError::AccessDenied => fmt_name("%%\nYou do not have permission to open this file.  See the owner of the file or an administrator to obtain permission.", &name),
-                text::LoadError::TooLarge => fmt_name("The %% file is too large for Notepad.\n\nUse another editor to edit the file.", &name),
-                text::LoadError::Other => fmt_name("Cannot open the %% file.", &name),
-            };
-            msgbox(app().hwnd, &msg, MB_OK | MB_ICONERROR);
-            false
-        }
-    }
+        Err(e) => e,
+    };
+    let msg = match err {
+        text::LoadError::NotFound => fmt_name("Cannot find the %% file.", &name),
+        text::LoadError::AccessDenied => fmt_name("%%\nYou do not have permission to open this file.  See the owner of the file or an administrator to obtain permission.", &name),
+        text::LoadError::TooLarge => fmt_name("The %% file is too large for Notepad.\n\nUse another editor to edit the file.", &name),
+        text::LoadError::Other => fmt_name("Cannot open the %% file.", &name),
+    };
+    msgbox(app().hwnd, &msg, MB_OK | MB_ICONERROR);
+    false
 }
 
 /// Ask to save unsaved changes. Returns false if the user cancelled.
@@ -808,7 +824,16 @@ fn search_web() {
 
 fn choose_font() {
     let a = app();
-    let h = -((a.s.point10 * dpi() as i32 + 360) / 720);
+    // The dialog reads lfHeight with the screen DC's DPI (the system DPI), as
+    // the original assumes; the window's DPI differs on a monitor with other
+    // scaling, and the dialog would show (and OK would keep) the wrong size.
+    let sys_dpi = unsafe {
+        let dc = GetDC(0);
+        let d = GetDeviceCaps(dc, LOGPIXELSY);
+        ReleaseDC(0, dc);
+        d.max(96)
+    };
+    let h = -((a.s.point10 * sys_dpi + 360) / 720);
     let mut lf = logfont(h);
     let mut cf: CHOOSEFONTW = unsafe { core::mem::zeroed() };
     cf.lStructSize = core::mem::size_of::<CHOOSEFONTW>() as u32;
@@ -826,10 +851,7 @@ fn choose_font() {
 }
 
 fn new_window() {
-    let mut buf = [0u16; 32768];
-    let n = unsafe { GetModuleFileNameW(0, buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    let exe = String::from_utf16_lossy(&buf[..n]);
-    let _ = std::process::Command::new(exe).spawn();
+    if let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).spawn(); }
 }
 
 const ID_ABOUT_ICON: u16 = 100;
@@ -917,41 +939,39 @@ fn init_menu() {
 
 fn command(id: u16) {
     let a = app();
-    unsafe {
-        match id {
-            IDM_NEW => if check_save() { new_document() },
-            IDM_NEWWINDOW => new_window(),
-            IDM_OPEN => open_dialog(),
-            IDM_SAVE => { save(false); }
-            IDM_SAVEAS => { save(true); }
-            IDM_PAGESETUP => print::page_setup(),
-            IDM_PRINT => print::print(true),
-            IDM_EXIT => { PostMessageW(a.hwnd, WM_CLOSE, 0, 0); }
-            IDM_UNDO => { send(a.edit, WM_UNDO, 0, 0); }
-            IDM_CUT => { send(a.edit, WM_CUT, 0, 0); }
-            IDM_COPY => { send(a.edit, WM_COPY, 0, 0); }
-            IDM_PASTE => { send(a.edit, WM_PASTE, 0, 0); }
-            IDM_DELETE => { send(a.edit, WM_CLEAR, 0, 0); }
-            IDM_SEARCHWEB => search_web(),
-            IDM_FIND => open_find(false),
-            IDM_REPLACE => open_find(true),
-            IDM_FINDNEXT => { search(true); }
-            IDM_FINDPREV => { search(false); }
-            IDM_GOTO => goto_line(),
-            IDM_SELECTALL => { send(a.edit, EM_SETSEL, 0, -1); }
-            IDM_TIMEDATE => insert_time_date(),
-            IDM_WRAP => toggle_wrap(),
-            IDM_FONT => choose_font(),
-            IDM_STATUSBAR => show_status(!a.s.status_bar),
-            IDM_ZOOMIN => set_zoom(logic::zoom_in(zoom_percent())),
-            IDM_ZOOMOUT => set_zoom(logic::zoom_out(zoom_percent())),
-            IDM_ZOOMRESET => set_zoom(100),
-            IDM_HELP => open_url("https://www.bing.com/search?q=get+help+with+notepad+in+windows"),
-            IDM_ABOUT => about(),
-            _ => {}
-        }
-        if a.edit != 0 && id != IDM_EXIT && id != IDM_FIND && id != IDM_REPLACE { SetFocus(a.edit); }
+    match id {
+        IDM_NEW => if check_save() { new_document() },
+        IDM_NEWWINDOW => new_window(),
+        IDM_OPEN => open_dialog(),
+        IDM_SAVE => { save(false); }
+        IDM_SAVEAS => { save(true); }
+        IDM_PAGESETUP => print::page_setup(),
+        IDM_PRINT => print::print(true),
+        IDM_EXIT => unsafe { PostMessageW(a.hwnd, WM_CLOSE, 0, 0); }
+        IDM_UNDO => unsafe { send(a.edit, WM_UNDO, 0, 0); }
+        IDM_CUT => unsafe { send(a.edit, WM_CUT, 0, 0); }
+        IDM_COPY => unsafe { send(a.edit, WM_COPY, 0, 0); }
+        IDM_PASTE => unsafe { send(a.edit, WM_PASTE, 0, 0); }
+        IDM_DELETE => unsafe { send(a.edit, WM_CLEAR, 0, 0); }
+        IDM_SEARCHWEB => search_web(),
+        IDM_FIND => open_find(false),
+        IDM_REPLACE => open_find(true),
+        IDM_FINDNEXT => { search(true); }
+        IDM_FINDPREV => { search(false); }
+        IDM_GOTO => goto_line(),
+        IDM_SELECTALL => unsafe { send(a.edit, EM_SETSEL, 0, -1); }
+        IDM_TIMEDATE => insert_time_date(),
+        IDM_WRAP => toggle_wrap(),
+        IDM_FONT => choose_font(),
+        IDM_STATUSBAR => show_status(!a.s.status_bar),
+        IDM_ZOOMIN => set_zoom(logic::zoom_in(zoom_percent())),
+        IDM_ZOOMOUT => set_zoom(logic::zoom_out(zoom_percent())),
+        IDM_ZOOMRESET => set_zoom(100),
+        IDM_HELP => open_url("https://github.com/cwn-dev/n7e_pad"),
+        IDM_ABOUT => about(),
+        _ => {}
     }
+    if a.edit != 0 && id != IDM_EXIT && id != IDM_FIND && id != IDM_REPLACE { unsafe { SetFocus(a.edit) }; }
 }
 
 // ---------------------------------------------------------------- window
@@ -1079,7 +1099,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                 }
                 return 0;
             }
-            command(loword(w));
+            // Another control's notification (the old edit control's, while Word
+            // Wrap destroys it) is not a menu or accelerator command.
+            if l == 0 { command(loword(w)); }
             0
         }
         WM_DROPFILES => {
@@ -1156,7 +1178,6 @@ fn main() {
             caret_block: false,
         });
         let a = app();
-        a.fr.Flags = FR_DOWN;
 
         // Icon group 1 is embedded by build.rs. With hIconSm = 0, Windows picks the
         // small (title bar) size from the same group.
@@ -1171,15 +1192,26 @@ fn main() {
         a.accel = build_accel();
         // A saved position on a monitor that has since gone away would open
         // the window off-screen; let Windows place it instead.
-        if a.s.x != CW_USEDEFAULT {
-            let r = RECT { left: a.s.x, top: a.s.y, right: a.s.x.saturating_add(a.s.w), bottom: a.s.y.saturating_add(a.s.h) };
-            if MonitorFromRect(&r, 0 /* MONITOR_DEFAULTTONULL */) == 0 { a.s.forget_position(); }
-        }
+        let saved = RECT { left: a.s.x, top: a.s.y, right: a.s.x.saturating_add(a.s.w), bottom: a.s.y.saturating_add(a.s.h) };
+        if a.s.x != CW_USEDEFAULT && MonitorFromRect(&saved, 0 /* MONITOR_DEFAULTTONULL */) == 0 { a.s.forget_position(); }
         let s = &a.s;
         // WS_EX_ACCEPTFILES instead of DragAcceptFiles: keeps shell32 off the startup path.
         a.hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, wz!("n7e_pad"), wz!(""), WS_OVERLAPPEDWINDOW,
                                  s.x, s.y, s.w, s.h, 0, a.menu, hinst, null_mut());
         if a.hwnd == 0 { return; }
+        if s.x != CW_USEDEFAULT {
+            // The position was saved by GetWindowPlacement in workspace coordinates,
+            // which CreateWindowExW (screen coordinates) misreads when the taskbar is
+            // at the top or left: the window would creep on every run. Put it back
+            // with the matching SetWindowPlacement, hidden until it is shown below.
+            let mut wp: WINDOWPLACEMENT = core::mem::zeroed();
+            wp.length = core::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(a.hwnd, &mut wp) != 0 {
+                wp.showCmd = SW_HIDE as u32;
+                wp.rcNormalPosition = saved;
+                SetWindowPlacement(a.hwnd, &wp);
+            }
+        }
         a.edit = create_edit();
         apply_font();
         plugins::load();
@@ -1195,9 +1227,15 @@ fn main() {
                 let has_ext = { let s = String::from_utf16_lossy(&p); std::path::Path::new(&s).extension().is_some() };
                 if !has_ext && exists(&with_txt) { p = with_txt; }
             }
+            if print_mode {
+                // Like the original: a file that can't be opened is reported, not
+                // printed as an empty page.
+                if load_file(p) { print::print(false); }
+                return;
+            }
             if exists(&p) {
                 load_file(p);
-            } else if !print_mode {
+            } else {
                 let name = String::from_utf16_lossy(&p);
                 match msgbox(a.hwnd, &fmt_name("Cannot find the %% file.\n\nDo you want to create a new file?", &name), MB_YESNOCANCEL | MB_ICONWARNING) {
                     IDYES => {
@@ -1208,10 +1246,6 @@ fn main() {
                     IDNO => {}
                     _ => return,
                 }
-            }
-            if print_mode {
-                print::print(false);
-                return;
             }
         }
 

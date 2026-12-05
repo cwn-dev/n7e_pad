@@ -120,7 +120,11 @@ unsafe fn render(dc: HDC, text: &[u16]) -> bool {
             if rest.is_empty() { emit(&[], &mut y, &mut page, &mut page_open, &mut failed); break; }
             let mut fit = 0i32;
             let mut sz = POINT::default();
-            GetTextExtentExPointW(dc, rest.as_ptr(), rest.len() as i32, width, &mut fit, core::ptr::null_mut(), &mut sz);
+            // GDI measures all of the string it is given, which made long lines
+            // print in quadratic time. A character is at least a pixel wide (a
+            // zero-width one just wraps early), so a line never needs more.
+            let probe = rest.len().min(width as usize + 1);
+            GetTextExtentExPointW(dc, rest.as_ptr(), probe as i32, width, &mut fit, core::ptr::null_mut(), &mut sz);
             let n = crate::logic::wrap_len(rest, fit.max(0) as usize);
             emit(&rest[..n], &mut y, &mut page, &mut page_open, &mut failed);
             rest = &rest[n..];
