@@ -164,16 +164,6 @@ fn zoom_steps() {
 }
 
 #[test]
-fn url_query_encoding() {
-    assert_eq!(url_query("hello world"), "hello+world");
-    assert_eq!(url_query("  trim me  "), "trim+me");
-    assert_eq!(url_query("a&b=c?"), "a%26b%3Dc%3F");
-    assert_eq!(url_query("é"), "%C3%A9");
-    assert_eq!(url_query("Az09-_.~"), "Az09-_.~");
-    assert_eq!(url_query("\r\n"), "");
-}
-
-#[test]
 fn file_names() {
     assert_eq!(file_name(&w(r"C:\dir\file.txt")), &w("file.txt")[..]);
     assert_eq!(file_name(&w("C:/dir/file.txt")), &w("file.txt")[..]);

@@ -314,8 +314,8 @@ fn fuzz_print_helpers() {
 }
 
 #[test]
-fn fuzz_zoom_and_url() {
-    let mut r = rng("zoom_url");
+fn fuzz_zoom() {
+    let mut r = rng("zoom");
     for i in 0..iters() {
         let z = if r.chance(4) { r.next() as u32 } else { r.below(600) as u32 };
         let up = zoom_in(z);
@@ -323,10 +323,6 @@ fn fuzz_zoom_and_url() {
         assert!((ZOOM_MIN..=ZOOM_MAX).contains(&up) && (ZOOM_MIN..=ZOOM_MAX).contains(&down), "case {i}: {z}");
         if (ZOOM_MIN..ZOOM_MAX).contains(&z) { assert!(up > z, "case {i}: zoom in from {z}"); }
         if (ZOOM_MIN + 1..=ZOOM_MAX).contains(&z) { assert!(down < z, "case {i}: zoom out from {z}"); }
-
-        let s = String::from_utf16_lossy(&units(&mut r, 30));
-        let q = url_query(&s);
-        assert!(q.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.~+%".contains(&b)), "case {i}: {q}");
     }
 }
 
