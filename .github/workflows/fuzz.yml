@@ -66,7 +66,8 @@ jobs:
         run: |
           rustup toolchain install $env:TOOLCHAIN --profile minimal
           rustup override set $env:TOOLCHAIN
-      - name: Monkey (debug build: overflow checks and debug assertions)
+      # Quoted: an unquoted ": " inside a value is a YAML syntax error.
+      - name: 'Monkey (debug build: overflow checks and debug assertions)'
         env:
           N7E_MONKEY_STEPS: ${{ inputs.monkey_steps || '20000' }}
         run: cargo test --locked --test monkey -- --nocapture
