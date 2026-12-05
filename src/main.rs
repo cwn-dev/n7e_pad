@@ -1,4 +1,4 @@
-﻿//! A Notepad-compatible plain text editor for Windows, written in Rust.
+//! A Notepad-compatible plain text editor for Windows, written in Rust.
 //!
 //! Architecture follows what Ghidra showed of the original: one top-level
 //! window hosting a stock Win32 "Edit" control (with the Windows 10 1809+
@@ -13,6 +13,7 @@ mod logic;
 mod print;
 mod settings;
 mod text;
+mod vim;
 #[cfg(test)]
 mod tests;
 
@@ -81,6 +82,14 @@ pub struct App {
     caret_hook: isize,
     dev_mode: HANDLE,
     dev_names: HANDLE,
+    /// Vim key handling; None unless the user turned it on in Help > About.
+    vim: Option<Box<vim::Vim>>,
+    /// The title bar is showing the Vim command line (status bar hidden).
+    vim_title: bool,
+    /// Character cell (width, height) at the current font and zoom.
+    cell: (i32, i32),
+    /// Nesting of calls into the stock edit control's window procedure.
+    edit_depth: u32,
 }
 
 struct Global(UnsafeCell<Option<App>>);
@@ -190,19 +199,223 @@ fn set_zoom(pct: u32) {
 
 // ---------------------------------------------------------------- edit control
 
+/// Hand a message to the stock edit control, counting the nesting so that
+/// messages the control sends itself meanwhile are not taken for keystrokes.
+unsafe fn edit_call(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let a = app();
+    a.edit_depth += 1;
+    let r = CallWindowProcW(a.edit_proc, h, m, w, l);
+    app().edit_depth -= 1;
+    r
+}
+
 unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let a = app();
+    // The control undoes typing by sending itself WM_CHAR backspaces, so only
+    // messages from outside the control are Vim keys.
+    if a.vim.is_some() && a.edit_depth == 0 {
+        if let Some(r) = vim_message(h, m, w, l) { return r; }
+    }
     match m {
         // Ctrl+Backspace arrives as WM_CHAR 0x7F; delete the previous word instead of inserting a box.
         WM_CHAR if w == 0x7F => { delete_prev_word(); return 0; }
         WM_MOUSEWHEEL if GetKeyState(VK_CONTROL) < 0 => {
-            let r = CallWindowProcW(a.edit_proc, h, m, w, l);
+            let r = edit_call(h, m, w, l);
             update_status(true);
+            if a.vim.is_some() { vim_caret(); }
             return r;
         }
         _ => {}
     }
-    CallWindowProcW(a.edit_proc, h, m, w, l)
+    edit_call(h, m, w, l)
+}
+
+// ---------------------------------------------------------------- vim mode
+
+/// Edit-control messages that Vim mode handles. Some(result) means handled.
+unsafe fn vim_message(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+    let a = app();
+    let v = a.vim.as_mut()?;
+    match m {
+        WM_CHAR => if vim_key(w as u16) { Some(0) } else { None },
+        WM_KEYDOWN => {
+            let typing = v.mode == vim::Mode::Insert && v.cmdline.is_none();
+            if typing { return None; }
+            if v.cmdline.is_some() { return Some(0); } // the WM_CHAR that follows carries the key
+            if GetKeyState(VK_SHIFT) < 0 || GetKeyState(VK_CONTROL) < 0 { return None; }
+            let k = match w as i32 {
+                VK_LEFT => vim::K_LEFT, VK_RIGHT => vim::K_RIGHT, VK_UP => vim::K_UP, VK_DOWN => vim::K_DOWN,
+                VK_HOME => vim::K_HOME, VK_END => vim::K_END, VK_DELETE => b'x' as u16,
+                _ => return None,
+            };
+            vim_key(k);
+            Some(0)
+        }
+        WM_LBUTTONDOWN => {
+            v.mouse_click();
+            let r = edit_call(h, m, w, l);
+            vim_refresh(None);
+            Some(r)
+        }
+        WM_LBUTTONUP => {
+            let r = edit_call(h, m, w, l);
+            let (s, e) = get_sel();
+            if s != e {
+                let caret = send(h, EM_GETCARETINDEX, 0, 0) as usize;
+                let before = v.mode;
+                v.mouse_select(if caret == s { e } else { s }, caret);
+                vim_refresh(Some(before));
+            }
+            Some(r)
+        }
+        // The control recreates its caret on these; put the block caret back.
+        WM_SETFOCUS | WM_SETFONT | EM_SETZOOM => {
+            let r = edit_call(h, m, w, l);
+            vim_caret();
+            Some(r)
+        }
+        _ => None,
+    }
+}
+
+fn eol_str() -> &'static [u16] {
+    match app().eol { EC_ENDOFLINE_LF => &[10], EC_ENDOFLINE_CR => &[13], _ => &[13, 10] }
+}
+
+/// Run one key through the Vim engine. Returns true if it was consumed;
+/// false means the edit control should handle it (typing in Insert mode).
+fn vim_key(k: u16) -> bool {
+    let a = app();
+    let Some(v) = a.vim.as_mut() else { return false };
+    let before = v.mode;
+    let mut rc = RECT::default();
+    unsafe { GetClientRect(a.edit, &mut rc) };
+    let page = (rc.bottom / a.cell.1.max(1)).max(1) as usize;
+    let caret = unsafe { send(a.edit, EM_GETCARETINDEX, 0, 0) } as usize;
+    fn ctx(t: &[u16], caret: usize, page: usize) -> vim::Ctx<'_> { vim::Ctx { t, caret, nl: eol_str(), page } }
+    let out = if before == vim::Mode::Insert && k != vim::ESC && v.cmdline.is_none() {
+        // Typing: the engine only records the key, so don't read the text.
+        v.feed(k, &ctx(&[], caret, page))
+    } else {
+        with_text(|t| v.feed(k, &ctx(t, caret, page)))
+    };
+    for e in out.effects { vim_apply(e); }
+    vim_refresh(Some(before));
+    !out.pass
+}
+
+fn vim_apply(e: vim::Effect) {
+    use vim::Effect::*;
+    let a = app();
+    unsafe {
+        match e {
+            Edit(s, e, t) => { send(a.edit, EM_SETSEL, s, e as isize); replace_sel(&t); }
+            Select(anchor, caret) => set_sel(anchor, caret),
+            Undo => {
+                // The edit control's undo is one level that toggles, so u then
+                // Ctrl+R (or u again) redoes. Collapse what it selects.
+                send(a.edit, WM_UNDO, 0, 0);
+                let (s, _) = get_sel();
+                let p = with_text(|t| vim::clamp(t, s));
+                set_sel(p, p);
+            }
+            Save => { save(false); }
+            Quit(force) => {
+                if force { send(a.edit, EM_SETMODIFY, 0, 0); }
+                PostMessageW(a.hwnd, WM_CLOSE, 0, 0);
+            }
+            SaveQuit => { if save(false) { PostMessageW(a.hwnd, WM_CLOSE, 0, 0); } }
+            Scroll(s) => {
+                let caret = send(a.edit, EM_GETCARETINDEX, 0, 0) as usize;
+                let line = send(a.edit, EM_LINEFROMCHAR, caret, 0);
+                let first = send(a.edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+                let mut rc = RECT::default();
+                GetClientRect(a.edit, &mut rc);
+                let page = (rc.bottom / a.cell.1.max(1)).max(1) as isize;
+                let delta = match s {
+                    vim::Scroll::Lines(n) => n,
+                    vim::Scroll::Center => line - first - page / 2,
+                    vim::Scroll::Top => line - first,
+                    vim::Scroll::Bottom => line - first - (page - 1),
+                };
+                send(a.edit, EM_LINESCROLL, 0, delta);
+                send(a.edit, EM_SCROLLCARET, 0, 0);
+            }
+            Replay(keys) => {
+                if let Some(v) = app().vim.as_mut() { v.replaying = true; }
+                for k in keys {
+                    if !vim_key(k) { edit_call(app().edit, WM_CHAR, k as usize, 0); }
+                }
+                if let Some(v) = app().vim.as_mut() { v.replaying = false; }
+            }
+            Wrap(on) => if a.s.wrap != on { toggle_wrap() },
+        }
+    }
+}
+
+/// Show the mode or command line, and switch caret shape if the mode changed.
+fn vim_refresh(before: Option<vim::Mode>) {
+    let a = app();
+    let (text, typing_cmd, mode) = match a.vim.as_ref() {
+        Some(v) => (v.status(), v.cmdline.is_some(), Some(v.mode)),
+        None => (String::new(), false, None),
+    };
+    if a.status != 0 && a.s.status_bar {
+        set_part(0, &format!(" {}", text));
+    } else if typing_cmd {
+        // No status bar to type into: borrow the title bar.
+        let t = wide(&text);
+        unsafe { SetWindowTextW(a.hwnd, t.as_ptr()) };
+        a.vim_title = true;
+    }
+    if a.vim_title && !typing_cmd { a.vim_title = false; update_title(); }
+    if before.is_none() || before != mode { vim_caret(); }
+}
+
+/// Block caret in Normal mode, the usual thin one otherwise.
+fn vim_caret() {
+    let a = app();
+    unsafe {
+        if a.edit == 0 || GetFocus() != a.edit { return; }
+        // Measure a character cell at the current font and zoom.
+        let dc = GetDC(a.edit);
+        let old = SelectObject(dc, a.font);
+        let mut tm: TEXTMETRICW = core::mem::zeroed();
+        GetTextMetricsW(dc, &mut tm);
+        SelectObject(dc, old);
+        ReleaseDC(a.edit, dc);
+        let z = zoom_percent() as i32;
+        a.cell = ((tm.tmAveCharWidth * z / 100).max(2), (tm.tmHeight * z / 100).max(4));
+        let block = matches!(a.vim.as_ref().map(|v| v.mode), Some(vim::Mode::Normal));
+        let w = if block { a.cell.0 } else {
+            let mut cw: u32 = 1;
+            SystemParametersInfoW(SPI_GETCARETWIDTH, 0, (&mut cw as *mut u32).cast(), 0);
+            cw.max(1) as i32
+        };
+        CreateCaret(a.edit, 0, w, a.cell.1);
+        // Put it where the control's own caret was.
+        let caret = send(a.edit, EM_GETCARETINDEX, 0, 0) as usize;
+        let p = send(a.edit, EM_POSFROMCHAR, caret, 0);
+        if p != -1 {
+            SetCaretPos(loword(p as usize) as i16 as i32, hiword(p as usize) as i16 as i32);
+        } else {
+            let (s, e) = get_sel();
+            if caret == s { send(a.edit, EM_SETSEL, e, s as isize); } else { send(a.edit, EM_SETSEL, s, e as isize); }
+        }
+        ShowCaret(a.edit);
+    }
+}
+
+/// Turn Vim mode on or off (from the About dialog). Starts in Normal mode.
+fn set_vim(on: bool) {
+    let a = app();
+    a.s.vim = on;
+    if on {
+        if a.vim.is_none() { a.vim = Some(Box::default()); }
+    } else {
+        a.vim = None;
+    }
+    vim_refresh(None);
 }
 
 fn delete_prev_word() {
@@ -317,6 +530,7 @@ fn update_status(force: bool) {
         }
         if force || zoom != a.last_status.2 { set_part(2, &format!(" {}%", zoom)); }
         if force {
+            if let Some(v) = a.vim.as_ref() { set_part(0, &format!(" {}", v.status())); }
             set_part(3, match a.eol { EC_ENDOFLINE_LF => " Unix (LF)", EC_ENDOFLINE_CR => " Macintosh (CR)", _ => " Windows (CRLF)" });
             set_part(4, &format!(" {}", a.encoding.label()));
         }
@@ -359,8 +573,10 @@ fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>) {
     }
     a.encoding = enc;
     a.path = path;
+    if let Some(v) = a.vim.as_mut() { v.reset(); }
     update_title();
     update_status(true);
+    if a.vim.is_some() { vim_refresh(None); }
 }
 
 fn new_document() {
@@ -706,9 +922,65 @@ fn new_window() {
     let _ = std::process::Command::new(exe).spawn();
 }
 
+const ID_ABOUT_ICON: u16 = 100;
+const ID_ABOUT_VIM: u16 = 101;
+
+/// In-memory dialog template, built like the Go To one. Each item is
+/// (style, x, y, cx, cy, id, class atom, text) in dialog units.
+fn about_template() -> Vec<u32> {
+    let mut v: Vec<u16> = Vec::new();
+    let push32 = |v: &mut Vec<u16>, x: u32| { v.push(x as u16); v.push((x >> 16) as u16); };
+    let push_str = |v: &mut Vec<u16>, s: &str| { v.extend(s.encode_utf16()); v.push(0); };
+    let text = format!("{} (Rust rewrite)\nVersion {}\n\nA fast, dependency-free plain text editor.", APP_NAME, env!("APP_VERSION"));
+    let items: [(u32, u16, u16, u16, u16, u16, u16, &str); 5] = [
+        (SS_ICON, 10, 10, 21, 20, ID_ABOUT_ICON, 0x82, ""),
+        (0, 42, 10, 170, 40, 0xFFFF, 0x82, &text),
+        (BS_AUTOCHECKBOX | WS_TABSTOP, 42, 58, 170, 10, ID_ABOUT_VIM, 0x80, "&Vim keys"),
+        (0, 54, 69, 158, 18, 0xFFFF, 0x82, "Modal editing: Esc for Normal mode, i to type, :w to save, :q to close."),
+        (WS_TABSTOP | BS_DEFPUSHBUTTON, 162, 96, 50, 14, IDOK as u16, 0x80, "OK"),
+    ];
+    push32(&mut v, WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_SETFONT | DS_CENTER);
+    push32(&mut v, 0);
+    v.extend_from_slice(&[items.len() as u16, 0, 0, 222, 118]); // cdit, x, y, cx, cy
+    v.extend_from_slice(&[0, 0]); // no menu, default class
+    push_str(&mut v, &format!("About {}", APP_NAME));
+    v.push(9);
+    push_str(&mut v, "Segoe UI");
+    for (style, x, y, cx, cy, id, class, text) in items {
+        if v.len() % 2 == 1 { v.push(0); }
+        push32(&mut v, style | WS_CHILD | WS_VISIBLE);
+        push32(&mut v, 0);
+        v.extend_from_slice(&[x, y, cx, cy, id, 0xFFFF, class]);
+        push_str(&mut v, text);
+        v.push(0);
+    }
+    if v.len() % 2 == 1 { v.push(0); }
+    v.chunks(2).map(|c| c[0] as u32 | (c[1] as u32) << 16).collect()
+}
+
+unsafe extern "system" fn about_proc(h: HWND, m: u32, w: WPARAM, _l: LPARAM) -> isize {
+    match m {
+        WM_INITDIALOG => {
+            send(GetDlgItem(h, ID_ABOUT_ICON as i32), STM_SETICON, LoadIconW(app().hinst, 1 as *const u16) as usize, 0);
+            send(GetDlgItem(h, ID_ABOUT_VIM as i32), BM_SETCHECK, app().s.vim as usize, 0);
+            1
+        }
+        WM_COMMAND => match (loword(w), hiword(w)) {
+            (ID_ABOUT_VIM, BN_CLICKED) => {
+                set_vim(send(GetDlgItem(h, ID_ABOUT_VIM as i32), BM_GETCHECK, 0, 0) == 1);
+                1
+            }
+            (x, _) if x as i32 == IDOK || x as i32 == IDCANCEL => { EndDialog(h, 0); 1 }
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
 fn about() {
-    msgbox(app().hwnd, &format!("{} (Rust rewrite)\nVersion {}\n\nA fast, dependency-free plain text editor.", APP_NAME, env!("APP_VERSION")),
-           MB_OK | MB_ICONINFORMATION);
+    let a = app();
+    let t = about_template();
+    unsafe { DialogBoxIndirectParamW(a.hinst, t.as_ptr().cast(), a.hwnd, about_proc, 0) };
 }
 
 fn init_menu() {
@@ -969,6 +1241,7 @@ fn main() {
             fr_msg: 0, fr: core::mem::zeroed(), find_buf: [0; 256], repl_buf: [0; 256], font: 0,
             s: settings::load(), path: Vec::new(), encoding: Encoding::Utf8, eol: EC_ENDOFLINE_CRLF,
             title_dirty: false, last_status: (-1, -1, 0), edit_proc: 0, caret_hook: 0, dev_mode: 0, dev_names: 0,
+            vim: None, vim_title: false, cell: (8, 16), edit_depth: 0,
         });
         let a = app();
         a.fr.Flags = FR_DOWN;
@@ -997,6 +1270,7 @@ fn main() {
         if a.hwnd == 0 { return; }
         a.edit = create_edit();
         apply_font();
+        if a.s.vim { a.vim = Some(Box::default()); }
         a.fr_msg = RegisterWindowMessageW(wz!("commdlg_FindReplace"));
 
         let (print_mode, file) = parse_cmdline();

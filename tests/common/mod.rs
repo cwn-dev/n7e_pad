@@ -62,6 +62,7 @@ pub const EM_SETSEL: u32 = 0x00B1;
 pub const EM_GETMODIFY: u32 = 0x00B8;
 pub const EM_CANUNDO: u32 = 0x00C6;
 pub const BM_CLICK: u32 = 0x00F5;
+pub const BM_GETCHECK: u32 = 0x00F0;
 
 pub const IDOK: i32 = 1;
 pub const IDCANCEL: i32 = 2;
@@ -85,6 +86,7 @@ pub const IDM_WRAP: u16 = 32;
 pub const IDM_ZOOMIN: u16 = 34;
 pub const IDM_ZOOMOUT: u16 = 35;
 pub const IDM_ZOOMRESET: u16 = 36;
+pub const IDM_ABOUT: u16 = 65;
 pub const IDM_DELETE: u16 = 771;
 
 const SMTO_ABORTIFHUNG: u32 = 2;

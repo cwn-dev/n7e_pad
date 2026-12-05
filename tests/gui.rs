@@ -464,3 +464,100 @@ fn junk_settings_are_survivable() {
     pad.close_discarding();
     reg_delete(&key);
 }
+
+// ---------------------------------------------------------------- vim keys
+
+const ID_ABOUT_VIM: i32 = 101;
+
+#[test]
+fn vim_keys_are_off_by_default_and_switched_in_about() {
+    let key = new_key();
+    let pad = Pad::launch_with_key("", Some(&key));
+    pad.wait_visible();
+    pad.type_text("dd");
+    assert_eq!(pad.text(), "dd", "plain typing when Vim keys are off");
+
+    pad.command_async(IDM_ABOUT);
+    let dlg = pad.dialog("About Notepad");
+    assert_eq!(send(dlg_item(dlg, ID_ABOUT_VIM), BM_GETCHECK, 0, 0), 0, "unchecked by default");
+    post(dlg_item(dlg, ID_ABOUT_VIM), BM_CLICK, 0, 0);
+    wait_for("box checked", || (send(dlg_item(dlg, ID_ABOUT_VIM), BM_GETCHECK, 0, 0) == 1).then_some(()));
+    pad.press(dlg, IDOK);
+    wait_for("about closed", || pad.find_dialog("About Notepad").is_none().then_some(()));
+
+    // Normal mode now: "x" deletes instead of typing.
+    pad.set_sel(0, 0);
+    pad.type_text("x");
+    assert_eq!(pad.text(), "d");
+    pad.type_text("Aend\u{1B}");
+    assert_eq!(pad.text(), "dend");
+    pad.close_discarding();
+    assert_eq!(reg_query(&key, "VimMode"), Some(1));
+
+    // It persists, and unchecking turns it off again.
+    let pad = Pad::launch_with_key("", Some(&key));
+    pad.wait_visible();
+    pad.type_text("ihi\u{1B}");
+    assert_eq!(pad.text(), "hi");
+    pad.command_async(IDM_ABOUT);
+    let dlg = pad.dialog("About Notepad");
+    assert_eq!(send(dlg_item(dlg, ID_ABOUT_VIM), BM_GETCHECK, 0, 0), 1);
+    post(dlg_item(dlg, ID_ABOUT_VIM), BM_CLICK, 0, 0);
+    wait_for("box unchecked", || (send(dlg_item(dlg, ID_ABOUT_VIM), BM_GETCHECK, 0, 0) == 0).then_some(()));
+    pad.press(dlg, IDOK);
+    wait_for("about closed", || pad.find_dialog("About Notepad").is_none().then_some(()));
+    pad.caret_to_end();
+    pad.type_text("x");
+    assert_eq!(pad.text(), "hix");
+    pad.close_discarding();
+    assert_eq!(reg_query(&key, "VimMode"), Some(0));
+    reg_delete(&key);
+}
+
+#[test]
+fn vim_commands_edit_and_save() {
+    let key = new_key();
+    reg_set_dword(&key, "VimMode", 1);
+    let d = TempDir::new("vim");
+    let p = d.file("v.txt", b"one two three\r\nsecond line\r\nthird\r\n");
+    let pad = Pad::launch_with_key(&format!("\"{}\"", p.display()), Some(&key));
+    pad.wait_visible();
+    pad.type_text("wdw");
+    assert_eq!(pad.text(), "one three\r\nsecond line\r\nthird\r\n");
+    pad.type_text("jddp");
+    assert_eq!(pad.text(), "one three\r\nthird\r\nsecond line\r\n");
+    pad.type_text("ggotop\u{1B}");
+    assert_eq!(pad.text(), "one three\r\ntop\r\nthird\r\nsecond line\r\n", "new lines use the file's CRLF");
+    pad.type_text("u");
+    assert_eq!(pad.text(), "one three\r\nthird\r\nsecond line\r\n", "u undoes");
+    pad.type_text(":%s/e/E/g\r");
+    assert_eq!(pad.text(), "onE thrEE\r\nthird\r\nsEcond linE\r\n");
+    pad.type_text(":w\r");
+    assert!(!pad.has_message_box());
+    assert_eq!(std::fs::read(&p).unwrap(), b"onE thrEE\r\nthird\r\nsEcond linE\r\n");
+    assert!(!pad.modified());
+    pad.close_discarding();
+    reg_delete(&key);
+}
+
+/// The edit control has one level of undo and undoes typing by sending itself
+/// backspaces; Vim must not swallow those, and an insert command plus what was
+/// typed should come back out as one step.
+#[test]
+fn vim_undo_reverts_whole_commands() {
+    let key = new_key();
+    reg_set_dword(&key, "VimMode", 1);
+    let d = TempDir::new("vimundo");
+    let start = "one two\r\nthree\r\n";
+    for keys in ["itop\u{1B}", "Atop\u{1B}", "cwnew\u{1B}", "ccnew\u{1B}", "otop\u{1B}", "jOtop\u{1B}", "x", "dd", "jdd", "itop\u{1B}0"] {
+        let p = d.file("u.txt", start.as_bytes());
+        let pad = Pad::launch_with_key(&format!("\"{}\"", p.display()), Some(&key));
+        pad.wait_visible();
+        pad.type_text(keys);
+        assert_ne!(pad.text(), start, "{keys:?} changed nothing");
+        pad.type_text("u");
+        assert_eq!(pad.text(), start, "u after {keys:?}");
+        pad.close_discarding();
+    }
+    reg_delete(&key);
+}
