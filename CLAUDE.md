@@ -139,13 +139,14 @@ Highest value first:
 1. Encoding picker leftovers (the picker itself was added on 2026-12-05): no GB18030 item for the 936 code page, no `iDefaultEncoding` setting (new files are always UTF-8, the original's default), and the COM-failure fallback has no picker (the original's uses a hook + template). The ANSI-loss prompt is our own Yes/No/Cancel wording, not the original's string 27 (OK/Cancel).
 2. `.LOG`: the original appends the time and date when it opens a file whose text starts with `.LOG` (seen in the decompiled loader next to the NUL→space loop). Not implemented.
 3. Find: no whole-word option (the original hides it too, with `FR_HIDEWHOLEWORD`). The original also treats a Select All selection as "search from the top"; not copied.
-4. No Send Feedback item, and the About box is a plain `MessageBox` (it could show the logo now that there is one).
+4. The About box is a plain `MessageBox` (it could show the logo now that there is one). There is deliberately no Send Feedback item (see below).
 5. Possible speed-up: the Find case-insensitive search is a naive O(n·m) scan with a fast first-character check, which is fine for normal files.
 6. Known lossy edges, documented by tests rather than fixed: an odd trailing byte in a UTF-16 file is dropped; unpaired surrogates become U+FFFD when saved as UTF-8 (no warning, unlike ANSI); text starting with U+FEFF saved as UTF-8 without BOM reads back as UTF-8 with BOM.
 
 **Decided not to do** (the user, 2026-12-05; listed under "Differences by design" in the README):
 - Hiding known extensions in the title bar. The original follows Explorer's setting; n7e pad always shows the extension.
 - Custom header and footer in Page Setup (the original's `&f &p &d &t &l &c &r` codes). Printing keeps the file name header and "Page N" footer.
+- Send Feedback menu item. Listed under "Differences by design" in the README.
 
 ## 8. Git and publishing workflow
 
