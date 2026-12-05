@@ -214,7 +214,7 @@ impl Pad {
         let child = cmd.spawn().expect("launch n7e_pad");
         let pid = child.id();
         let hwnd = wait_for("main window", || {
-            process_windows(pid).into_iter().find(|(_, c, _)| c == "NotepadRs").map(|(h, _, _)| h)
+            process_windows(pid).into_iter().find(|(_, c, _)| c == "n7e_pad").map(|(h, _, _)| h)
         });
         Pad { child, pid, hwnd, key, owns_key }
     }

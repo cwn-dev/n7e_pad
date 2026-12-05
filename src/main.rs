@@ -979,7 +979,7 @@ fn main() {
             cbSize: core::mem::size_of::<WNDCLASSEXW>() as u32, style: 0, lpfnWndProc: wndproc,
             cbClsExtra: 0, cbWndExtra: 0, hInstance: hinst, hIcon: LoadIconW(hinst, 1 as *const u16),
             hCursor: LoadCursorW(0, IDC_ARROW), hbrBackground: 6 /* COLOR_WINDOW+1 */,
-            lpszMenuName: null(), lpszClassName: wz!("NotepadRs"), hIconSm: 0,
+            lpszMenuName: null(), lpszClassName: wz!("n7e_pad"), hIconSm: 0,
         };
         RegisterClassExW(&wc);
         a.menu = build_menu();
@@ -992,7 +992,7 @@ fn main() {
         }
         let s = &a.s;
         // WS_EX_ACCEPTFILES instead of DragAcceptFiles: keeps shell32 off the startup path.
-        a.hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, wz!("NotepadRs"), wz!(""), WS_OVERLAPPEDWINDOW,
+        a.hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, wz!("n7e_pad"), wz!(""), WS_OVERLAPPEDWINDOW,
                                  s.x, s.y, s.w, s.h, 0, a.menu, hinst, null_mut());
         if a.hwnd == 0 { return; }
         a.edit = create_edit();
