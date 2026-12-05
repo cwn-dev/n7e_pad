@@ -1,0 +1,13 @@
+[package]
+name = "n7e_vim"
+version = "1.0.0"
+edition = "2021"
+description = "Vim keys for n7e pad, as a plugin DLL (plugins\\vim.dll)"
+
+[lib]
+# Built as vim.dll; the engine's unit tests run with `cargo test -p n7e_vim`.
+name = "vim"
+crate-type = ["cdylib"]
+
+[dependencies]
+n7e_plugin_api = { path = "../../plugin_api" }

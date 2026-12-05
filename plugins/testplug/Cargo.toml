@@ -1,0 +1,13 @@
+[package]
+name = "n7e_testplug"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "A plugin for the end-to-end tests only: misbehaves on request"
+
+[lib]
+name = "testplug"
+crate-type = ["cdylib"]
+
+[dependencies]
+n7e_plugin_api = { path = "../../plugin_api" }
