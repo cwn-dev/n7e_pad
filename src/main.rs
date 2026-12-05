@@ -804,7 +804,7 @@ fn command(id: u16) {
             IDM_ZOOMIN => set_zoom(logic::zoom_in(zoom_percent())),
             IDM_ZOOMOUT => set_zoom(logic::zoom_out(zoom_percent())),
             IDM_ZOOMRESET => set_zoom(100),
-            IDM_HELP => open_url("https://www.bing.com/search?q=get+help+with+notepad+in+windows"),
+            IDM_HELP => open_url("https://github.com/cwn-dev/n7e_pad"),
             IDM_ABOUT => about(),
             _ => {}
         }
