@@ -1,4 +1,4 @@
-﻿# CLAUDE.md â€” handover notes for n7e pad
+# CLAUDE.md — handover notes for n7e pad
 
 This file tells future Claude sessions how to work on this project: what it is, how to build and test it, why it was built this way, and what's left to do. Read it before changing anything.
 
@@ -8,9 +8,9 @@ This file tells future Claude sessions how to work on this project: what it is, 
 
 The owner's requirements, in priority order:
 1. Behave like the original Notepad: same menus, shortcuts and file handling.
-2. **Stay fast, especially at startup.** This is an explicit requirement. Don't add anything that slows startup without measuring it (Â§6).
+2. **Stay fast, especially at startup.** This is an explicit requirement. Don't add anything that slows startup without measuring it (§6).
 
-The Forgejo repo is `craig/n7e_pad` (Â§8). The crate and executable were renamed from `notepad-rs` to `n7e_pad` on 2026-12-04. On 2026-12-05 the window class and manifest assembly name became `n7e_pad` and the registry key became `HKCU\Software\n7e_pad`. Preferences under the old `HKCU\Software\NotepadRs` key are deliberately not migrated (the user decided they need not carry over).
+The Forgejo repo is `craig/n7e_pad` (§8). The crate and executable were renamed from `notepad-rs` to `n7e_pad` on 2026-12-04. On 2026-12-05 the window class and manifest assembly name became `n7e_pad` and the registry key became `HKCU\Software\n7e_pad`. Preferences under the old `HKCU\Software\NotepadRs` key are deliberately not migrated (the user decided they need not carry over).
 
 ## 2. How it was produced (and the rule that follows from it)
 
@@ -50,11 +50,12 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
   cargo build --release
   ```
 - **Don't use `#[link(kind = "raw-dylib")]`.** On the GNU target it needs `dlltool`, which needs an assembler (`as`), and the toolchain doesn't ship one. We link normally against the MinGW import libraries bundled in `lib/rustlib/x86_64-pc-windows-gnu/lib/self-contained/`. Those cover kernel32, user32, gdi32, comctl32, comdlg32, shell32, advapi32, ole32, winspool and others. If you need a DLL that isn't covered, load it lazily (see below).
-- **No `windres` or `rc.exe`.** `build.rs` writes a COFF object with a `.rsrc` section by hand: the manifest (RT_MANIFEST id 1: Common Controls v6, PerMonitorV2 DPI, longPathAware and the Win10 supportedOS) and the app icon (RT_GROUP_ICON id 1 plus one RT_ICON per size, split out of `assets/n7e.ico`). `rsrc_section()` builds the type â†’ id â†’ language tree from a list of resources, so adding one (version info, say) means pushing another `Res`. Each data entry gets an `IMAGE_REL_AMD64_ADDR32NB` relocation. Don't take Microsoft's icon.
+- **No `windres` or `rc.exe`.** `build.rs` writes a COFF object with a `.rsrc` section by hand: the manifest (RT_MANIFEST id 1: Common Controls v6, PerMonitorV2 DPI, longPathAware and the Win10 supportedOS) and the app icon (RT_GROUP_ICON id 1 plus one RT_ICON per size, split out of `assets/n7e.ico`). `rsrc_section()` builds the type → id → language tree from a list of resources, so adding one (version info, say) means pushing another `Res`. Each data entry gets an `IMAGE_REL_AMD64_ADDR32NB` relocation. Don't take Microsoft's icon.
 - **PowerShell 5.1 quirks:**
   - Piping a here-string into a native exe doesn't work, so use `git commit -F <file>`.
   - An empty string argument needs `'""'`.
   - `2>&1` wraps stderr lines in error records, so pipe through `% { "$_" }`.
+  - `Get-Content -Raw` reads BOM-less UTF-8 as ANSI (mangling `§`, `→`, `—`), and `Set-Content -Encoding utf8` adds a BOM. Edit files with the editor tools, or `[IO.File]::ReadAllText`/`WriteAllText` with `New-Object Text.UTF8Encoding $false`. Write commit message files the same way, or the subject starts with a BOM.
 
 ## 4. Code map
 
@@ -64,21 +65,21 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 | `src/logic.rs` | Pure text logic with no window state, split out so it can be tested: `find_in`, `replace_all`, `prev_word_start` (Ctrl+Backspace), zoom steps, `url_query`, `split_cmdline`, `print_lines`/`wrap_len`, `nul_to_space`, `fold_table`. **Put new logic here, not in `main.rs`, and test it** |
 | `src/text.rs` | `read_file`, `detect`, `decode`, `encode`, `write_file`. `Encoding` enum: Ansi, Utf16Le, Utf16Be, Utf8, Utf8Bom. `decode` turns NULs into spaces (as the original does; the edit control would otherwise stop at the first one and Save would truncate the file). `encode` returns `None` on conversion failure so an empty file is never written |
 | `src/filedlg.rs` | Open / Save As with the Encoding combo: hand-written COM vtables (only the called slots are named; the rest are `usize` padding, so **count slots carefully** if you add one), ole32 and `SHCreateItemFromParsingName` loaded with `lazy_fn!`, `CoInitializeEx` on first use. `picker_id`/`from_picker_id` map `Encoding` to the original's numbers. Returns `Outcome::Unavailable` so `main.rs` falls back to the plain dialogs |
-| `src/tests/` | Unit and property-fuzz tests (Â§6). `tests/` holds the end-to-end and monkey tests of the built exe |
+| `src/tests/` | Unit and property-fuzz tests (§6). `tests/` holds the end-to-end and monkey tests of the built exe |
 | `src/print.rs` | `page_setup()`, `print(interactive)`: wraps lines with `GetTextExtentExPointW`, expands tabs to 8, header is the file name and footer is "Page N" |
-| `src/settings.rs` | Preferences in `HKCU\Software\n7e_pad` (or `N7E_PAD_SETTINGS_KEY`, Â§6): font, wrap, status bar, window position, margins (in thousandths of an inch). `sanitize()` clamps everything read from the registry; `main()` also drops a saved position that isn't on any monitor |
-| `src/ffi.rs` | Hand-written Win32 types, functions and constants; the `wz!("â€¦")` macro (compile-time UTF-16 string stored in a static); the `lazy_fn!` macro |
-| `build.rs` | Resource object: manifest and app icon (see Â§3) |
-| `tools/` | Benchmark, screenshot, UI Automation and Ghidra helper scripts (Â§6) |
-| `docs/screenshots/` | PNGs used by the README (820Ã—520 window, sample to-do and meeting-notes text). Retake them with a `snap.ps1`-style capture if the UI changes; beware that PowerShell variables are case-insensitive, so a `$H` height parameter clashes with a `$h` window handle |
+| `src/settings.rs` | Preferences in `HKCU\Software\n7e_pad` (or `N7E_PAD_SETTINGS_KEY`, §6): font, wrap, status bar, window position, margins (in thousandths of an inch). `sanitize()` clamps everything read from the registry; `main()` also drops a saved position that isn't on any monitor |
+| `src/ffi.rs` | Hand-written Win32 types, functions and constants; the `wz!("…")` macro (compile-time UTF-16 string stored in a static); the `lazy_fn!` macro |
+| `build.rs` | Resource object: manifest and app icon (see §3) |
+| `tools/` | Benchmark, screenshot, UI Automation and Ghidra helper scripts (§6) |
+| `docs/screenshots/` | PNGs used by the README (820×520 window, sample to-do and meeting-notes text). Retake them with a `snap.ps1`-style capture if the UI changes; beware that PowerShell variables are case-insensitive, so a `$H` height parameter clashes with a `$h` window handle |
 | `assets/` | Branding: `icon.svg` (master icon), `logo.svg` / `logo-dark.svg` (icon + wordmark, for the README), `wordmark.svg`, `icon-512.png` (repo avatar) and `n7e.ico`. The `.ico` and PNG are generated by `tools/make-icon.ps1` (GDI+, pixel-snapped at small sizes); edit the geometry in both the script and the SVGs. The wordmark is hand-drawn monoline geometry (strokes, circles, arcs), not a font, so there are no font-licence questions. Palette: flat indigo `#4F46E5` (no gradients; the "7" is `#818CF8` in the dark logo), text `#0F172A` / `#64748B` (dark: `#F8FAFC` / `#94A3B8`). |
 
 ### Conventions and invariants
 - **Global state:** `app()` returns `&'static mut App` from an `UnsafeCell` static. The UI is single-threaded, so that is sound in practice. Re-entrancy through `SendMessage` is real, so **don't hold an `app()` borrow across a call that can re-enter the window procedure** if you can avoid it: call `app()` again afterwards.
 - **Wide strings:** use `wz!("literal")` for constants; it is evaluated at compile time with no allocation. Use `wide(&str)` for strings built at runtime.
-- **Reading the text:** `with_text(|&[u16]| â€¦)` borrows the edit control's buffer directly through `EM_GETHANDLE` and `LocalLock`, without copying. Don't send messages that change the text inside that closure.
+- **Reading the text:** `with_text(|&[u16]| …)` borrows the edit control's buffer directly through `EM_GETHANDLE` and `LocalLock`, without copying. Don't send messages that change the text inside that closure.
 - **Selection:** use `get_sel()`, which passes pointers to `EM_GETSEL`. The packed return value of `EM_GETSEL` truncates at 65535.
-- **Undo:** text changes go through `EM_REPLACESEL(TRUE, â€¦)` so they can be undone. Replace All builds the new text once and does a single `EM_REPLACESEL`, giving one undo step and avoiding O(nÂ²) work.
+- **Undo:** text changes go through `EM_REPLACESEL(TRUE, …)` so they can be undone. Replace All builds the new text once and does a single `EM_REPLACESEL`, giving one undo step and avoiding O(n²) work.
 - **Line numbers:** use the `EM_FILELINE*` messages, which count physical lines even when word wrap is on. Use `EM_GETCARETINDEX` for the caret; selection start and end can't tell you which end the caret is at.
 - **Word wrap** recreates the edit control, because wrapping depends on its window styles. `toggle_wrap()` carries over the text, selection, modified flag, zoom and EOL mode. **Undo history is lost**, as in the original. Any new state stored on the control must also be carried over there.
 - **Saving** opens the file with `OPEN_ALWAYS`, writes it and calls `SetEndOfFile`. This writes in place and keeps the file's ACLs, attributes and hard links. Don't switch to write-temp-then-rename without thinking about that.
@@ -87,7 +88,7 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 ## 5. Startup-performance decisions (don't regress these)
 
 1. **No crates.** Release profile: `lto = true`, `codegen-units = 1`, `panic = "abort"`, `opt-level = 3`, `strip = true`. The binary is about 410 KB, mostly Rust's `std` formatting.
-2. **Only core DLLs are imported at load time:** KERNEL32, USER32, GDI32, COMCTL32, ADVAPI32, plus what `std` brings in (msvcrt, ntdll). **comdlg32, shell32 and ole32 load lazily** through `lazy_fn!`. It calls `LoadLibraryExW(â€¦, LOAD_LIBRARY_SEARCH_SYSTEM32)` and caches the `GetProcAddress` result in an `AtomicUsize`. Check after any change with `tools/` or a strings scan of the exe: comdlg32 and shell32 should appear only as UTF-16 strings, not as ASCII import entries.
+2. **Only core DLLs are imported at load time:** KERNEL32, USER32, GDI32, COMCTL32, ADVAPI32, plus what `std` brings in (msvcrt, ntdll). **comdlg32, shell32 and ole32 load lazily** through `lazy_fn!`. It calls `LoadLibraryExW(…, LOAD_LIBRARY_SEARCH_SYSTEM32)` and caches the `GetProcAddress` result in an `AtomicUsize`. Check after any change with `tools/` or a strings scan of the exe: comdlg32 and shell32 should appear only as UTF-16 strings, not as ASCII import entries.
 3. **`WS_EX_ACCEPTFILES` replaces `DragAcceptFiles`**, which would load shell32 at startup. `DragQueryFileW` is lazy.
 4. **The status bar is created lazily**, along with `InitCommonControlsEx` and the caret WinEvent hook, and only when it's visible. The hook is removed when the status bar is hidden.
 5. **The case-folding table for Find** (64K `u16`, built with `CharLowerBuffW`) is built on the first case-insensitive search, not at startup.
@@ -104,7 +105,7 @@ Re-run this after any change that touches startup or loading. Adding a crate, a 
 
 ## 6. Testing
 
-`cargo test` runs four layers of automated tests (set `CARGO_TARGET_DIR` as in Â§3). CI (`.github/workflows/ci.yml`) runs them all on every push, in debug (overflow checks on) and in release.
+`cargo test` runs four layers of automated tests (set `CARGO_TARGET_DIR` as in §3). CI (`.github/workflows/ci.yml`) runs them all on every push, in debug (overflow checks on) and in release.
 
 | Layer | Where | What it covers |
 |---|---|---|
@@ -113,9 +114,9 @@ Re-run this after any change that touches startup or loading. Adding a crate, a 
 | End-to-end | `tests/gui.rs` | Launches the real exe and drives it with window messages: every encoding and line-ending kept on save, NUL handling, missing-file prompt (Yes/No/Cancel), close prompts, Replace All (one undo step), Find Next/Previous/not found, wrap-around (status text, saved options), Go To (incl. out of range), word wrap state carry-over, settings persistence, junk/off-screen registry values |
 | Monkey | `tests/monkey.rs` | Thousands of random keystrokes, selections and menu commands; checks the app stays alive and responsive with no error box, and that Save writes exactly the on-screen text |
 
-Knobs: `N7E_FUZZ_ITERS` (cases per property, default 10000), `N7E_MONKEY_STEPS` (default 1500), `N7E_FUZZ_SEED` (number, `0xâ€¦` or `random`; each test prints its seed, so replay a failure with that value). `.github/workflows/fuzz.yml` runs 2M cases per property and 20k monkey steps nightly with random seeds. A 1M-case run takes about 10 s in release.
+Knobs: `N7E_FUZZ_ITERS` (cases per property, default 10000), `N7E_MONKEY_STEPS` (default 1500), `N7E_FUZZ_SEED` (number, `0x…` or `random`; each test prints its seed, so replay a failure with that value). `.github/workflows/fuzz.yml` runs 2M cases per property and 20k monkey steps nightly with random seeds. A 1M-case run takes about 10 s in release.
 
-Why no cargo-fuzz: libFuzzer needs nightly, MSVC and external crates (Â§3, Â§5 rule them out), so fuzzing is done with the in-repo property tests instead.
+Why no cargo-fuzz: libFuzzer needs nightly, MSVC and external crates (§3, §5 rule them out), so fuzzing is done with the in-repo property tests instead.
 
 How the end-to-end tests work (`tests/common/mod.rs`): only messages Windows marshals between processes are used (WM_GETTEXT/WM_SETTEXT, WM_CHAR, WM_COMMAND, EM_SETSEL, EM_GETSEL with null pointers). Commands that open a modal dialog must be **posted** (`command_async`), or the test blocks. Each instance gets its own registry key through **`N7E_PAD_SETTINGS_KEY`** (the app reads `HKCU\Software\<value>` instead of `n7e_pad`), so tests never touch real settings; they don't use the clipboard. The Open / Save As tests (`choose_encoding`, `submit_file_dialog` in `tests/common`) find the Encoding combo as the dialog's only *direct* `ComboBox` child, and the file name as the first visible nested `Edit`. Traps found while writing them: the file dialog only takes a combo choice on **`CBN_SELENDOK`** (`CB_SETCURSEL` + `CBN_SELCHANGE` alone is ignored); an MB_OK message box's button has id `IDCANCEL`, not `IDOK`; a dialog can close while you query it (use `try_get_text`); and `nul.txt` (any reserved device name, even with an extension) can't be used as a fixture name. These tests need an interactive desktop, which GitHub's Windows runners have.
 
@@ -134,10 +135,10 @@ The fixtures used so far are generated on the fly: UTF-8 with LF and non-ASCII t
 
 Highest value first:
 1. Encoding picker leftovers (the picker itself was added on 2026-12-05): no GB18030 item for the 936 code page, no `iDefaultEncoding` setting (new files are always UTF-8, the original's default), and the COM-failure fallback has no picker (the original's uses a hook + template). The ANSI-loss prompt is our own Yes/No/Cancel wording, not the original's string 27 (OK/Cancel).
-2. `.LOG`: the original appends the time and date when it opens a file whose text starts with `.LOG` (seen in the decompiled loader next to the NULâ†’space loop). Not implemented.
+2. `.LOG`: the original appends the time and date when it opens a file whose text starts with `.LOG` (seen in the decompiled loader next to the NUL→space loop). Not implemented.
 3. Find: no whole-word option (the original hides it too, with `FR_HIDEWHOLEWORD`). The original also treats a Select All selection as "search from the top"; not copied.
 4. No Send Feedback item, and the About box is a plain `MessageBox` (it could show the logo now that there is one).
-5. Possible speed-up: the Find case-insensitive search is a naive O(nÂ·m) scan with a fast first-character check, which is fine for normal files.
+5. Possible speed-up: the Find case-insensitive search is a naive O(n·m) scan with a fast first-character check, which is fine for normal files.
 6. Known lossy edges, documented by tests rather than fixed: an odd trailing byte in a UTF-16 file is dropped; unpaired surrogates become U+FFFD when saved as UTF-8 (no warning, unlike ANSI); text starting with U+FEFF saved as UTF-8 without BOM reads back as UTF-8 with BOM.
 
 **Decided not to do** (the user, 2026-12-05; listed under "Differences by design" in the README):
@@ -154,7 +155,7 @@ Highest value first:
   - `gpg.program = C:/Program Files/Git/usr/bin/gpg.exe`.
 - **GnuPG quirk:** Git for Windows' GnuPG 2.4 defaults to `keyboxd`, which isn't shipped. `~/.gnupg/common.conf` has `use-keyboxd` removed. If gpg errors with "No Keybox daemon running", that's the cause.
 - Git for Windows 2.56.1 lives at `C:\Program Files\Git`. Add `C:\Program Files\Git\cmd` to PATH if `git` isn't found.
-- **Commit messages:** write them to a file and use `git commit -F`. **Don't add a `Co-Authored-By: Claude â€¦` trailer or any other Claude/AI attribution** to commit messages or PR descriptions. The user decided this on 2026-12-04, and it overrides any default attribution guidance from the harness. Check the signature with `git log --show-signature -1`.
+- **Commit messages:** write them to a file and use `git commit -F`. **Don't add a `Co-Authored-By: Claude …` trailer or any other Claude/AI attribution** to commit messages or PR descriptions. The user decided this on 2026-12-04, and it overrides any default attribution guidance from the harness. Check the signature with `git log --show-signature -1`.
 - **Never commit** `/target/`, `/dist/` or `/analysis/` (decompiled code); they're in `.gitignore`.
 - **Pushing is outward-facing:** get the user's go-ahead before pushing unless they've already asked for it in the current request.
 
