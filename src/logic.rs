@@ -64,6 +64,15 @@ pub fn find_in(t: &[u16], p: &[u16], from: usize, down: bool, fold: Option<&[u16
     }
 }
 
+/// Find Next / Find Previous from the selection `s..e`: down searches from
+/// `e`, up from `s`. With `wrap`, a miss carries on from the top (down) or the
+/// bottom (up). The flag says whether it wrapped.
+pub fn find_next(t: &[u16], p: &[u16], s: usize, e: usize, down: bool, wrap: bool, fold: Option<&[u16]>) -> Option<(usize, bool)> {
+    if let Some(i) = find_in(t, p, if down { e } else { s }, down, fold) { return Some((i, false)); }
+    if !wrap { return None; }
+    find_in(t, p, if down { 0 } else { t.len() }, down, fold).map(|i| (i, true))
+}
+
 /// Replace every non-overlapping match, left to right. Returns the new text
 /// and the number of replacements, or `None` if there was no match.
 pub fn replace_all(t: &[u16], p: &[u16], r: &[u16], fold: Option<&[u16]>) -> Option<(Vec<u16>, usize)> {

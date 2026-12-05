@@ -616,17 +616,30 @@ fn search(down: bool) -> bool {
     let a = app();
     let p = pattern();
     if p.is_empty() { open_find(false); return false; }
-    let case = a.fr.Flags & FR_MATCHCASE != 0;
+    let (case, wrap) = (a.s.match_case, a.s.wrap_around);
     let (s, e) = get_sel();
-    let found = with_text(|t| logic::find_in(t, &p, if down { e } else { s }, down, fold(case)));
+    let found = with_text(|t| logic::find_next(t, &p, s, e, down, wrap, fold(case)));
     match found {
-        Some(i) => { set_sel(i, i + p.len()); true }
+        Some((i, wrapped)) => {
+            set_sel(i, i + p.len());
+            find_status(match (wrapped, down) {
+                (false, _) => "",
+                (true, true) => " Found next from the top",
+                (true, false) => " Found next from the bottom",
+            });
+            true
+        }
         None => {
             let owner = if a.find_dlg != 0 { a.find_dlg } else { a.hwnd };
             msgbox(owner, &format!("Cannot find \"{}\"", String::from_utf16_lossy(&p)), MB_OK | MB_ICONINFORMATION);
             false
         }
     }
+}
+
+/// The status bar's first part says when Find wrapped, as in the original.
+fn find_status(s: &str) {
+    if app().status != 0 { set_part(0, s); }
 }
 
 fn open_find(replace: bool) {
@@ -649,7 +662,12 @@ fn open_find(replace: bool) {
         a.fr = core::mem::zeroed();
         a.fr.lStructSize = core::mem::size_of::<FINDREPLACEW>() as u32;
         a.fr.hwndOwner = a.hwnd;
-        a.fr.Flags = FR_DOWN | FR_HIDEWHOLEWORD | (a.fr.Flags & FR_MATCHCASE);
+        a.s.find_used = true;
+        // Replace has no direction buttons and always searches down.
+        let down = if replace || !a.s.reverse { FR_DOWN } else { 0 };
+        a.fr.Flags = down | FR_HIDEWHOLEWORD | FR_SHOWWRAPAROUND
+            | if a.s.wrap_around { FR_WRAPAROUND } else { 0 }
+            | if a.s.match_case { FR_MATCHCASE } else { 0 };
         a.fr.lpstrFindWhat = a.find_buf.as_mut_ptr();
         a.fr.wFindWhatLen = a.find_buf.len() as u16;
         a.fr.lpstrReplaceWith = a.repl_buf.as_mut_ptr();
@@ -662,9 +680,13 @@ fn open_find(replace: bool) {
 fn on_find_msg() {
     let a = app();
     let f = a.fr.Flags;
-    if f & FR_DIALOGTERM != 0 { a.find_dlg = 0; return; }
     let down = f & FR_DOWN != 0;
     let case = f & FR_MATCHCASE != 0;
+    // Every message carries the dialog's current options; keep them.
+    a.s.reverse = !down;
+    a.s.match_case = case;
+    a.s.wrap_around = f & FR_WRAPAROUND != 0;
+    if f & FR_DIALOGTERM != 0 { a.find_dlg = 0; find_status(""); return; }
     if f & FR_FINDNEXT != 0 { search(down); return; }
     let p = pattern();
     let r = logic::until_nul(&a.repl_buf).to_vec();
