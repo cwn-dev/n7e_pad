@@ -15,7 +15,7 @@ function Render([int]$Size) {
     $g.PixelOffsetMode = 'Half'
     $g.Clear([Drawing.Color]::Transparent)
 
-    # Background: rounded square with a diagonal teal -> indigo gradient.
+    # Background: rounded square, flat indigo.
     $inset = if ($Size -le 32) { 0 } else { [math]::Round(4 * $k) }
     $side = $Size - 2 * $inset
     $d = 2 * [math]::Max(2.0, 0.24 * $side)
@@ -25,8 +25,7 @@ function Render([int]$Size) {
     $p.AddArc($inset + $side - $d, $inset + $side - $d, $d, $d, 0, 90)
     $p.AddArc($inset, $inset + $side - $d, $d, $d, 90, 90)
     $p.CloseFigure()
-    $br = New-Object Drawing.Drawing2D.LinearGradientBrush (New-Object Drawing.PointF -1, -1), (New-Object Drawing.PointF ($Size + 1), ($Size + 1)),
-        ([Drawing.Color]::FromArgb(0x2D, 0xD4, 0xBF)), ([Drawing.Color]::FromArgb(0x4F, 0x46, 0xE5))
+    $br = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(0x4F, 0x46, 0xE5))
     $g.FillPath($br, $p)
 
     # Snap a stroke centre so both edges land on pixel boundaries.
@@ -49,10 +48,10 @@ function Render([int]$Size) {
     $pen.LineJoin = 'Round'
     $g.DrawPath($pen, $n)
 
-    # Text caret: x=76, y=22..80, thinner and slightly translucent.
+    # Text caret: x=76, y=22..80, thinner.
     $cw = [math]::Max(1, [math]::Round(7 * $k))
     $xc = SnapX (76 * $k) $cw
-    $cpen = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(191, 255, 255, 255)), $cw
+    $cpen = New-Object Drawing.Pen ([Drawing.Color]::White), $cw
     $g.DrawLine($cpen, [single]$xc, [single][math]::Round(22 * $k), [single]$xc, [single][math]::Round(80 * $k))
 
     $g.Dispose()

@@ -1,17 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="-5 14 395 122" width="790" height="244">
   <title>n7e pad</title>
-  <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#2DD4BF"/>
-      <stop offset="1" stop-color="#4F46E5"/>
-    </linearGradient>
-  </defs>
   <g transform="translate(0 0)" fill="none" stroke-width="10" stroke-linejoin="miter">
     <g stroke="#0F172A">
       <path d="M5 100V50M5 75a22.5 22.5 0 0 1 45 0V100"/>
       <path d="M124 75H169A22.5 22.5 0 1 0 163.74 89.46"/>
     </g>
-    <path d="M63 35H104L80 100" stroke="url(#g)"/>
+    <path d="M63 35H104L80 100" stroke="#4F46E5"/>
     <g stroke="#64748B">
       <path d="M209 50V126"/><circle cx="231.5" cy="75" r="22.5"/>
       <path d="M317 50V100"/><circle cx="294.5" cy="75" r="22.5"/>
