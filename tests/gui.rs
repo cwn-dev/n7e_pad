@@ -197,6 +197,30 @@ fn save_keeps_ansi() {
 }
 
 #[test]
+fn saving_characters_ansi_cant_hold_asks_first() {
+    if acp() != 1252 { return; }
+    let d = TempDir::new("ansi_loss");
+    let p = d.file("a.txt", b"caf\xE9");
+    let pad = Pad::open(&p);
+    pad.wait_visible();
+    pad.caret_to_end();
+    // Ł isn't in code page 1252, but has a look-alike there (L) that Windows
+    // would substitute without a word.
+    pad.type_text("\u{141}");
+    pad.command_async(IDM_SAVE);
+    let (h, msg) = pad.message_box();
+    assert!(msg.contains("can't be saved in the ANSI encoding"), "{msg}");
+    pad.press(h, IDYES); // save as UTF-8 instead
+    wait_for("saved", || (!pad.modified()).then_some(()));
+    assert_eq!(std::fs::read(&p).unwrap(), "caf\u{e9}\u{141}".as_bytes());
+    // The file is UTF-8 from now on, so the next save doesn't ask.
+    pad.type_text("!");
+    pad.command(IDM_SAVE);
+    assert_eq!(std::fs::read(&p).unwrap(), "caf\u{e9}\u{141}!".as_bytes());
+    pad.close_discarding();
+}
+
+#[test]
 fn saving_a_shorter_text_truncates_the_file() {
     let d = TempDir::new("shorter");
     let p = d.file("s.txt", b"a long line of text");
@@ -441,7 +465,34 @@ fn zoom_and_status_bar_commands() {
 
 const FIND_EDIT: i32 = 0x480;
 const REPLACE_EDIT: i32 = 0x481;
+const REPLACE_ONE: i32 = 0x400;
 const REPLACE_ALL: i32 = 0x401;
+
+#[test]
+fn replace_swaps_a_selected_match_then_finds_the_next() {
+    let d = TempDir::new("replace_one");
+    let pad = Pad::open(&d.file("r.txt", b"one two one two"));
+    pad.wait_visible();
+    pad.set_sel(0, 3);
+    pad.command_async(IDM_REPLACE);
+    let dlg = pad.dialog("Replace");
+    set_text(dlg_item(dlg, REPLACE_EDIT), "1");
+    // The selection isn't a match, so Replace only finds the next one.
+    pad.set_sel(4, 4);
+    post(dlg_item(dlg, REPLACE_ONE), BM_CLICK, 0, 0);
+    wait_for("next match selected", || (pad.sel() == (8, 11)).then_some(()));
+    assert_eq!(pad.text(), "one two one two");
+    // Now it is: it's replaced, and the search for the next one fails.
+    post(dlg_item(dlg, REPLACE_ONE), BM_CLICK, 0, 0);
+    let (h, msg) = pad.message_box();
+    assert_eq!(msg, "Cannot find \"one\"");
+    assert_eq!(pad.text(), "one two 1 two");
+    pad.press(h, IDCANCEL);
+    wait_for("message closed", || (!pad.has_message_box()).then_some(()));
+    pad.press(dlg, IDCANCEL);
+    wait_for("dialog closed", || pad.find_dialog("Replace").is_none().then_some(()));
+    pad.close_discarding();
+}
 
 #[test]
 fn replace_all_is_case_insensitive_and_one_undo_step() {
@@ -577,6 +628,24 @@ fn settings_persist_between_runs() {
     assert!(child_of_class(pad.hwnd, "msctls_statusbar32").is_none(), "status bar stays hidden");
     pad.close_discarding();
     reg_delete(&key);
+}
+
+#[test]
+fn window_position_is_restored_exactly() {
+    let pos = [("iWindowPosX", 100), ("iWindowPosY", 120), ("iWindowPosDX", 640), ("iWindowPosDY", 480)];
+    for maximized in [0, 1] {
+        let key = new_key();
+        for (name, v) in pos { reg_set_dword(&key, name, v); }
+        reg_set_dword(&key, "fMaximized", maximized);
+        let pad = Pad::launch_with_key("", Some(&key));
+        pad.wait_visible();
+        pad.close_discarding();
+        // Saved back unchanged, so the window opened where it was saved. (It
+        // would creep by the taskbar's size if that were at the top or left.)
+        for (name, v) in pos { assert_eq!(reg_query(&key, name), Some(v), "{name}, maximized {maximized}"); }
+        assert_eq!(reg_query(&key, "fMaximized"), Some(maximized));
+        reg_delete(&key);
+    }
 }
 
 #[test]
