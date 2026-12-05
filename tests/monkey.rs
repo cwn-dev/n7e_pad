@@ -49,7 +49,7 @@ const VIM_CHARS: &[char] = &['h', 'j', 'k', 'l', 'w', 'b', 'e', 'W', 'B', 'E', '
 #[test]
 fn monkey() { run(false); }
 
-/// The same, with Vim keys on: the engine must never panic (that aborts the
+/// The same, with plugins\vim.dll loaded: the engine must never panic (that aborts the
 /// process) and the editor must stay consistent with what is saved.
 #[test]
 fn monkey_vim() { run(true); }
@@ -63,8 +63,13 @@ fn run(vim: bool) {
     let d = TempDir::new(if vim { "monkey_vim" } else { "monkey" });
     let p = d.file("monkey.txt", "start\nline two\r\nthree (a [b] \"c\")\n".as_bytes());
     let key = new_key();
-    if vim { reg_set_dword(&key, "VimMode", 1); }
-    let mut pad = Pad::launch_with_key(&format!("\"{}\"", p.display()), Some(&key));
+    // With Vim keys, run a copy of the exe that has plugins\vim.dll beside it.
+    let install = if vim { Some(Install::with_vim("monkey_vim_exe")) } else { None };
+    let args = format!("\"{}\"", p.display());
+    let mut pad = match &install {
+        Some(i) => i.launch(&args, Some(&key)),
+        None => Pad::launch_with_key(&args, Some(&key)),
+    };
     pad.wait_visible();
 
     for step in 0..steps {

@@ -426,3 +426,28 @@ fn goto_dialog_template_is_well_formed() {
 }
 
 unsafe extern "system" fn dummy_proc(_: HWND, _: u32, _: WPARAM, _: LPARAM) -> isize { 0 }
+
+#[test]
+fn plugin_list_text() {
+    assert!(plugin_list([]).starts_with("Plugins: none."));
+    assert_eq!(plugin_list([("vim.dll", Some("Vim keys")), ("bad.dll", None)]),
+               "Plugins:\n    Vim keys (vim.dll)\n    bad.dll (not loaded)");
+}
+
+#[test]
+fn about_dialog_template_is_well_formed() {
+    for list in [plugin_list([]), plugin_list([("a.dll", Some("A")), ("b.dll", None), ("c.dll", None)])] {
+        let t = crate::about_template(&list);
+        unsafe {
+            let h = CreateDialogIndirectParamW(GetModuleHandleW(core::ptr::null()), t.as_ptr().cast(), 0, dummy_proc, 0);
+            assert!(h != 0, "CreateDialogIndirectParamW failed: {}", GetLastError());
+            let p = GetDlgItem(h, 101);
+            assert!(p != 0, "plugin list exists");
+            let mut buf = [0u16; 512];
+            let n = GetWindowTextW(p, buf.as_mut_ptr(), 512) as usize;
+            assert_eq!(String::from_utf16_lossy(&buf[..n]), list);
+            assert!(GetDlgItem(h, IDOK) != 0);
+            DestroyWindow(h);
+        }
+    }
+}

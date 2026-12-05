@@ -1,0 +1,186 @@
+//! Vim keys for n7e pad: `plugins\vim.dll`.
+//!
+//! `engine.rs` is the editor-independent Vim state machine. This file adapts
+//! it to the host API: it turns edit-control messages into keys, feeds them to
+//! the engine and carries out the `Effect`s it returns.
+
+mod engine;
+
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use engine::{Ctx, Effect, Mode, Scroll, Vim};
+use n7e_plugin_api::msg::*;
+use n7e_plugin_api::*;
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetKeyState(vk: i32) -> i16;
+}
+
+struct State {
+    host: &'static HostApi,
+    vim: Vim,
+}
+
+struct Global(UnsafeCell<Option<State>>);
+unsafe impl Sync for Global {}
+static STATE: Global = Global(UnsafeCell::new(None));
+
+/// The host calls plugins on its UI thread only, never re-entrantly.
+fn st() -> &'static mut State { unsafe { (*STATE.0.get()).as_mut().unwrap_unchecked() } }
+
+static PLUGIN: PluginApi = PluginApi {
+    size: core::mem::size_of::<PluginApi>() as u32,
+    version: API_VERSION,
+    name: Utf8::new("Vim keys"),
+    on_message,
+    on_document_loaded,
+    shutdown,
+};
+
+/// # Safety
+/// `host` must be null or point to a `HostApi` that outlives the plugin.
+#[no_mangle]
+pub unsafe extern "C" fn n7e_plugin_init(host: *const HostApi, api_version: u32) -> *const PluginApi {
+    if host.is_null() || api_version != API_VERSION { return core::ptr::null(); }
+    let host = &*host;
+    if host.version != API_VERSION || (host.size as usize) < core::mem::size_of::<HostApi>() { return core::ptr::null(); }
+    *STATE.0.get() = Some(State { host, vim: Vim::new() });
+    &PLUGIN
+}
+
+// ---------------------------------------------------------------- host calls
+
+fn ctx() -> *mut c_void { st().host.ctx }
+fn caret() -> usize { (st().host.caret)(ctx()) }
+fn selection() -> (usize, usize) {
+    let (mut s, mut e) = (0, 0);
+    (st().host.selection)(ctx(), &mut s, &mut e);
+    (s, e)
+}
+fn set_selection(anchor: usize, caret: usize) { (st().host.set_selection)(ctx(), anchor, caret) }
+fn call_edit(m: u32, w: usize, l: isize) -> isize { (st().host.call_edit)(ctx(), m, w, l) }
+/// The document; valid until the text changes or the callback returns.
+fn text<'a>() -> &'a [u16] { unsafe { (st().host.text)(ctx()).as_slice() } }
+
+// ---------------------------------------------------------------- callbacks
+
+extern "C" fn on_message(m: u32, w: usize, l: isize, result: *mut isize) -> bool {
+    let r = match message(m, w, l) { Some(r) => r, None => return false };
+    unsafe { *result = r };
+    true
+}
+
+/// Edit-control messages that Vim handles. Some(result) means handled.
+fn message(m: u32, w: usize, l: isize) -> Option<isize> {
+    let v = &mut st().vim;
+    match m {
+        WM_CHAR => if key(w as u16) { Some(0) } else { None },
+        WM_KEYDOWN => {
+            let typing = v.mode == Mode::Insert && v.cmdline.is_none();
+            if typing { return None; }
+            if v.cmdline.is_some() { return Some(0); } // the WM_CHAR that follows carries the key
+            if unsafe { GetKeyState(VK_SHIFT) < 0 || GetKeyState(VK_CONTROL) < 0 } { return None; }
+            let k = match w as i32 {
+                VK_LEFT => engine::K_LEFT, VK_RIGHT => engine::K_RIGHT, VK_UP => engine::K_UP, VK_DOWN => engine::K_DOWN,
+                VK_HOME => engine::K_HOME, VK_END => engine::K_END, VK_DELETE => b'x' as u16,
+                _ => return None,
+            };
+            key(k);
+            Some(0)
+        }
+        WM_LBUTTONDOWN => {
+            v.mouse_click();
+            let r = call_edit(m, w, l);
+            refresh(None);
+            Some(r)
+        }
+        WM_LBUTTONUP => {
+            let r = call_edit(m, w, l);
+            let (s, e) = selection();
+            if s != e {
+                let c = caret();
+                let v = &mut st().vim;
+                let before = v.mode;
+                v.mouse_select(if c == s { e } else { s }, c);
+                refresh(Some(before));
+            }
+            Some(r)
+        }
+        _ => None,
+    }
+}
+
+extern "C" fn on_document_loaded() {
+    st().vim.reset();
+    refresh(None);
+}
+
+extern "C" fn shutdown() {}
+
+// ---------------------------------------------------------------- keys and effects
+
+/// Run one key through the engine. Returns true if it was consumed; false
+/// means the edit control should handle it (typing in Insert mode).
+fn key(k: u16) -> bool {
+    let h = st().host;
+    let v = &mut st().vim;
+    let before = v.mode;
+    let caret = caret();
+    let nl = unsafe { (h.line_ending)(h.ctx).as_slice() };
+    let out = if before == Mode::Insert && k != engine::ESC && v.cmdline.is_none() {
+        // Typing: the engine only records the key, so don't read the text.
+        v.feed(k, &Ctx { t: &[], caret, nl, page: 1 })
+    } else {
+        let page = (h.visible_lines)(h.ctx).max(1);
+        v.feed(k, &Ctx { t: text(), caret, nl, page })
+    };
+    for e in out.effects { apply(e); }
+    refresh(Some(before));
+    !out.pass
+}
+
+fn apply(e: Effect) {
+    let h = st().host;
+    let c = h.ctx;
+    match e {
+        Effect::Edit(s, e, t) => (h.replace)(c, s, e, Utf16::new(&t)),
+        Effect::Select(anchor, caret) => set_selection(anchor, caret),
+        Effect::Undo => {
+            // The edit control's undo is one level that toggles, so u then
+            // Ctrl+R (or u again) redoes. Collapse what it selects.
+            (h.undo)(c);
+            let (s, _) = selection();
+            let p = engine::clamp(text(), s);
+            set_selection(p, p);
+        }
+        Effect::Save => { (h.save)(c); }
+        Effect::Quit(force) => (h.close)(c, force),
+        Effect::SaveQuit => if (h.save)(c) { (h.close)(c, false) },
+        Effect::Scroll(s) => match s {
+            Scroll::Lines(n) => (h.scroll)(c, SCROLL_LINES, n),
+            Scroll::Center => (h.scroll)(c, SCROLL_CENTER, 0),
+            Scroll::Top => (h.scroll)(c, SCROLL_TOP, 0),
+            Scroll::Bottom => (h.scroll)(c, SCROLL_BOTTOM, 0),
+        },
+        Effect::Replay(keys) => {
+            st().vim.replaying = true;
+            for k in keys {
+                if !key(k) { call_edit(WM_CHAR, k as usize, 0); }
+            }
+            st().vim.replaying = false;
+        }
+        Effect::Wrap(on) => (h.set_wrap)(c, on),
+    }
+}
+
+/// Show the mode or command line, and switch caret shape if the mode changed.
+fn refresh(before: Option<Mode>) {
+    let h = st().host;
+    let v = &st().vim;
+    let text: Vec<u16> = v.status().encode_utf16().collect();
+    (h.set_status)(h.ctx, Utf16::new(&text), if v.cmdline.is_some() { STATUS_PROMPT } else { 0 });
+    if before != Some(v.mode) {
+        (h.set_caret)(h.ctx, if v.mode == Mode::Normal { CARET_BLOCK } else { CARET_BAR });
+    }
+}

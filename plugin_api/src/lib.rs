@@ -1,0 +1,186 @@
+//! The plugin ABI of n7e pad.
+//!
+//! n7e pad loads every `plugins\*.dll` next to `n7e_pad.exe` at startup. A
+//! plugin is a DLL that exports one C function:
+//!
+//! ```c
+//! const PluginApi *n7e_plugin_init(const HostApi *host, uint32_t api_version);
+//! ```
+//!
+//! It returns a pointer to a `PluginApi` that stays valid until the process
+//! exits, or null to refuse to load (for example on a version it doesn't know).
+//!
+//! Only C types cross the boundary, because Rust has no stable ABI: a plugin
+//! can be written in Rust, C, Zig or anything else that can export a C
+//! function. The rules:
+//!
+//! - **Versions.** Both structs start with `size` and `version`. The host
+//!   skips a plugin whose `version` differs from its own [`API_VERSION`] or
+//!   whose `size` is smaller than it expects; a plugin should do the same with
+//!   the `HostApi` it is given.
+//! - **Memory.** Neither side frees the other's memory. Strings cross as
+//!   (pointer, length) pairs and the receiver copies what it wants to keep.
+//! - **Threads.** Everything happens on the UI thread. Host functions may only
+//!   be called from inside a callback.
+//! - **Re-entrancy.** The host never calls a plugin back while one of its
+//!   callbacks is running, even if a host function it calls shows a dialog.
+//! - **Keystrokes.** `on_message` only sees messages sent to the edit control
+//!   from outside it. The control sends itself messages too (it undoes typing
+//!   by sending itself backspaces); those never reach plugins.
+//! - **Crashes.** A plugin runs in the editor's process with no sandbox. If it
+//!   crashes or panics, the editor goes down with it.
+#![no_std]
+
+use core::ffi::c_void;
+
+/// The ABI version described by this crate. Bumped on any incompatible change.
+pub const API_VERSION: u32 = 1;
+
+/// UTF-16 text: `len` code units at `ptr`, not NUL-terminated.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Utf16 {
+    pub ptr: *const u16,
+    pub len: usize,
+}
+
+impl Utf16 {
+    pub const EMPTY: Utf16 = Utf16 { ptr: core::ptr::null(), len: 0 };
+    pub const fn new(s: &[u16]) -> Utf16 { Utf16 { ptr: s.as_ptr(), len: s.len() } }
+    /// # Safety
+    /// `ptr` must point to `len` readable code units for the lifetime chosen.
+    pub unsafe fn as_slice<'a>(self) -> &'a [u16] {
+        if self.ptr.is_null() || self.len == 0 { &[] } else { core::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+/// UTF-8 text: `len` bytes at `ptr`, not NUL-terminated.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Utf8 {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+impl Utf8 {
+    pub const fn new(s: &str) -> Utf8 { Utf8 { ptr: s.as_ptr(), len: s.len() } }
+}
+
+/// `HostApi::scroll` kinds.
+pub const SCROLL_LINES: u32 = 0;
+/// Put the caret's line in the middle of the window.
+pub const SCROLL_CENTER: u32 = 1;
+/// Put the caret's line at the top of the window.
+pub const SCROLL_TOP: u32 = 2;
+/// Put the caret's line at the bottom of the window.
+pub const SCROLL_BOTTOM: u32 = 3;
+
+/// `HostApi::set_caret` shapes.
+pub const CARET_BAR: u32 = 0;
+/// A block one character cell wide.
+pub const CARET_BLOCK: u32 = 1;
+
+/// `HostApi::set_status` flag: this text is a prompt the user is typing into.
+/// With the status bar hidden, the host shows it in the title bar instead.
+pub const STATUS_PROMPT: u32 = 1;
+
+/// What the host offers a plugin. Positions are UTF-16 indices into the text.
+#[repr(C)]
+pub struct HostApi {
+    /// `size_of::<HostApi>()` as the host was built.
+    pub size: u32,
+    pub version: u32,
+    /// Pass this back as the first argument of every function below.
+    pub ctx: *mut c_void,
+
+    // ---- read
+    /// The whole document. Valid only until the plugin changes the text or
+    /// its callback returns, whichever comes first.
+    pub text: extern "C" fn(ctx: *mut c_void) -> Utf16,
+    /// The caret position (the moving end of the selection).
+    pub caret: extern "C" fn(ctx: *mut c_void) -> usize,
+    /// The selection as (start, end), start <= end.
+    pub selection: extern "C" fn(ctx: *mut c_void, start: *mut usize, end: *mut usize),
+    /// The document's line ending: CRLF, LF or CR. Valid for the callback.
+    pub line_ending: extern "C" fn(ctx: *mut c_void) -> Utf16,
+    /// How many whole lines the window shows at the current font and zoom.
+    pub visible_lines: extern "C" fn(ctx: *mut c_void) -> usize,
+
+    // ---- change
+    /// Replace `[start, end)` with `text` as one undoable step. The caret ends
+    /// up after the new text.
+    pub replace: extern "C" fn(ctx: *mut c_void, start: usize, end: usize, text: Utf16),
+    /// Select from `anchor` to `caret` (equal values just place the caret)
+    /// and scroll the caret into view.
+    pub set_selection: extern "C" fn(ctx: *mut c_void, anchor: usize, caret: usize),
+    /// The edit control's undo. It has one level, so a second undo redoes.
+    pub undo: extern "C" fn(ctx: *mut c_void),
+    /// Save as File > Save does (may show dialogs). Returns true if saved.
+    pub save: extern "C" fn(ctx: *mut c_void) -> bool,
+    /// Close the window as File > Exit does; `discard` drops unsaved changes
+    /// without asking.
+    pub close: extern "C" fn(ctx: *mut c_void, discard: bool),
+    /// `SCROLL_LINES` scrolls by `lines`; the others ignore it.
+    pub scroll: extern "C" fn(ctx: *mut c_void, kind: u32, lines: isize),
+    /// Turn word wrap on or off.
+    pub set_wrap: extern "C" fn(ctx: *mut c_void, on: bool),
+
+    // ---- show
+    /// Show text in the first status-bar part (copied). `flags`: `STATUS_PROMPT`.
+    pub set_status: extern "C" fn(ctx: *mut c_void, text: Utf16, flags: u32),
+    /// `CARET_BAR` or `CARET_BLOCK`. The host keeps the shape when the edit
+    /// control recreates its caret (focus, font and zoom changes).
+    pub set_caret: extern "C" fn(ctx: *mut c_void, shape: u32),
+
+    // ---- pass through
+    /// Run a message through the edit control's own handling, as if no
+    /// plugin had seen it, and return its result. Use it to type a key
+    /// (`WM_CHAR`) or to act after the control has handled a message.
+    pub call_edit: extern "C" fn(ctx: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize,
+}
+
+/// What a plugin offers the host.
+#[repr(C)]
+pub struct PluginApi {
+    /// `size_of::<PluginApi>()` as the plugin was built.
+    pub size: u32,
+    pub version: u32,
+    /// Shown in Help > About.
+    pub name: Utf8,
+    /// A message sent to the edit control from outside it. Return true if
+    /// handled, with `*result` set; false lets later plugins and then the
+    /// edit control handle it.
+    pub on_message: extern "C" fn(msg: u32, wparam: usize, lparam: isize, result: *mut isize) -> bool,
+    /// A document was opened or created (also called once after loading).
+    pub on_document_loaded: extern "C" fn(),
+    /// The window is closing.
+    pub shutdown: extern "C" fn(),
+}
+
+// The host and plugins keep these in statics; they only hold pointers to
+// static data and functions, and are used on one thread.
+unsafe impl Sync for HostApi {}
+unsafe impl Sync for PluginApi {}
+
+/// The exported entry point's name, NUL-terminated for `GetProcAddress`.
+pub const INIT_SYMBOL: &[u8] = b"n7e_plugin_init\0";
+
+/// The entry point's type.
+pub type InitFn = unsafe extern "C" fn(host: *const HostApi, api_version: u32) -> *const PluginApi;
+
+/// Window messages and keys a plugin is likely to see in `on_message`.
+pub mod msg {
+    pub const WM_KEYDOWN: u32 = 0x0100;
+    pub const WM_CHAR: u32 = 0x0102;
+    pub const WM_LBUTTONDOWN: u32 = 0x0201;
+    pub const WM_LBUTTONUP: u32 = 0x0202;
+    pub const VK_SHIFT: i32 = 0x10;
+    pub const VK_CONTROL: i32 = 0x11;
+    pub const VK_END: i32 = 0x23;
+    pub const VK_HOME: i32 = 0x24;
+    pub const VK_LEFT: i32 = 0x25;
+    pub const VK_UP: i32 = 0x26;
+    pub const VK_RIGHT: i32 = 0x27;
+    pub const VK_DOWN: i32 = 0x28;
+    pub const VK_DELETE: i32 = 0x2E;
+}

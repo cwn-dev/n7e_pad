@@ -1,0 +1,8 @@
+[package]
+name = "n7e_plugin_api"
+version = "1.0.0"
+edition = "2021"
+description = "The C ABI shared by n7e pad and its plugin DLLs"
+
+# No dependencies, ever: this crate is only #[repr(C)] types and constants.
+[dependencies]

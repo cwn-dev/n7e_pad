@@ -1,5 +1,7 @@
 # Brief: turn Vim keys into a plugin DLL (`plugins\vim.dll`)
 
+> **Status: built on 2026-12-05 on branch `vim-mode`.** This brief is kept as the record of the design. CLAUDE.md (§4 "Plugins", §5, §6) and `plugin_api/src/lib.rs` describe what was actually built. Differences from the brief: the spike worked as expected (a trivial `cdylib` was 236 KB); `HostApi` has `call_edit` (any message to the edit control, which covers typing a key and acting after the control's own handling) instead of a separate key-passing function; the host keeps the caret shape itself, so plugins get no focus/font callback; a test-only plugin (`plugins/testplug`) covers the refuse, wrong-version and short-struct cases.
+
 Handover for a new Claude session. Read the repo's `CLAUDE.md` first: its build traps (§3), startup-performance rules (§5), testing setup (§6) and git rules (§8) all apply here.
 
 ## Goal

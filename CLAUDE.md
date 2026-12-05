@@ -60,7 +60,10 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 |---|---|
 | `src/main.rs` | `App` state (one global), window procedure, menus and accelerators, commands, find/replace, Go To dialog (in-memory `DLGTEMPLATE`), status bar, word wrap, file open/save flow, command line |
 | `src/logic.rs` | Pure text logic with no window state, split out so it can be tested: `find_in`, `replace_all`, `prev_word_start` (Ctrl+Backspace), zoom steps, `url_query`, `split_cmdline`, `print_lines`/`wrap_len`, `nul_to_space`, `fold_table`. **Put new logic here, not in `main.rs`, and test it** |
-| `src/vim.rs` | Optional Vim keys (off by default; checkbox in the About dialog, registry value `VimMode`). A pure engine: `Vim::feed(key, &Ctx { text, caret, eol, page })` returns `Effect`s (`Edit`, `Select`, `Undo`, `Save`, `Quit`, `Scroll`, `Replay`, `Wrap`) that `vim_apply()` in `main.rs` carries out. No Win32 calls, so it is unit-tested against a plain buffer at the bottom of the file. Arrow keys arrive as `K_*` private-use codes |
+| `src/plugins.rs` | Plugin loader (`load()`), dispatch (`dispatch()`, `document_loaded()`, `shutdown()`) and the host side of the plugin API (the static `HOST` and its `h_*` functions). See "Plugins" below |
+| `plugin_api/` | Crate `n7e_plugin_api`: the plugin ABI. Only `#[repr(C)]` structs, `extern "C"` function-pointer types and constants; `no_std`, no dependencies. Its crate docs are the ABI reference |
+| `plugins/vim/` | Crate `n7e_vim`, built as `vim.dll`. `engine.rs` is the pure Vim engine: `Vim::feed(key, &Ctx { t, caret, nl, page })` returns `Effect`s (`Edit`, `Select`, `Undo`, `Save`, `Quit`, `Scroll`, `Replay`, `Wrap`); no Win32 calls, unit-tested against a plain buffer at the bottom of the file; arrow keys arrive as `K_*` private-use codes. `lib.rs` is the adapter: turns edit-control messages into keys and effects into `HostApi` calls |
+| `plugins/testplug/` | Crate `n7e_testplug` (`testplug.dll`), for the end-to-end tests only: misbehaves on request through `N7E_TESTPLUG` (refuse, wrong version, short struct), otherwise turns typed `!` into `?`. Not a default workspace member and never shipped |
 | `src/text.rs` | `read_file`, `detect`, `decode`, `encode`, `write_file`. `Encoding` enum: Ansi, Utf16Le, Utf16Be, Utf8, Utf8Bom. `decode` turns NULs into spaces (as the original does; the edit control would otherwise stop at the first one and Save would truncate the file). `encode` returns `None` on conversion failure so an empty file is never written |
 | `src/tests/` | Unit and property-fuzz tests (§6). `tests/` holds the end-to-end and monkey tests of the built exe |
 | `src/print.rs` | `page_setup()`, `print(interactive)`: wraps lines with `GetTextExtentExPointW`, expands tabs to 8, header is the file name and footer is "Page N" |
@@ -81,9 +84,20 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 - **Word wrap** recreates the edit control, because wrapping depends on its window styles. `toggle_wrap()` carries over the text, selection, modified flag, zoom and EOL mode. **Undo history is lost**, as in the original. Any new state stored on the control must also be carried over there.
 - **Saving** opens the file with `OPEN_ALWAYS`, writes it and calls `SetEndOfFile`. This writes in place and keeps the file's ACLs, attributes and hard links. Don't switch to write-temp-then-rename without thinking about that.
 - **Unsaved-changes flag:** the edit control's `EM_GETMODIFY` is the single source of truth. The title bar shows `*` when modified; `App.title_dirty` only avoids redundant `SetWindowText` calls.
-- **Calling the stock edit proc:** always go through `edit_call()`, which counts nesting in `App.edit_depth`. The edit control **undoes typed text by sending itself `WM_CHAR` backspaces**; Vim mode only treats messages as keystrokes when `edit_depth == 0`, otherwise Normal mode swallowed those backspaces and `u` silently did nothing. Found by `vim_undo_reverts_whole_commands`.
-- **Vim mode and undo:** the control's undo is one level that toggles. An insert command and the typing after it come out as one step only if the typing starts where the command's `EM_REPLACESEL` ended, which is why `O` breaks the line *above* at its end (except on line 1). `cw`/`cc` (delete, then type at the same place) also merge.
-- **Vim block caret:** `vim_caret()` replaces the control's caret with `CreateCaret` after `WM_SETFOCUS`, `WM_SETFONT`, `EM_SETZOOM` and Ctrl+wheel, since the control recreates its caret on those. Visual and Insert modes use the normal thin caret.
+- **Calling the stock edit proc:** always go through `edit_call()`, which counts nesting in `App.edit_depth`. The edit control **undoes typed text by sending itself `WM_CHAR` backspaces**; plugins only get messages while `edit_depth == 0`, otherwise Vim's Normal mode swallowed those backspaces and `u` silently did nothing. Found by `vim_undo_reverts_whole_commands`. Plugins never need to know about this.
+- **Vim and undo:** the control's undo is one level that toggles. An insert command and the typing after it come out as one step only if the typing starts where the command's `EM_REPLACESEL` ended, which is why `O` breaks the line *above* at its end (except on line 1). `cw`/`cc` (delete, then type at the same place) also merge.
+- **Block caret:** a plugin asks for one with `set_caret(CARET_BLOCK)`; the host stores it in `App.caret_block` and `apply_caret()` redraws it with `CreateCaret` after `WM_SETFOCUS`, `WM_SETFONT`, `EM_SETZOOM` and Ctrl+wheel, since the control recreates its caret on those. Vim's Visual and Insert modes ask for the normal thin caret.
+
+### Plugins
+- **ABI:** C only, versioned (`API_VERSION` in `plugin_api`). The DLL exports `n7e_plugin_init(host, api_version) -> *const PluginApi`; null refuses. Both structs start with `size` and `version`; the host skips a plugin whose `version` differs or whose `size` is smaller than its own `PluginApi`. Adding a field at the end of either struct is compatible only if the reader checks `size` first; anything else bumps `API_VERSION`.
+- **Memory:** neither side frees the other's memory. Strings cross as `Utf16`/`Utf8` (pointer, length) and are copied by the receiver. No `Vec`, `String` or `Box` in the ABI.
+- **Text borrowing:** `HostApi::text` locks the edit buffer (`EM_GETHANDLE` + `LocalLock`) and keeps it locked in `App.text_lock`; `unlock_text()` runs before every host function that changes the text and when each callback returns. A plugin must not keep the slice across a change.
+- **No re-entry:** `plugins::guarded()` sets `App.in_plugin` around every callback, and `dispatch()` does nothing while it is set. So when a host function shows a dialog (Save's encoding prompt, say), messages meanwhile go straight to the control instead of into a plugin that is mid-callback.
+- **Loading:** `GetModuleFileNameW` gives the exe folder; `FindFirstFileW("<dir>\plugins\*.dll")` lists files (directories and 8.3-alias matches skipped), sorted by ASCII-lowercased name; each is loaded **by full path** with `LoadLibraryExW(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)` under `SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX)`, so a bad file never shows a system error box. Unusable DLLs are freed again and listed in About as "not loaded". Plugins load synchronously in `main()` after the edit control and font exist, before the first document, because measuring showed no cost (§5).
+- **Status and title:** `set_status` writes status-bar part 0 (kept in `App.plugin_status` and re-shown by `update_status(true)`). With the status bar hidden, text flagged `STATUS_PROMPT` goes in the title bar (`App.status_title`) and the title comes back when the prompt ends.
+- **Profiles are workspace-wide**, so `panic = "abort"` applies to plugins too: a plugin panic ends the editor, as a Vim panic did before. Each Rust plugin DLL carries its own copy of `std` (`vim.dll` is about 310 KB).
+- **Out of scope for v1** (each is more API to keep stable): plugin menu items and commands, plugin settings UI, hot reload, unloading.
+- The old `VimMode` registry value is no longer read or written; one left in the registry is ignored.
 
 ## 5. Startup-performance decisions (don't regress these)
 
@@ -101,6 +115,16 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 | Empty window | 82 ms median | 77 ms median |
 | 22 MB file (400k lines) | 279 ms | 209 ms |
 
+**Plugins** (`src/plugins.rs`): with no `plugins` folder the cost is one `GetModuleFileNameW` and one failed `FindFirstFileW`; with plugins present they load synchronously before the window is shown. Measured on 2026-12-05 with `tools/bench.ps1 -Runs 20`, two rounds each, `N7E_PAD_SETTINGS_KEY` set to a throwaway key. The machine was faster that day than for the baseline above, so compare within this table:
+
+| Empty window, median | Round 1 | Round 2 |
+|---|---|---|
+| `main` (no plugin support) | 46.8 ms | 45.7 ms |
+| plugins branch, no `plugins` folder | 46.5 ms | 46.7 ms |
+| plugins branch, `plugins\vim.dll` | 46.7 ms | 46.4 ms |
+
+No measurable difference, so loading was not moved after the window is shown. Sizes: `main`'s exe 412 KB; the old built-in-Vim exe 492 KB; the plugin-host exe 434 KB plus `vim.dll` 319 KB. Avoid Unicode case mapping (`to_lowercase`) in the host: it pulled in about 8 KB of tables.
+
 Re-run this after any change that touches startup or loading. Adding a crate, a COM call or a new static import at startup needs a measurement to justify it.
 
 ## 6. Testing
@@ -110,10 +134,12 @@ Re-run this after any change that touches startup or loading. Adding a crate, a 
 | Layer | Where | What it covers |
 |---|---|---|
 | Unit | `src/tests/unit.rs` | `logic`, `text` (detect/decode/encode, files on disk, hard links), `settings::sanitize`, `wz!`, the Go To dialog template (actually instantiated) |
-| Vim engine | `src/vim.rs` (`mod tests`) | Key sequences against a plain buffer: motions, operators, text objects, `.` repeat, Visual mode, search, ex commands |
+| Vim engine | `plugins/vim/src/engine.rs` (`mod tests`; `cargo test -p n7e_vim`) | Key sequences against a plain buffer: motions, operators, text objects, `.` repeat, Visual mode, search, ex commands |
 | Property fuzzing | `src/tests/fuzz.rs` | Random input against reference implementations and invariants: find/replace vs naive versions, decode never leaves a NUL, UTF-16/UTF-8/ANSI round trips, Ctrl+Backspace always progresses, command-line round trips, print wrapping, settings clamping |
-| End-to-end | `tests/gui.rs` | Launches the real exe and drives it with window messages: every encoding and line-ending kept on save, NUL handling, missing-file prompt (Yes/No/Cancel), close prompts, Replace All (one undo step), Find Next/Previous/not found, Go To (incl. out of range), word wrap state carry-over, settings persistence, junk/off-screen registry values, Vim keys (About checkbox, persistence, editing and `:w`, `u` after each kind of change) |
-| Monkey | `tests/monkey.rs` | Thousands of random keystrokes, selections and menu commands; checks the app stays alive and responsive with no error box, and that Save writes exactly the on-screen text. `monkey_vim` does the same with Vim keys on (no `:`, so it can't type `:q`) |
+| End-to-end | `tests/gui.rs` | Launches the real exe and drives it with window messages: every encoding and line-ending kept on save, NUL handling, missing-file prompt (Yes/No/Cancel), close prompts, Replace All (one undo step), Find Next/Previous/not found, Go To (incl. out of range), word wrap state carry-over, settings persistence, junk/off-screen registry values, plugins (Vim keys only with `vim.dll`, editing, `:w`, `:q!`, `u` after each kind of change; a plugin gets keystrokes; empty, non-DLL, export-less, refusing, wrong-version and short-struct DLLs are skipped quietly and listed as not loaded in About) |
+| Monkey | `tests/monkey.rs` | Thousands of random keystrokes, selections and menu commands; checks the app stays alive and responsive with no error box, and that Save writes exactly the on-screen text. `monkey_vim` does the same with `plugins\vim.dll` loaded (no `:`, so it can't type `:q`) |
+
+**Plugins in the end-to-end tests:** Cargo doesn't build another member's `cdylib` for an integration test, so `plugin_build_dir()` in `tests/common/mod.rs` runs `cargo build -p n7e_vim -p n7e_testplug` once per test binary, in its own target folder (`<target>\plugin-tests`) so it never waits on the outer cargo's lock, in the same profile as the tests. `Install` copies the exe into a temp folder with the chosen `plugins\` files, so tests with and without plugins can run side by side; tests that don't use `Install` run the exe from the target folder, which has no `plugins` folder.
 
 Knobs: `N7E_FUZZ_ITERS` (cases per property, default 10000), `N7E_MONKEY_STEPS` (default 1500), `N7E_FUZZ_SEED` (number, `0x…` or `random`; each test prints its seed, so replay a failure with that value). `.github/workflows/fuzz.yml` runs 2M cases per property and 20k monkey steps nightly with random seeds. A 1M-case run takes about 10 s in release.
 
@@ -140,7 +166,7 @@ Highest value first:
 3. Find: no wrap-around or whole-word option (the standard dialog hides whole-word). The original has strings for "Found next from the top/bottom".
 4. Page Setup: no custom header or footer fields. The original supports `&f &p &d &t &l &c &r` codes.
 5. The title bar shows the extension (`big.txt`); the original follows Explorer's "hide known extensions" setting. Don't fix this by loading shell32 at startup (it breaks §5); `SHGetFileInfo` is shell32.
-6. No Send Feedback item. The About box is an in-memory dialog (icon, version, the Vim keys checkbox).
+6. No Send Feedback item. The About box is an in-memory dialog (icon, version, the list of plugins from `logic::plugin_list`).
 7. Possible speed-up: the Find case-insensitive search is a naive O(n·m) scan with a fast first-character check, which is fine for normal files.
 8. Known lossy edges, documented by tests rather than fixed: an odd trailing byte in a UTF-16 file is dropped; unpaired surrogates become U+FFFD when saved as UTF-8 (no warning, unlike ANSI); text starting with U+FEFF saved as UTF-8 without BOM reads back as UTF-8 with BOM.
 9. Vim keys: plain-text search only (no regex), one unnamed register (not the clipboard), single-level undo (the control's), no macros, marks, Replace mode or visual block. On the first line, `u` after `O` removes the typed text but leaves the new empty line. `Ctrl+F` and `Ctrl+E` stay Notepad's Find and Bing search, so Vim's page-down and scroll-line keys are missing; `Ctrl+B` is there.

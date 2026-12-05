@@ -5,7 +5,9 @@
 #
 # Test layers (CLAUDE.md §6):
 #   unit + fuzz  src/tests/   pure logic, encodings, settings; randomised properties
-#   end-to-end   tests/gui.rs drives the real exe with window messages
+#   vim engine   plugins/vim/src/engine.rs   key sequences against a plain buffer
+#   end-to-end   tests/gui.rs drives the real exe with window messages; it builds
+#                the plugin DLLs itself (tests/common/mod.rs, plugin_build_dir)
 #   monkey       tests/monkey.rs random keystrokes and commands against the exe
 # Everything runs twice: debug (overflow checks on) and release (what ships).
 # fuzz.yml runs much longer randomised campaigns nightly.
@@ -50,7 +52,9 @@ jobs:
           rustc --version --verbose
 
       - name: Unit and fuzz tests (debug, overflow checks)
-        run: cargo test --locked --bin n7e_pad
+        run: |
+          cargo test --locked --bin n7e_pad
+          cargo test --locked -p n7e_vim
 
       - name: End-to-end tests (debug build of the exe)
         run: cargo test --locked --test gui --test monkey
@@ -64,6 +68,7 @@ jobs:
         run: cargo test --release --locked
 
       - name: Release build
+        # Default workspace members: n7e_pad.exe and plugins/vim -> vim.dll.
         run: cargo build --release --locked
 
       - name: Check startup imports
@@ -85,5 +90,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: n7e_pad-${{ github.sha }}
-          path: target/release/n7e_pad.exe
+          path: |
+            target/release/n7e_pad.exe
+            target/release/vim.dll
           retention-days: 14

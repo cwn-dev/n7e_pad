@@ -207,10 +207,17 @@ impl Pad {
     pub fn launch_with_key(args: &str, key: Option<&str>) -> Pad { Pad::launch_opts(args, key, None) }
 
     pub fn launch_opts(args: &str, key: Option<&str>, cwd: Option<&Path>) -> Pad {
+        Pad::launch_exe(Path::new(env!("CARGO_BIN_EXE_n7e_pad")), args, key, cwd, &[])
+    }
+
+    /// Launch a particular copy of the exe (see `Install`), with extra
+    /// environment variables.
+    pub fn launch_exe(exe: &Path, args: &str, key: Option<&str>, cwd: Option<&Path>, env: &[(&str, &str)]) -> Pad {
         let owns_key = key.is_none();
         let key = key.map(str::to_owned).unwrap_or_else(new_key);
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_n7e_pad"));
+        let mut cmd = Command::new(exe);
         cmd.env("N7E_PAD_SETTINGS_KEY", &key);
+        for (k, v) in env { cmd.env(k, v); }
         if let Some(d) = cwd { cmd.current_dir(d); }
         if !args.is_empty() { cmd.raw_arg(args); }
         let child = cmd.spawn().expect("launch n7e_pad");
@@ -350,4 +357,63 @@ pub fn reg_delete(key: &str) {
 /// A fresh, unique settings key name for tests that relaunch.
 pub fn new_key() -> String {
     format!("n7e_pad_test_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+// ---------------------------------------------------------------- plugins
+
+/// Build the plugin DLLs (vim.dll, testplug.dll) once per test binary and
+/// return the folder holding them. Cargo doesn't build another workspace
+/// member's cdylib for an integration test, so this runs cargo itself, with
+/// its own target folder so it never waits on the outer cargo's lock.
+pub fn plugin_build_dir() -> &'static Path {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let exe = Path::new(env!("CARGO_BIN_EXE_n7e_pad"));
+        let target = exe.parent().and_then(Path::parent).expect("target folder").join("plugin-tests");
+        let release = !cfg!(debug_assertions);
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut cmd = Command::new(cargo);
+        cmd.args(["build", "--locked", "-p", "n7e_vim", "-p", "n7e_testplug", "--manifest-path"])
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
+            .arg("--target-dir").arg(&target);
+        if release { cmd.arg("--release"); }
+        let out = cmd.output().expect("run cargo to build the plugins");
+        assert!(out.status.success(), "building the plugins failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        target.join(if release { "release" } else { "debug" })
+    })
+}
+
+/// A built plugin DLL, e.g. `plugin_dll("vim")`.
+pub fn plugin_dll(name: &str) -> PathBuf { plugin_build_dir().join(format!("{name}.dll")) }
+
+/// A copy of n7e_pad.exe in a scratch folder, with a `plugins` folder beside
+/// it holding the given files (name in the folder, contents).
+pub struct Install {
+    pub dir: TempDir,
+    pub exe: PathBuf,
+}
+
+impl Install {
+    pub fn new(tag: &str, plugins: &[(&str, Vec<u8>)]) -> Install {
+        let dir = TempDir::new(tag);
+        let exe = dir.0.join("n7e_pad.exe");
+        std::fs::copy(env!("CARGO_BIN_EXE_n7e_pad"), &exe).unwrap();
+        if !plugins.is_empty() {
+            let p = dir.0.join("plugins");
+            std::fs::create_dir_all(&p).unwrap();
+            for (name, bytes) in plugins { std::fs::write(p.join(name), bytes).unwrap(); }
+        }
+        Install { dir, exe }
+    }
+
+    /// An install with just plugins\vim.dll.
+    pub fn with_vim(tag: &str) -> Install {
+        Install::new(tag, &[("vim.dll", std::fs::read(plugin_dll("vim")).unwrap())])
+    }
+
+    pub fn launch(&self, args: &str, key: Option<&str>) -> Pad { self.launch_env(args, key, &[]) }
+
+    pub fn launch_env(&self, args: &str, key: Option<&str>, env: &[(&str, &str)]) -> Pad {
+        Pad::launch_exe(&self.exe, args, key, None, env)
+    }
 }

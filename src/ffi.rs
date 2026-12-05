@@ -148,6 +148,16 @@ pub struct PAGESETUPDLGW {
 #[repr(C)]
 pub struct DOCINFOW { pub cbSize: i32, pub lpszDocName: *const u16, pub lpszOutput: *const u16, pub lpszDatatype: *const u16, pub fwType: u32 }
 
+#[repr(C)]
+pub struct WIN32_FIND_DATAW {
+    pub dwFileAttributes: u32,
+    pub ftCreationTime: [u32; 2], pub ftLastAccessTime: [u32; 2], pub ftLastWriteTime: [u32; 2],
+    pub nFileSizeHigh: u32, pub nFileSizeLow: u32, pub dwReserved0: u32, pub dwReserved1: u32,
+    pub cFileName: [u16; 260], pub cAlternateFileName: [u16; 14],
+    // Documented as obsolete but present in the struct Windows fills.
+    pub dwFileType: u32, pub dwCreatorType: u32, pub wFinderFlags: u16,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
@@ -172,6 +182,11 @@ extern "system" {
     pub fn LocalUnlock(h: HANDLE) -> BOOL;
     pub fn GetFileAttributesW(name: *const u16) -> u32;
     pub fn GetCurrentProcessId() -> u32;
+    pub fn FindFirstFileW(pattern: *const u16, data: *mut WIN32_FIND_DATAW) -> HANDLE;
+    pub fn FindNextFileW(h: HANDLE, data: *mut WIN32_FIND_DATAW) -> BOOL;
+    pub fn FindClose(h: HANDLE) -> BOOL;
+    pub fn FreeLibrary(m: HINSTANCE) -> BOOL;
+    pub fn SetThreadErrorMode(mode: u32, old: *mut u32) -> BOOL;
 }
 
 #[link(name = "user32")]
@@ -193,6 +208,7 @@ extern "system" {
     pub fn PostMessageW(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> BOOL;
     pub fn SendMessageW(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT;
     pub fn SetWindowTextW(h: HWND, s: *const u16) -> BOOL;
+    pub fn GetWindowTextW(h: HWND, buf: *mut u16, n: i32) -> i32;
     pub fn GetWindowTextLengthW(h: HWND) -> i32;
     pub fn MoveWindow(h: HWND, x: i32, y: i32, w: i32, hh: i32, repaint: BOOL) -> BOOL;
     pub fn SetWindowPos(h: HWND, after: HWND, x: i32, y: i32, w: i32, hh: i32, flags: u32) -> BOOL;
@@ -425,6 +441,12 @@ pub const OPEN_EXISTING: u32 = 3;
 pub const OPEN_ALWAYS: u32 = 4;
 pub const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
 pub const INVALID_HANDLE_VALUE: HANDLE = -1;
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+pub const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+pub const SEM_FAILCRITICALERRORS: u32 = 0x1;
+pub const SEM_NOOPENFILEERRORBOX: u32 = 0x8000;
+pub const SS_NOPREFIX: u32 = 0x80;
 pub const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 pub const ERROR_FILE_NOT_FOUND: u32 = 2;
 pub const ERROR_ACCESS_DENIED: u32 = 5;

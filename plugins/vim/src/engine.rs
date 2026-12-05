@@ -1,8 +1,8 @@
-//! Optional Vim-style modal editing (off by default; Help > About has the switch).
+//! The Vim engine: modal editing as a pure state machine.
 //!
 //! This module is pure: it gets one key at a time plus a borrowed view of the
-//! text and the caret, and returns a list of `Effect`s for `main.rs` to apply to
-//! the edit control. It never touches Win32, so it can be unit-tested with a
+//! text and the caret, and returns a list of `Effect`s for `lib.rs` to carry out
+//! through the host API. It never touches Win32, so it can be unit-tested with a
 //! plain buffer (see the tests at the bottom).
 //!
 //! Positions are UTF-16 indices into the edit control's text. In Normal mode the
