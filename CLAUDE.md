@@ -10,7 +10,7 @@ The owner's requirements, in priority order:
 1. Behave like the original Notepad: same menus, shortcuts and file handling.
 2. **Stay fast, especially at startup.** This is an explicit requirement. Don't add anything that slows startup without measuring it (§6).
 
-The Forgejo repo is `craig/n7e_pad` (§8). The crate and executable were renamed from `notepad-rs` to `n7e_pad` on 2026-12-04. On 2026-12-05 the window class and manifest assembly name became `n7e_pad` and the registry key became `HKCU\Software\n7e_pad`; `settings::load` falls back to the old `HKCU\Software\NotepadRs` key when the new one does not exist yet, so earlier preferences carry over (the next save writes the new key).
+The Forgejo repo is `craig/n7e_pad` (§8). The crate and executable were renamed from `notepad-rs` to `n7e_pad` on 2026-12-04. On 2026-12-05 the window class and manifest assembly name became `n7e_pad` and the registry key became `HKCU\Software\n7e_pad`. Preferences under the old `HKCU\Software\NotepadRs` key are deliberately not migrated (the user decided they need not carry over).
 
 ## 2. How it was produced (and the rule that follows from it)
 
@@ -67,7 +67,7 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 | `src/text.rs` | `read_file`, `detect`, `decode`, `encode`, `write_file`. `Encoding` enum: Ansi, Utf16Le, Utf16Be, Utf8, Utf8Bom. `decode` turns NULs into spaces (as the original does; the edit control would otherwise stop at the first one and Save would truncate the file). `encode` returns `None` on conversion failure so an empty file is never written |
 | `src/tests/` | Unit and property-fuzz tests (§6). `tests/` holds the end-to-end and monkey tests of the built exe |
 | `src/print.rs` | `page_setup()`, `print(interactive)`: wraps lines with `GetTextExtentExPointW`, expands tabs to 8, header is the file name and footer is "Page N" |
-| `src/settings.rs` | Preferences in `HKCU\Software\n7e_pad` (read from the old `NotepadRs` key if the new one is missing; or `N7E_PAD_SETTINGS_KEY`, §6): font, wrap, status bar, window position, margins (in thousandths of an inch). `sanitize()` clamps everything read from the registry; `main()` also drops a saved position that isn't on any monitor |
+| `src/settings.rs` | Preferences in `HKCU\Software\n7e_pad` (or `N7E_PAD_SETTINGS_KEY`, §6): font, wrap, status bar, window position, margins (in thousandths of an inch). `sanitize()` clamps everything read from the registry; `main()` also drops a saved position that isn't on any monitor |
 | `src/ffi.rs` | Hand-written Win32 types, functions and constants; the `wz!("…")` macro (compile-time UTF-16 string stored in a static); the `lazy_fn!` macro |
 | `build.rs` | Resource object: manifest and app icon (see §3) |
 | `tools/` | Benchmark, screenshot, UI Automation and Ghidra helper scripts (§6) |
