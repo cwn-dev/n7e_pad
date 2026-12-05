@@ -18,7 +18,7 @@ A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as
 - CRLF, LF and CR line endings are kept as they are.
 - UTF-8, UTF-16 and ANSI are detected on open and preserved on save, or picked in the Open and Save As dialogs' Encoding box.
 - Files are saved in place, so permissions, attributes and hard links are kept.
-- Find, Replace (Replace All is a single undo step) and Go To.
+- Find with wrap-around, Replace (Replace All is a single undo step) and Go To.
 - Zoom, word wrap, font selection and a status bar.
 - Printing and Page Setup.
 
@@ -41,7 +41,7 @@ To build it yourself, see [Building from source](#building-from-source).
 
 ## Not implemented yet
 
-- Wrap-around in Find, and the Send Feedback menu item.
+- The Send Feedback menu item.
 
 ## Differences by design
 
