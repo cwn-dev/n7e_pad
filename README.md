@@ -31,7 +31,7 @@ A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as
 
 ## Install
 
-Download `n7e_pad-<version>-x86_64-windows.exe` (or the `.zip`) from the Releases page and run it. There is no installer. Preferences are stored in `HKCU\Software\NotepadRs`.
+Download `n7e_pad-<version>-x86_64-windows.exe` (or the `.zip`) from the Releases page and run it. There is no installer. Preferences are stored in `HKCU\Software\n7e_pad`.
 
 ```powershell
 n7e_pad.exe "C:\path\to\file.txt"
@@ -100,7 +100,7 @@ The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`.
 | `src/text.rs` | File I/O, encoding detection and conversion |
 | `src/tests/`, `tests/` | Unit and fuzz tests; end-to-end and monkey tests of the built app |
 | `src/print.rs` | Page Setup and printing |
-| `src/settings.rs` | Saved preferences (`HKCU\Software\NotepadRs`) |
+| `src/settings.rs` | Saved preferences (`HKCU\Software\n7e_pad`) |
 | `src/ffi.rs` | Hand-written Win32 bindings |
 | `build.rs` | Embeds the app manifest (visual styles, Per-Monitor v2 DPI) and icon without `rc.exe` |
 | `assets/` | Logo, wordmark and app icon (`tools/make-icon.ps1` regenerates `n7e.ico`) |
