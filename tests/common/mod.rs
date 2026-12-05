@@ -32,6 +32,79 @@ extern "system" {
     fn GetMenuState(m: isize, id: u32, flags: u32) -> u32;
     fn GetWindowRect(h: HWND, r: *mut [i32; 4]) -> i32;
     fn GetWindowLongPtrW(h: HWND, i: i32) -> isize;
+    fn EnumChildWindows(parent: HWND, cb: unsafe extern "system" fn(HWND, isize) -> i32, l: isize) -> i32;
+    fn GetParent(h: HWND) -> HWND;
+}
+
+fn class_of(h: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, buf.as_mut_ptr(), 64) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// All descendant windows of `parent`, in Z order.
+pub fn descendants(parent: HWND) -> Vec<HWND> {
+    unsafe extern "system" fn cb(h: HWND, l: isize) -> i32 { (*(l as *mut Vec<HWND>)).push(h); 1 }
+    let mut v: Vec<HWND> = Vec::new();
+    unsafe { EnumChildWindows(parent, cb, &mut v as *mut Vec<HWND> as isize) };
+    v
+}
+
+pub const CB_GETCOUNT: u32 = 0x0146;
+pub const CB_GETCURSEL: u32 = 0x0147;
+pub const CB_GETLBTEXT: u32 = 0x0148;
+pub const CB_GETLBTEXTLEN: u32 = 0x0149;
+pub const CB_SETCURSEL: u32 = 0x014E;
+const CBN_SELCHANGE: usize = 1;
+const CBN_SELENDOK: usize = 9;
+
+/// Items of a combo box (CB_GETLBTEXT is marshalled across processes).
+pub fn combo_items(cb: HWND) -> Vec<String> {
+    (0..send(cb, CB_GETCOUNT, 0, 0)).map(|i| {
+        let n = send(cb, CB_GETLBTEXTLEN, i, 0);
+        let mut buf = vec![0u16; n + 1];
+        let got = send(cb, CB_GETLBTEXT, i, buf.as_mut_ptr() as isize).min(n);
+        String::from_utf16_lossy(&buf[..got])
+    }).collect()
+}
+
+/// The Open / Save As dialog's "Encoding:" combo box: a direct child
+/// ComboBox of the dialog (the file-type and file-name boxes are nested
+/// deeper, inside the dialog's DirectUI host).
+pub fn encoding_combo(dlg: HWND) -> HWND {
+    wait_for("encoding combo", || {
+        descendants(dlg).into_iter().find(|&h| {
+            let direct = unsafe { GetParent(h) == dlg && IsWindowVisible(h) != 0 };
+            direct && class_of(h) == "ComboBox"
+                && combo_items(h).iter().any(|s| s == "ANSI")
+        })
+    })
+}
+
+/// Pick `label` in the encoding combo the way a mouse click would.
+pub fn choose_encoding(dlg: HWND, label: &str) {
+    let cb = encoding_combo(dlg);
+    let i = combo_items(cb).iter().position(|s| s == label).unwrap_or_else(|| panic!("no {label:?} item"));
+    send(cb, CB_SETCURSEL, i, 0);
+    // A click sends both; the file dialog reads the choice on CBN_SELENDOK.
+    send(dlg, WM_COMMAND, CBN_SELENDOK << 16, cb);
+    send(dlg, WM_COMMAND, CBN_SELCHANGE << 16, cb);
+}
+
+/// The selected item of the encoding combo.
+pub fn chosen_encoding(dlg: HWND) -> String {
+    let cb = encoding_combo(dlg);
+    let i = send(cb, CB_GETCURSEL, 0, 0);
+    combo_items(cb).swap_remove(i)
+}
+
+/// Type a full path into the file name box and press Open / Save.
+pub fn submit_file_dialog(dlg: HWND, path: &Path) {
+    let name_box = wait_for("file name box", || {
+        descendants(dlg).into_iter().find(|&h| unsafe { IsWindowVisible(h) != 0 } && class_of(h) == "Edit")
+    });
+    set_text(name_box, &path.display().to_string());
+    post(dlg, WM_COMMAND, IDOK as usize, 0);
 }
 
 /// GWL_STYLE of any window (readable across processes).
@@ -70,7 +143,9 @@ pub const IDNO: i32 = 7;
 
 // Command ids (same as the app and the original Notepad).
 pub const IDM_NEW: u16 = 1;
+pub const IDM_OPEN: u16 = 2;
 pub const IDM_SAVE: u16 = 3;
+pub const IDM_SAVEAS: u16 = 4;
 pub const IDM_EXIT: u16 = 7;
 pub const IDM_UNDO: u16 = 16;
 pub const IDM_FIND: u16 = 21;
