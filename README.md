@@ -39,12 +39,9 @@ n7e_pad.exe "C:\path\to\file.txt"
 
 To build it yourself, see [Building from source](#building-from-source).
 
-## Not implemented yet
-
-- The Send Feedback menu item.
-
 ## Differences by design
 
+- There is no Send Feedback item in the Help menu.
 - The title bar always shows the file's extension (`file.txt`), even when Explorer hides known extensions.
 - Page Setup has no custom header and footer fields. Printing uses the file name as the header and "Page N" as the footer.
 
