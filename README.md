@@ -39,6 +39,7 @@ To build it yourself, see [Building from source](#building-from-source).
 
 ## Differences by design
 
+- There is no Search with Bing item (Ctrl+E) in the Edit menu.
 - There is no Send Feedback item in the Help menu.
 - The title bar always shows the file's extension (`file.txt`), even when Explorer hides known extensions.
 - Page Setup has no custom header and footer fields. Printing uses the file name as the header and "Page N" as the footer.

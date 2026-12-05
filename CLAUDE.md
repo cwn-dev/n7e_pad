@@ -39,7 +39,7 @@ To re-run the analysis, use `analyzeHeadless.bat <projdir> np -import notepad.ex
 | Find / Replace pass `FR_SHOWWRAPAROUND` (0x40000, Windows 10 1809+ comdlg32) for the "Wrap around" box, plus `FR_WRAPAROUND` (0x100000) and `FR_MATCHCASE` from settings; Find sets `FR_DOWN` unless `fReverse`, Replace always. Each FINDMSGSTRING message stores direction, match case and wrap back. `fReverse`, `fWrapAround`, `fMatchCase` are saved only if Find/Replace was used this session. A wrapped hit puts string 55 " Found next from the top" (down) or 54 " Found next from the bottom" (up) in status-bar part 0; a normal hit and closing the dialog clear it, a failed search leaves it. See `FUN_14001c898` | `search()`, `open_find()`, `on_find_msg()`, `logic::find_next()`, `settings.rs` |
 | Command ids are listed below | `IDM_*` constants, which match the original exactly |
 
-Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, New Window 8, Undo 16, Find 21, Find Next 22, Replace 23, Go To 24, Select All 25, Time/Date 26, Status Bar 27, Search with Bing 28, Find Previous 29, Word Wrap 32, Font 33, Zoom In 34, Zoom Out 35, Restore Zoom 36, Help 64, About 65, Cut 768, Copy 769, Paste 770, Delete 771.
+Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, New Window 8, Undo 16, Find 21, Find Next 22, Replace 23, Go To 24, Select All 25, Time/Date 26, Status Bar 27, Search with Bing 28 (not in n7e pad, see §7), Find Previous 29, Word Wrap 32, Font 33, Zoom In 34, Zoom Out 35, Restore Zoom 36, Help 64, About 65, Cut 768, Copy 769, Paste 770, Delete 771.
 
 ## 3. Build environment (has several traps)
 
@@ -64,7 +64,7 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 | File | Responsibility |
 |---|---|
 | `src/main.rs` | `App` state (one global), window procedure, menus and accelerators, commands, find/replace, Go To dialog (in-memory `DLGTEMPLATE`), status bar, word wrap, file open/save flow, command line |
-| `src/logic.rs` | Pure text logic with no window state, split out so it can be tested: `find_in`, `replace_all`, `prev_word_start` (Ctrl+Backspace), zoom steps, `url_query`, `split_cmdline`, `print_lines`/`wrap_len`, `nul_to_space`, `fold_table`. **Put new logic here, not in `main.rs`, and test it** |
+| `src/logic.rs` | Pure text logic with no window state, split out so it can be tested: `find_in`, `replace_all`, `prev_word_start` (Ctrl+Backspace), zoom steps, `split_cmdline`, `print_lines`/`wrap_len`, `nul_to_space`, `fold_table`. **Put new logic here, not in `main.rs`, and test it** |
 | `src/text.rs` | `read_file`, `detect`, `decode`, `encode`, `write_file`. `Encoding` enum: Ansi, Utf16Le, Utf16Be, Utf8, Utf8Bom. `decode` turns NULs into spaces (as the original does; the edit control would otherwise stop at the first one and Save would truncate the file). `encode` returns `None` on conversion failure so an empty file is never written |
 | `src/filedlg.rs` | Open / Save As with the Encoding combo: hand-written COM vtables (only the called slots are named; the rest are `usize` padding, so **count slots carefully** if you add one), ole32 and `SHCreateItemFromParsingName` loaded with `lazy_fn!`, `CoInitializeEx` on first use. `picker_id`/`from_picker_id` map `Encoding` to the original's numbers. Returns `Outcome::Unavailable` so `main.rs` falls back to the plain dialogs |
 | `src/tests/` | Unit and property-fuzz tests (§6). `tests/` holds the end-to-end and monkey tests of the built exe |
@@ -149,6 +149,7 @@ Highest value first:
 - Hiding known extensions in the title bar. The original follows Explorer's setting; n7e pad always shows the extension.
 - Custom header and footer in Page Setup (the original's `&f &p &d &t &l &c &r` codes). Printing keeps the file name header and "Page N" footer.
 - Send Feedback menu item. Listed under "Differences by design" in the README.
+- Search with Bing (Edit menu, Ctrl+E). Removed at the user's request on 2026-12-05, with its URL encoder `url_query`. Ctrl+E now reaches the edit control, which ignores it.
 
 ## 8. Git and publishing workflow
 

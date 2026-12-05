@@ -322,7 +322,7 @@ $shots = @(
     } }
     @{ Name = 'edit-menu'; Width = 420; Height = 400; Setup = {
         param($hwnd, $edit)
-        # With a selection, Cut, Copy, Delete and Search with Bing are enabled.
+        # With a selection, Cut, Copy and Delete are enabled.
         [void][Win]::SendMessage($edit, $EM_SETSEL, [IntPtr]$plumber, [IntPtr]($plumber + 7))
         # Opened with the mouse, the menu has no access-key underlines and no
         # item highlighted. (A posted WM_NCLBUTTONDOWN doesn't open it.)

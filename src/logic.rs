@@ -131,24 +131,6 @@ pub fn zoom_in(pct: u32) -> u32 { ((pct / 10).saturating_add(1).saturating_mul(1
 /// Next zoom level down: the previous multiple of 10, at least 10%.
 pub fn zoom_out(pct: u32) -> u32 { (pct.saturating_add(9) / 10).saturating_sub(1).saturating_mul(10).clamp(ZOOM_MIN, ZOOM_MAX) }
 
-/// Percent-encode a selection for a search URL (spaces become '+').
-pub fn url_query(s: &str) -> String {
-    let mut q = String::with_capacity(s.len());
-    for b in s.trim().bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => q.push(b as char),
-            b' ' => q.push('+'),
-            _ => {
-                const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                q.push('%');
-                q.push(HEX[(b >> 4) as usize] as char);
-                q.push(HEX[(b & 15) as usize] as char);
-            }
-        }
-    }
-    q
-}
-
 // ---------------------------------------------------------------- paths and messages
 
 /// The file-name part of a path (after the last `\` or `/`).
