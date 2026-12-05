@@ -10,7 +10,7 @@ The owner's requirements, in priority order:
 1. Behave like the original Notepad: same menus, shortcuts and file handling.
 2. **Stay fast, especially at startup.** This is an explicit requirement. Don't add anything that slows startup without measuring it (§6).
 
-The Forgejo repo is `craig/n7e_pad` (§8). The crate and executable were renamed from `notepad-rs` to `n7e_pad` on 2026-12-04. The window class `NotepadRs` kept the old name. The registry key was renamed to `HKCU\Software\n7e_pad` on 2026-12-05; `settings::load` falls back to the old `HKCU\Software\NotepadRs` key when the new one does not exist yet, so earlier preferences carry over (the next save writes the new key).
+The Forgejo repo is `craig/n7e_pad` (§8). The crate and executable were renamed from `notepad-rs` to `n7e_pad` on 2026-12-04. On 2026-12-05 the window class and manifest assembly name became `n7e_pad` and the registry key became `HKCU\Software\n7e_pad`; `settings::load` falls back to the old `HKCU\Software\NotepadRs` key when the new one does not exist yet, so earlier preferences carry over (the next save writes the new key).
 
 ## 2. How it was produced (and the rule that follows from it)
 
