@@ -38,6 +38,26 @@ fn find_edge_cases() {
 }
 
 #[test]
+fn find_next_wraps_around() {
+    let t = w("ab xx ab xx ab");
+    let p = w("ab");
+    // Without wrap-around a miss is a miss.
+    assert_eq!(find_next(&t, &p, 12, 14, true, false, None), None);
+    assert_eq!(find_next(&t, &p, 0, 2, false, false, None), None);
+    // Down carries on from the top, up from the bottom.
+    assert_eq!(find_next(&t, &p, 12, 14, true, true, None), Some((0, true)));
+    assert_eq!(find_next(&t, &p, 0, 2, false, true, None), Some((12, true)));
+    // A hit before the end isn't a wrap.
+    assert_eq!(find_next(&t, &p, 0, 2, true, true, None), Some((6, false)));
+    assert_eq!(find_next(&t, &p, 12, 14, false, true, None), Some((6, false)));
+    // The only match wraps onto itself; no match anywhere stays a miss.
+    assert_eq!(find_next(&w("xx ab"), &p, 3, 5, true, true, None), Some((3, true)));
+    assert_eq!(find_next(&w("xx ab"), &p, 3, 5, false, true, None), Some((3, true)));
+    assert_eq!(find_next(&t, &w("zz"), 0, 0, true, true, None), None);
+    assert_eq!(find_next(&[], &p, 0, 0, false, true, None), None);
+}
+
+#[test]
 fn find_case_insensitive() {
     let t = w("Hello WORLD, hello world");
     assert_eq!(find_in(&t, &w("world"), 0, true, None), Some(19));

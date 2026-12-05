@@ -16,6 +16,13 @@ pub struct Settings {
     pub maximized: bool,
     /// Page margins in thousandths of an inch.
     pub margins: RECT,
+    /// Find options: search up, wrap around, match case.
+    pub reverse: bool,
+    pub wrap_around: bool,
+    pub match_case: bool,
+    /// Set once Find or Replace has been used. As in the original, the find
+    /// options are only saved then.
+    pub find_used: bool,
 }
 
 impl Default for Settings {
@@ -27,6 +34,7 @@ impl Default for Settings {
             wrap: false, status_bar: true,
             x: CW_USEDEFAULT, y: CW_USEDEFAULT, w: CW_USEDEFAULT, h: CW_USEDEFAULT, maximized: false,
             margins: RECT { left: 750, top: 1000, right: 750, bottom: 1000 },
+            reverse: false, wrap_around: false, match_case: false, find_used: false,
         }
     }
 }
@@ -107,6 +115,9 @@ pub fn load() -> Settings {
         rd!("iMarginTop", |v: i32| s.margins.top = v);
         rd!("iMarginRight", |v: i32| s.margins.right = v);
         rd!("iMarginBottom", |v: i32| s.margins.bottom = v);
+        rd!("fReverse", |v: i32| s.reverse = v != 0);
+        rd!("fWrapAround", |v: i32| s.wrap_around = v != 0);
+        rd!("fMatchCase", |v: i32| s.match_case = v != 0);
         RegCloseKey(k);
     }
     s.sanitize();
@@ -135,6 +146,11 @@ pub fn save(s: &Settings) {
         set_dword(k, wz!("iMarginTop"), s.margins.top);
         set_dword(k, wz!("iMarginRight"), s.margins.right);
         set_dword(k, wz!("iMarginBottom"), s.margins.bottom);
+        if s.find_used {
+            set_dword(k, wz!("fReverse"), s.reverse as i32);
+            set_dword(k, wz!("fWrapAround"), s.wrap_around as i32);
+            set_dword(k, wz!("fMatchCase"), s.match_case as i32);
+        }
         RegCloseKey(k);
     }
 }
