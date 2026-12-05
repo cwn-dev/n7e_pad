@@ -82,7 +82,7 @@ jobs:
         run: ./tools/bench.ps1 -Exe target/release/n7e_pad.exe -Runs 15
 
       - name: Upload build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: n7e_pad-${{ github.sha }}
           path: target/release/n7e_pad.exe
