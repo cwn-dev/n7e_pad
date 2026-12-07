@@ -5,6 +5,12 @@
   </picture>
 </p>
 
+<p align="center">
+  <a href="https://github.com/cwn-dev/n7e_pad/releases/latest"><img src="https://img.shields.io/github/v/release/cwn-dev/n7e_pad?label=release" alt="Latest release"></a>
+  <a href="https://github.com/cwn-dev/n7e_pad/actions/workflows/ci.yml"><img src="https://github.com/cwn-dev/n7e_pad/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build and test status"></a>
+  <a href="https://github.com/cwn-dev/n7e_pad/actions/workflows/fuzz.yml"><img src="https://github.com/cwn-dev/n7e_pad/actions/workflows/fuzz.yml/badge.svg?branch=main" alt="Nightly fuzz status"></a>
+</p>
+
 A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as the original, in a single ~400 KB executable with no dependencies.
 
 <p align="center">
