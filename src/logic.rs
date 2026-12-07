@@ -42,26 +42,26 @@ pub fn matches_at(t: &[u16], i: usize, p: &[u16], fold: Option<&[u16]>) -> bool 
 /// the last match starting before `from`.
 pub fn find_in(t: &[u16], p: &[u16], from: usize, down: bool, fold: Option<&[u16]>) -> Option<usize> {
     if p.is_empty() || p.len() > t.len() { return None; }
-    let last = t.len() - p.len();
+    let end = t.len() - p.len() + 1; // matches start before this
+    let first = p[0];
+    let ff = fold.map(|f| f[first as usize]);
+    // Most positions fail on the first character, so test that before the
+    // rest. (Plain loops: as iterators this ran three times slower.)
+    let same = |c: u16| match (fold, ff) { (Some(f), Some(x)) => f[c as usize] == x, _ => c == first };
     if down {
-        let first = p[0];
-        let ff = fold.map(|f| f[first as usize]);
         let mut i = from;
-        while i <= last {
-            let c = t[i];
-            let hit = match (fold, ff) { (Some(f), Some(x)) => f[c as usize] == x, _ => c == first };
-            if hit && matches_at(t, i, p, fold) { return Some(i); }
+        while i < end {
+            if same(t[i]) && matches_at(t, i, p, fold) { return Some(i); }
             i += 1;
         }
-        None
     } else {
-        let mut i = from.min(last + 1);
+        let mut i = from.min(end);
         while i > 0 {
             i -= 1;
-            if matches_at(t, i, p, fold) { return Some(i); }
+            if same(t[i]) && matches_at(t, i, p, fold) { return Some(i); }
         }
-        None
     }
+    None
 }
 
 /// Find Next / Find Previous from the selection `s..e`: down searches from
@@ -77,7 +77,9 @@ pub fn find_next(t: &[u16], p: &[u16], s: usize, e: usize, down: bool, wrap: boo
 /// and the number of replacements, or `None` if there was no match.
 pub fn replace_all(t: &[u16], p: &[u16], r: &[u16], fold: Option<&[u16]>) -> Option<(Vec<u16>, usize)> {
     if p.is_empty() { return None; }
-    let mut out: Vec<u16> = Vec::with_capacity(t.len());
+    // +1: room for the NUL that main.rs adds for the edit control, so a
+    // same-length replacement never reallocates the whole document.
+    let mut out: Vec<u16> = Vec::with_capacity(t.len() + 1);
     let (mut i, mut n) = (0, 0);
     while let Some(j) = find_in(t, p, i, true, fold) {
         out.extend_from_slice(&t[i..j]);

@@ -125,6 +125,7 @@ pub const WM_SETTEXT: u32 = 0x000C;
 pub const WM_GETTEXT: u32 = 0x000D;
 pub const WM_GETTEXTLENGTH: u32 = 0x000E;
 pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_ENDSESSION: u32 = 0x0016;
 pub const WM_NULL: u32 = 0x0000;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;

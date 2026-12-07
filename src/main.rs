@@ -164,10 +164,18 @@ fn set_sel(s: usize, e: usize) {
     }
 }
 
-fn replace_sel(t: &[u16]) {
-    let mut v = t.to_vec();
-    v.push(0);
-    unsafe { send(app().edit, EM_REPLACESEL, 1, v.as_ptr() as isize) };
+/// Replace the selection with `t`, undoably. Takes the buffer to add the NUL
+/// in place: Replace All hands over the whole new document.
+fn replace_sel(mut t: Vec<u16>) {
+    t.push(0);
+    unsafe { send(app().edit, EM_REPLACESEL, 1, t.as_ptr() as isize) };
+}
+
+/// The original's out-of-memory message, for the edit control's EN_ERRSPACE
+/// and for a document-sized copy that failed. Make such copies with
+/// `try_reserve_exact`: a failed allocation would abort, losing the document.
+fn out_of_memory() {
+    msgbox(app().hwnd, "Not enough memory available to complete this operation.", MB_OK | MB_ICONERROR);
 }
 
 // ---------------------------------------------------------------- fonts / zoom
@@ -296,11 +304,11 @@ fn apply_caret() {
 
 fn delete_prev_word() {
     let (s, e) = get_sel();
-    if s != e { replace_sel(&[]); return; }
+    if s != e { replace_sel(Vec::new()); return; }
     if s == 0 { return; }
     let start = with_text(|t| logic::prev_word_start(t, s));
     unsafe { send(app().edit, EM_SETSEL, start, s as isize) };
-    replace_sel(&[]);
+    replace_sel(Vec::new());
 }
 
 fn create_edit() -> HWND {
@@ -323,12 +331,19 @@ fn create_edit() -> HWND {
 /// with its text, selection, zoom, line-ending mode and dirty flag carried over.
 fn toggle_wrap() {
     let a = app();
-    a.s.wrap = !a.s.wrap;
     let old = a.edit;
     let (s, e) = get_sel();
     let modified = unsafe { send(old, EM_GETMODIFY, 0, 0) };
     let zoom = zoom_percent();
-    let buf = with_text(|t| { let mut v = Vec::with_capacity(t.len() + 1); v.extend_from_slice(t); v.push(0); v });
+    let buf = with_text(|t| {
+        let mut v = Vec::new();
+        v.try_reserve_exact(t.len() + 1).ok()?;
+        v.extend_from_slice(t);
+        v.push(0);
+        Some(v)
+    });
+    let Some(buf) = buf else { return out_of_memory() };
+    a.s.wrap = !a.s.wrap;
     a.edit = create_edit();
     unsafe {
         send(a.edit, EM_SETENDOFLINE, a.eol, 0);
@@ -519,10 +534,7 @@ fn check_save() -> bool {
 
 fn write_to(path: &[u16], mut enc: Encoding) -> bool {
     let a = app();
-    let encode_failed = || {
-        msgbox(app().hwnd, "Not enough memory available to complete this operation.", MB_OK | MB_ICONERROR);
-        false
-    };
+    let encode_failed = || { out_of_memory(); false };
     let Some((mut data, lost)) = with_text(|t| text::encode(t, enc)) else { return encode_failed() };
     if lost {
         let r = msgbox(a.hwnd, "This file contains characters that can't be saved in the ANSI encoding and would be lost.\n\nSave as UTF-8 instead?\n\nYes = save as UTF-8\nNo = save as ANSI anyway\nCancel = don't save",
@@ -708,7 +720,7 @@ fn on_find_msg() {
     if f & FR_REPLACE != 0 {
         let (s, e) = get_sel();
         let selected_matches = e - s == p.len() && with_text(|t| logic::matches_at(t, s, &p, fold(case)));
-        if selected_matches { replace_sel(&r); }
+        if selected_matches { replace_sel(r); }
         search(true);
     } else if f & FR_REPLACEALL != 0 {
         if p.is_empty() { return; }
@@ -717,7 +729,7 @@ fn on_find_msg() {
             Some((o, _)) => unsafe {
                 // One EM_REPLACESEL keeps Replace All as a single undo step and avoids O(n^2) edits.
                 send(a.edit, EM_SETSEL, 0, -1);
-                replace_sel(&o);
+                replace_sel(o);
                 set_sel(0, 0);
             },
             None => { msgbox(a.find_dlg, &format!("Cannot find \"{}\"", String::from_utf16_lossy(&p)), MB_OK | MB_ICONINFORMATION); }
@@ -805,7 +817,7 @@ fn insert_time_date() {
         let mut s: Vec<u16> = t[..nt].to_vec();
         s.push(b' ' as u16);
         s.extend_from_slice(&d[..nd]);
-        replace_sel(&s);
+        replace_sel(s);
     }
 }
 
@@ -1055,7 +1067,8 @@ fn build_accel() -> HACCEL {
     unsafe { CreateAcceleratorTableW(t.as_ptr(), t.len() as i32) }
 }
 
-fn remember_placement() {
+/// Save the preferences, with the window's normal position and size.
+fn save_settings() {
     let a = app();
     let mut wp: WINDOWPLACEMENT = unsafe { core::mem::zeroed() };
     wp.length = core::mem::size_of::<WINDOWPLACEMENT>() as u32;
@@ -1064,6 +1077,7 @@ fn remember_placement() {
         a.s.x = r.left; a.s.y = r.top; a.s.w = r.right - r.left; a.s.h = r.bottom - r.top;
         a.s.maximized = wp.showCmd == SW_SHOWMAXIMIZED as u32;
     }
+    settings::save(&a.s);
 }
 
 unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -1080,9 +1094,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
                         let modified = send(a.edit, EM_GETMODIFY, 0, 0) != 0;
                         if modified != a.title_dirty { update_title(); }
                     }
-                    EN_ERRSPACE | EN_MAXTEXT => {
-                        msgbox(h, "Not enough memory available to complete this operation.", MB_OK | MB_ICONERROR);
-                    }
+                    EN_ERRSPACE | EN_MAXTEXT => out_of_memory(),
                     _ => {}
                 }
                 return 0;
@@ -1109,10 +1121,11 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             0
         }
         WM_QUERYENDSESSION => check_save() as isize,
+        // Logoff or shutdown ends the process without a WM_CLOSE.
+        WM_ENDSESSION => { if w != 0 { save_settings(); } 0 }
         WM_CLOSE => {
             if check_save() {
-                remember_placement();
-                settings::save(&a.s);
+                save_settings();
                 DestroyWindow(h);
             }
             0

@@ -201,7 +201,7 @@ extern "C" fn h_replace(_: *mut c_void, s: usize, e: usize, t: Utf16) {
     let t = unsafe { t.as_slice() }.to_vec();
     unlock_text();
     unsafe { send(app().edit, EM_SETSEL, s, e as isize) };
-    replace_sel(&t);
+    replace_sel(t);
 }
 
 extern "C" fn h_set_selection(_: *mut c_void, anchor: usize, caret: usize) { set_sel(anchor, caret) }
