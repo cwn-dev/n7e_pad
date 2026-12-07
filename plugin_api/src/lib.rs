@@ -64,6 +64,11 @@ pub struct Utf8 {
 
 impl Utf8 {
     pub const fn new(s: &str) -> Utf8 { Utf8 { ptr: s.as_ptr(), len: s.len() } }
+    /// # Safety
+    /// `ptr` must point to `len` readable bytes for the lifetime chosen.
+    pub unsafe fn as_slice<'a>(self) -> &'a [u8] {
+        if self.ptr.is_null() || self.len == 0 { &[] } else { core::slice::from_raw_parts(self.ptr, self.len) }
+    }
 }
 
 /// `HostApi::scroll` kinds.
@@ -133,9 +138,10 @@ pub struct HostApi {
     pub set_caret: extern "C" fn(ctx: *mut c_void, shape: u32),
 
     // ---- pass through
-    /// Run a message through the edit control's own handling, as if no
-    /// plugin had seen it, and return its result. Use it to type a key
-    /// (`WM_CHAR`) or to act after the control has handled a message.
+    /// Handle a message as if no plugin had seen it, n7e pad's own handling
+    /// included (Ctrl+Backspace deletes a word), and return the result. Use it
+    /// to type a key (`WM_CHAR`) or to act after the control has handled a
+    /// message.
     pub call_edit: extern "C" fn(ctx: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize,
 }
 
@@ -153,7 +159,8 @@ pub struct PluginApi {
     pub on_message: extern "C" fn(msg: u32, wparam: usize, lparam: isize, result: *mut isize) -> bool,
     /// A document was opened or created (also called once after loading).
     pub on_document_loaded: extern "C" fn(),
-    /// The window is closing.
+    /// The window is closing, or the Windows session is ending. Called once;
+    /// the host calls the plugin for nothing after it.
     pub shutdown: extern "C" fn(),
 }
 

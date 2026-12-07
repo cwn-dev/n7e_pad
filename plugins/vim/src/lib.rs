@@ -20,6 +20,8 @@ extern "system" {
 struct State {
     host: &'static HostApi,
     vim: Vim,
+    /// The status last sent (text, prompt), so an unchanged one isn't resent.
+    shown: (String, bool),
 }
 
 struct Global(UnsafeCell<Option<State>>);
@@ -45,7 +47,7 @@ pub unsafe extern "C" fn n7e_plugin_init(host: *const HostApi, api_version: u32)
     if host.is_null() || api_version != API_VERSION { return core::ptr::null(); }
     let host = &*host;
     if host.version != API_VERSION || (host.size as usize) < core::mem::size_of::<HostApi>() { return core::ptr::null(); }
-    *STATE.0.get() = Some(State { host, vim: Vim::new() });
+    *STATE.0.get() = Some(State { host, vim: Vim::new(), shown: (String::new(), false) });
     &PLUGIN
 }
 
@@ -124,16 +126,14 @@ extern "C" fn shutdown() {}
 /// means the edit control should handle it (typing in Insert mode).
 fn key(k: u16) -> bool {
     let h = st().host;
-    let v = &mut st().vim;
-    let before = v.mode;
-    let caret = caret();
-    let nl = unsafe { (h.line_ending)(h.ctx).as_slice() };
-    let out = if before == Mode::Insert && k != engine::ESC && v.cmdline.is_none() {
-        // Typing: the engine only records the key, so don't read the text.
-        v.feed(k, &Ctx { t: &[], caret, nl, page: 1 })
+    let before = st().vim.mode;
+    let out = if before == Mode::Insert && k != engine::ESC && st().vim.cmdline.is_none() {
+        // Typing: the engine only records the key, so ask the host for nothing.
+        st().vim.feed(k, &Ctx { t: &[], caret: 0, nl: &[], page: 1 })
     } else {
-        let page = (h.visible_lines)(h.ctx).max(1);
-        v.feed(k, &Ctx { t: text(), caret, nl, page })
+        let nl = unsafe { (h.line_ending)(h.ctx).as_slice() };
+        let ctx = Ctx { t: text(), caret: caret(), nl, page: (h.visible_lines)(h.ctx).max(1) };
+        st().vim.feed(k, &ctx)
     };
     for e in out.effects { apply(e); }
     refresh(Some(before));
@@ -176,11 +176,15 @@ fn apply(e: Effect) {
 
 /// Show the mode or command line, and switch caret shape if the mode changed.
 fn refresh(before: Option<Mode>) {
-    let h = st().host;
-    let v = &st().vim;
-    let text: Vec<u16> = v.status().encode_utf16().collect();
-    (h.set_status)(h.ctx, Utf16::new(&text), if v.cmdline.is_some() { STATUS_PROMPT } else { 0 });
-    if before != Some(v.mode) {
-        (h.set_caret)(h.ctx, if v.mode == Mode::Normal { CARET_BLOCK } else { CARET_BAR });
+    let s = st();
+    let status = (s.vim.status(), s.vim.cmdline.is_some());
+    // Most keys change neither (typing in Insert mode): skip the host call.
+    if status != s.shown {
+        let text: Vec<u16> = status.0.encode_utf16().collect();
+        (s.host.set_status)(s.host.ctx, Utf16::new(&text), if status.1 { STATUS_PROMPT } else { 0 });
+        s.shown = status;
+    }
+    if before != Some(s.vim.mode) {
+        (s.host.set_caret)(s.host.ctx, if s.vim.mode == Mode::Normal { CARET_BLOCK } else { CARET_BAR });
     }
 }

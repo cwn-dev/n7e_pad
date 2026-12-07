@@ -44,7 +44,6 @@ static HOST: HostApi = HostApi {
 /// Load `<exe dir>\plugins\*.dll`. With no plugins folder this costs one
 /// failed directory lookup.
 pub fn load() {
-    let a = app();
     let mut buf = [0u16; 32768];
     let n = unsafe { GetModuleFileNameW(0, buf.as_mut_ptr(), buf.len() as u32) } as usize;
     let Some(slash) = buf[..n].iter().rposition(|&c| c == b'\\' as u16) else { return };
@@ -79,7 +78,7 @@ pub fn load() {
         path.extend_from_slice(&name);
         path.push(0);
         let loaded = unsafe { load_one(&path) };
-        a.plugin_files.push(PluginFile { file: String::from_utf16_lossy(&name), name: loaded });
+        app().plugin_files.push(PluginFile { file: String::from_utf16_lossy(&name), name: loaded });
     }
     unsafe { SetThreadErrorMode(old_mode, null_mut()) };
 }
@@ -105,8 +104,7 @@ unsafe fn load_one(path: &[u16]) -> Option<String> {
     };
     match api {
         Some(api) => {
-            let name = core::slice::from_raw_parts(api.name.ptr, api.name.len);
-            let name = String::from_utf8_lossy(name).into_owned();
+            let name = String::from_utf8_lossy(api.name.as_slice()).into_owned();
             app().plugins.push(api);
             Some(name)
         }
@@ -123,31 +121,32 @@ fn guarded<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Offer an edit-control message to each plugin in turn. Some(result) if one
-/// handled it.
-pub fn dispatch(m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
-    let a = app();
-    if a.in_plugin { return None; }
-    for i in 0..a.plugins.len() {
+/// Call `f` for each plugin in load order until one returns Some, unless a
+/// plugin callback is already running (then nobody is called: no re-entry).
+fn each<R>(mut f: impl FnMut(&'static PluginApi) -> Option<R>) -> Option<R> {
+    if app().in_plugin { return None; }
+    for i in 0..app().plugins.len() {
         let p = app().plugins[i];
-        let mut r = 0;
-        if guarded(|| (p.on_message)(m, w, l, &mut r)) { return Some(r); }
+        if let Some(r) = guarded(|| f(p)) { return Some(r); }
     }
     None
 }
 
-pub fn document_loaded() {
-    for i in 0..app().plugins.len() {
-        let p = app().plugins[i];
-        guarded(|| (p.on_document_loaded)());
-    }
+/// Offer an edit-control message to each plugin in turn. Some(result) if one
+/// handled it.
+pub fn dispatch(m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+    each(|p| { let mut r = 0; (p.on_message)(m, w, l, &mut r).then_some(r) })
 }
 
+pub fn document_loaded() {
+    each(|p| { (p.on_document_loaded)(); None::<()> });
+}
+
+/// Tell the plugins the editor is closing (`WM_DESTROY`, or `WM_ENDSESSION`
+/// at logoff). Once only: they hear nothing more after it.
 pub fn shutdown() {
-    for i in 0..app().plugins.len() {
-        let p = app().plugins[i];
-        guarded(|| (p.shutdown)());
-    }
+    each(|p| { (p.shutdown)(); None::<()> });
+    if !app().in_plugin { app().plugins.clear(); }
 }
 
 // ---------------------------------------------------------------- host services
@@ -197,11 +196,15 @@ extern "C" fn h_visible_lines(_: *mut c_void) -> usize {
 }
 
 extern "C" fn h_replace(_: *mut c_void, s: usize, e: usize, t: Utf16) {
-    // Copy first: the new text may point into the buffer being replaced.
-    let t = unsafe { t.as_slice() }.to_vec();
+    // Copy first, as the new text may point into the buffer being replaced,
+    // with room for replace_sel's NUL, and without aborting if memory is short.
+    let src = unsafe { t.as_slice() };
+    let mut v = Vec::new();
+    if v.try_reserve_exact(src.len() + 1).is_err() { return out_of_memory(); }
+    v.extend_from_slice(src);
     unlock_text();
     unsafe { send(app().edit, EM_SETSEL, s, e as isize) };
-    replace_sel(t);
+    replace_sel(v);
 }
 
 extern "C" fn h_set_selection(_: *mut c_void, anchor: usize, caret: usize) { set_sel(anchor, caret) }
@@ -271,5 +274,7 @@ extern "C" fn h_set_caret(_: *mut c_void, shape: u32) {
 
 extern "C" fn h_call_edit(_: *mut c_void, m: u32, w: usize, l: isize) -> isize {
     unlock_text();
-    unsafe { edit_call(app().edit, m, w, l) }
+    // Through edit_subclass, which skips the plugins (one is running) but keeps
+    // n7e pad's own handling: a replayed Ctrl+Backspace deletes a word.
+    unsafe { send(app().edit, m, w, l) }
 }

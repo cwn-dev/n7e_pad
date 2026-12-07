@@ -8,6 +8,18 @@
 //! Positions are UTF-16 indices into the edit control's text. In Normal mode the
 //! caret index `i` means "the cursor is on character `t[i]`". Lines may end in
 //! CRLF, LF or CR, because the edit control keeps line endings as they are.
+//!
+//! Rules that keep it safe in a big file (a panic or a hang takes the editor,
+//! and any unsaved work, down with it):
+//! - Commands step by characters, not UTF-16 units (`next_char`, `prev_char`),
+//!   so a surrogate pair is never split.
+//! - Work per key stays near the cursor: count lines from the cursor's line
+//!   (`line_down`, `line_up`, `breaks`), never from the top of the document,
+//!   except for absolute line numbers (`5G`, `:5`).
+//! - Counts are capped at `MAX_COUNT`, and repeated motions stop once they
+//!   stop moving.
+
+use core::cell::OnceCell;
 
 pub const ESC: u16 = 0x1B;
 const BS: u16 = 0x08;
@@ -25,6 +37,9 @@ pub const K_HOME: u16 = 0xF704;
 pub const K_END: u16 = 0xF705;
 
 const fn ctrl(c: u8) -> u16 { (c & 0x1F) as u16 }
+
+/// The largest count a command takes (`3dw` multiplies its two counts).
+const MAX_COUNT: usize = 1_000_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode { Normal, Insert, Visual, VisualLine }
@@ -78,13 +93,14 @@ enum Motion {
     Col0, FirstNonBlank, LineEnd,
     LastLine, FirstLine,
     ParaFwd, ParaBack,
-    Find { ch: u16, fwd: bool, till: bool },
+    /// `ch` is a code point (see `char_at`).
+    Find { ch: u32, fwd: bool, till: bool },
     RepeatFind(bool),
     Match,
     DownFirst, UpFirst,
     SearchNext(bool),
     Star(bool),
-    Object { inner: bool, ch: u16 },
+    Object { inner: bool, ch: u32 },
 }
 
 enum Parse<T> { More, Bad, Done(T, usize) }
@@ -97,7 +113,7 @@ pub struct Vim {
     want_col: Option<usize>,
     reg: Vec<u16>,
     reg_line: bool,
-    last_find: Option<(u16, bool, bool)>,
+    last_find: Option<(u32, bool, bool)>,
     search: Vec<u16>,
     search_fwd: bool,
     search_word: bool,
@@ -149,25 +165,32 @@ fn prev_line(t: &[u16], i: usize) -> Option<usize> {
     if t[p] == LF && p > 0 && t[p - 1] == CR { p -= 1; }
     Some(line_start(t, p))
 }
-fn line_of(t: &[u16], i: usize) -> usize {
-    let mut n = 0;
-    let mut j = 0;
-    let end = i.min(t.len());
-    while j < end {
-        if t[j] == LF || (t[j] == CR && !(j + 1 < t.len() && t[j + 1] == LF)) { n += 1; }
-        j += 1;
-    }
-    n
+/// Line breaks in `[a, b)` (a CRLF counts once): how many lines further
+/// down `b` is than `a`.
+fn breaks(t: &[u16], a: usize, b: usize) -> usize {
+    (a..b.min(t.len())).filter(|&j| t[j] == LF || (t[j] == CR && t.get(j + 1) != Some(&LF))).count()
 }
+/// 0-based line number of `i`. Scans from the top: only for absolute line numbers.
+fn line_of(t: &[u16], i: usize) -> usize { breaks(t, 0, i) }
 fn line_count(t: &[u16]) -> usize { line_of(t, t.len()) + 1 }
-/// Start of 0-based line `n`, or of the last line if there are fewer.
-fn line_index(t: &[u16], n: usize) -> usize {
-    let mut s = 0;
+/// Start of the line `n` lines below the one holding `i`, or of the last line.
+fn line_down(t: &[u16], i: usize, n: usize) -> usize {
+    let mut s = line_start(t, i);
     for _ in 0..n {
         match next_line(t, s) { Some(x) => s = x, None => break }
     }
     s
 }
+/// Start of the line `n` lines above the one holding `i`, or of the first line.
+fn line_up(t: &[u16], i: usize, n: usize) -> usize {
+    let mut s = line_start(t, i);
+    for _ in 0..n {
+        match prev_line(t, s) { Some(x) => s = x, None => break }
+    }
+    s
+}
+/// Start of 0-based line `n`, or of the last line if there are fewer.
+fn line_index(t: &[u16], n: usize) -> usize { line_down(t, 0, n) }
 fn first_nonblank(t: &[u16], i: usize) -> usize {
     let s = line_start(t, i);
     let e = line_end(t, i);
@@ -181,12 +204,63 @@ pub fn clamp(t: &[u16], i: usize) -> usize {
     let i = i.min(t.len());
     let s = line_start(t, i);
     let e = line_end(t, i);
-    let mut i = if e > s && i >= e { e - 1 } else { i };
-    if i > s && i < t.len() && (0xDC00..0xE000).contains(&t[i]) { i -= 1; }
-    i
+    let i = if e > s && i >= e { e - 1 } else { i };
+    if i > s && i < t.len() && is_low(t[i]) && is_high(t[i - 1]) { i - 1 } else { i }
 }
+
+fn is_high(c: u16) -> bool { (0xD800..0xDC00).contains(&c) }
+fn is_low(c: u16) -> bool { (0xDC00..0xE000).contains(&c) }
+/// Start of the character after the one at `i` (a surrogate pair is one character).
 fn next_char(t: &[u16], i: usize) -> usize {
-    if i + 1 < t.len() && (0xD800..0xDC00).contains(&t[i]) { i + 2 } else { (i + 1).min(t.len()) }
+    if i + 1 < t.len() && is_high(t[i]) && is_low(t[i + 1]) { i + 2 } else { (i + 1).min(t.len()) }
+}
+/// Start of the character before `i` (`i <= t.len()`).
+fn prev_char(t: &[u16], i: usize) -> usize {
+    if i >= 2 && is_low(t[i - 1]) && is_high(t[i - 2]) { i - 2 } else { i.saturating_sub(1) }
+}
+/// `n` characters on from `i`, stopping at `lim`.
+fn chars_fwd(t: &[u16], mut i: usize, n: usize, lim: usize) -> usize {
+    for _ in 0..n {
+        if i >= lim { break; }
+        i = next_char(t, i);
+    }
+    i.min(lim)
+}
+/// `n` characters back from `i`, stopping at `lim`.
+fn chars_back(t: &[u16], mut i: usize, n: usize, lim: usize) -> usize {
+    for _ in 0..n {
+        if i <= lim { break; }
+        i = prev_char(t, i);
+    }
+    i.max(lim)
+}
+/// The code point at `i`; a lone surrogate stands for itself.
+fn char_at(t: &[u16], i: usize) -> u32 {
+    let c = t[i] as u32;
+    if i + 1 < t.len() && is_high(t[i]) && is_low(t[i + 1]) { 0x10000 + ((c - 0xD800) << 10) + (t[i + 1] as u32 - 0xDC00) } else { c }
+}
+/// The UTF-16 for a code point from `char_at`.
+fn units(ch: u32) -> Vec<u16> {
+    if ch < 0x10000 { vec![ch as u16] } else { vec![0xD800 + ((ch - 0x10000) >> 10) as u16, 0xDC00 + (ch & 0x3FF) as u16] }
+}
+/// Every character of `src` but line breaks replaced by `with` (`r`).
+fn replace_chars(src: &[u16], with: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(src.len());
+    let mut i = 0;
+    while i < src.len() {
+        if is_nl(src[i]) { out.push(src[i]); } else { out.extend_from_slice(with); }
+        i = next_char(src, i);
+    }
+    out
+}
+/// Take `step` up to `n` times, stopping early once it stops moving.
+fn repeat(n: usize, mut i: usize, step: impl Fn(usize) -> usize) -> usize {
+    for _ in 0..n {
+        let j = step(i);
+        if j == i { break; }
+        i = j;
+    }
+    i
 }
 
 fn word_fwd(t: &[u16], i: usize, big: bool) -> usize {
@@ -224,6 +298,19 @@ fn word_back(t: &[u16], i: usize, big: bool) -> usize {
     while j > 0 && class(t[j - 1], big) == c { j -= 1; }
     j
 }
+/// The next (`fwd`) or previous empty line from line start `s`, or the end
+/// (start) of the text: one `}` (`{`).
+fn para(t: &[u16], mut s: usize, fwd: bool) -> usize {
+    loop {
+        match if fwd { next_line(t, s) } else { prev_line(t, s) } {
+            None => return if fwd { t.len() } else { 0 },
+            Some(x) => {
+                s = x;
+                if line_end(t, s) == s && !(fwd && s == t.len()) { return s; }
+            }
+        }
+    }
+}
 fn word_end(t: &[u16], i: usize, big: bool) -> usize {
     let n = t.len();
     if n == 0 { return 0; }
@@ -239,7 +326,7 @@ fn find_lit(t: &[u16], p: &[u16], from: usize, fwd: bool, whole: bool) -> Option
     if p.is_empty() || p.len() > t.len() { return None; }
     let last = t.len() - p.len();
     let hit = |i: usize| {
-        &t[i..i + p.len()] == p
+        t[i] == p[0] && &t[i..i + p.len()] == p
             && (!whole || ((i == 0 || !is_word(t[i - 1])) && (i + p.len() >= t.len() || !is_word(t[i + p.len()]))))
     };
     if fwd {
@@ -270,15 +357,23 @@ fn parse_count(k: &[u16], i: &mut usize) -> Option<usize> {
             n = n.saturating_mul(10).saturating_add((k[*i] - b'0' as u16) as usize);
             *i += 1;
         }
-        Some(n.min(1_000_000))
+        Some(n.min(MAX_COUNT))
     } else { None }
+}
+
+/// The character typed at `k[i]` as a code point, and the index after it;
+/// None until both halves of a surrogate pair have arrived.
+fn key_char(k: &[u16], i: usize) -> Option<(u32, usize)> {
+    if i >= k.len() || (is_high(k[i]) && i + 1 == k.len()) { return None; }
+    let ch = char_at(k, i);
+    Some((ch, if ch > 0xFFFF { i + 2 } else { i + 1 }))
 }
 
 fn parse_motion(k: &[u16], i: usize, objects: bool) -> Parse<Motion> {
     if i >= k.len() { return Parse::More; }
     let c = k[i];
     let one = |m| Parse::Done(m, i + 1);
-    let need = |f: &dyn Fn(u16) -> Motion| if i + 1 < k.len() { Parse::Done(f(k[i + 1]), i + 2) } else { Parse::More };
+    let need = |f: &dyn Fn(u32) -> Motion| match key_char(k, i + 1) { Some((ch, j)) => Parse::Done(f(ch), j), None => Parse::More };
     match c {
         K_LEFT | BS => one(Motion::Left),
         K_RIGHT | SP => one(Motion::Right),
@@ -479,7 +574,7 @@ impl Vim {
             Parse::Done(op, j) => {
                 let mut j = j;
                 let count2 = parse_count(k, &mut j);
-                let count = count1.unwrap_or(1).saturating_mul(count2.unwrap_or(1));
+                let count = count1.unwrap_or(1).saturating_mul(count2.unwrap_or(1)).min(MAX_COUNT);
                 let explicit = count1.is_some() || count2.is_some();
                 if j >= k.len() { return None; }
                 // dd, cc, yy, >>, <<, g~~, guu, gUU: whole lines.
@@ -493,7 +588,7 @@ impl Vim {
                     }
                 }
                 if doubled {
-                    let last = line_index(t, line_of(t, cur) + count - 1);
+                    let last = line_down(t, cur, count - 1);
                     self.apply(op, cur, last, Kind::Line, c, out);
                     return Some(op != Op::Yank);
                 }
@@ -542,8 +637,7 @@ impl Vim {
         if key == ctrl(b'D') || key == ctrl(b'U') || key == ctrl(b'B') {
             let lines = if key == ctrl(b'B') { c.page.max(2) - 1 } else { (c.page / 2).max(1) };
             let down = key == ctrl(b'D');
-            let target = if down { line_of(t, cur) + lines } else { line_of(t, cur).saturating_sub(lines) };
-            let p = first_nonblank(t, line_index(t, target));
+            let p = first_nonblank(t, if down { line_down(t, cur, lines) } else { line_up(t, cur, lines) });
             sel(out, p);
             out.effects.push(Effect::Scroll(Scroll::Lines(if down { lines as isize } else { -(lines as isize) })));
             return Some(false);
@@ -577,35 +671,45 @@ impl Vim {
                     }
                 }
             }
-            b'x' => { if cur < le { let e = (cur + n).min(le); self.apply(Op::Delete, cur, e, Kind::Excl, c, out); } }
-            b'X' => { if cur > ls { let s = cur.saturating_sub(n).max(ls); self.apply(Op::Delete, s, cur, Kind::Excl, c, out); } }
-            b's' => { let e = (cur + n).min(le); self.apply(Op::Change, cur, e, Kind::Excl, c, out); }
-            b'S' => { let last = line_index(t, line_of(t, cur) + n - 1); self.apply(Op::Change, cur, last, Kind::Line, c, out); }
+            b'x' => { if cur < le { let e = chars_fwd(t, cur, n, le); self.apply(Op::Delete, cur, e, Kind::Excl, c, out); } }
+            b'X' => { if cur > ls { let s = chars_back(t, cur, n, ls); self.apply(Op::Delete, s, cur, Kind::Excl, c, out); } }
+            b's' => { let e = chars_fwd(t, cur, n, le); self.apply(Op::Change, cur, e, Kind::Excl, c, out); }
+            b'S' => { let last = line_down(t, cur, n - 1); self.apply(Op::Change, cur, last, Kind::Line, c, out); }
             b'D' | b'C' => {
-                let last = line_index(t, line_of(t, cur) + n - 1);
-                let e = line_end(t, last);
+                let e = line_end(t, line_down(t, cur, n - 1));
                 self.apply(if ch(b'D') { Op::Delete } else { Op::Change }, cur, e, Kind::Excl, c, out);
             }
-            b'Y' => { let last = line_index(t, line_of(t, cur) + n - 1); self.apply(Op::Yank, cur, last, Kind::Line, c, out); return Some(false); }
+            b'Y' => { let last = line_down(t, cur, n - 1); self.apply(Op::Yank, cur, last, Kind::Line, c, out); return Some(false); }
             b'p' | b'P' => { self.put(ch(b'p'), n, cur, c, out); }
             b'J' => { self.join(cur, n.max(2) - 1, c, out); }
             b'~' => {
                 if cur < le {
-                    let e = (cur + n).min(le);
-                    out.effects.push(Effect::Edit(cur, e, map_case(&t[cur..e], Op::Toggle)));
-                    sel(out, if e < le { e } else { le - 1 });
+                    let e = chars_fwd(t, cur, n, le);
+                    let new = map_case(&t[cur..e], Op::Toggle);
+                    // On to the next character, or stay on the last one; the case
+                    // change may have altered the length (ß -> SS).
+                    let p = cur + if e < le { new.len() } else { prev_char(&new, new.len()) };
+                    out.effects.push(Effect::Edit(cur, e, new));
+                    sel(out, p);
                 }
             }
             b'r' => {
-                let Some(&r) = k.get(i + 1) else { return None };
-                if r == ESC { return Some(false); }
-                if cur + n > le { return Some(false); }
-                if r == CR {
-                    out.effects.push(Effect::Edit(cur, cur + n, c.nl.to_vec()));
+                let Some((r, _)) = key_char(k, i + 1) else { return None };
+                if r == ESC as u32 { return Some(false); }
+                let mut e = cur;
+                for _ in 0..n {
+                    if e >= le { return Some(false); } // fewer than n characters left
+                    e = next_char(t, e);
+                }
+                if r == CR as u32 {
+                    out.effects.push(Effect::Edit(cur, e, c.nl.to_vec()));
                     sel(out, cur + c.nl.len());
                 } else {
-                    out.effects.push(Effect::Edit(cur, cur + n, vec![r; n]));
-                    sel(out, cur + n - 1);
+                    let with = units(r);
+                    let new = replace_chars(&t[cur..e], &with);
+                    let p = cur + new.len() - with.len();
+                    out.effects.push(Effect::Edit(cur, e, new));
+                    sel(out, p);
                 }
             }
             b'u' => { out.effects.push(Effect::Undo); return Some(false); }
@@ -660,57 +764,40 @@ impl Vim {
         let keep_col = matches!(m, Motion::Up | Motion::Down);
         if !keep_col { self.want_col = None; }
         let r = match m {
-            Motion::Left => (cur, cur.saturating_sub(count).max(ls), Kind::Excl),
+            Motion::Left => (cur, chars_back(t, cur, count, ls), Kind::Excl),
             Motion::Right => {
-                let lim = if for_op { le } else { le.saturating_sub(1).max(ls) };
-                (cur, (cur + count).min(lim.max(cur)), Kind::Excl)
+                // A Normal-mode cursor stops on the last character; an operator reaches the line end.
+                let lim = if for_op { le } else { prev_char(t, le).max(ls) };
+                (cur, chars_fwd(t, cur, count, lim.max(cur)), Kind::Excl)
             }
             Motion::Up | Motion::Down => {
                 let col = *self.want_col.get_or_insert(cur - ls);
-                let mut s = ls;
-                for _ in 0..count {
-                    let nx = if m == Motion::Down { next_line(t, s) } else { prev_line(t, s) };
-                    match nx { Some(x) => s = x, None => break }
-                }
+                let s = if m == Motion::Down { line_down(t, cur, count) } else { line_up(t, cur, count) };
                 if s == ls && !for_op { return None; }
                 let e = line_end(t, s);
                 let p = s.saturating_add(col).min(e);
                 (cur, if !for_op && p == e && e > s { e - 1 } else { p }, Kind::Line)
             }
-            Motion::WordFwd(big) => { let mut j = cur; for _ in 0..count { j = word_fwd(t, j, big); } (cur, j, Kind::Excl) }
-            Motion::WordBack(big) => { let mut j = cur; for _ in 0..count { j = word_back(t, j, big); } (cur, j, Kind::Excl) }
-            Motion::WordEnd(big) => { let mut j = cur; for _ in 0..count { j = word_end(t, j, big); } (cur, j, Kind::Incl) }
+            Motion::WordFwd(big) => (cur, repeat(count, cur, |j| word_fwd(t, j, big)), Kind::Excl),
+            Motion::WordBack(big) => (cur, repeat(count, cur, |j| word_back(t, j, big)), Kind::Excl),
+            Motion::WordEnd(big) => (cur, repeat(count, cur, |j| word_end(t, j, big)), Kind::Incl),
             Motion::Col0 => (cur, ls, Kind::Excl),
             Motion::FirstNonBlank => (cur, first_nonblank(t, cur), Kind::Excl),
             Motion::LineEnd => {
-                let target = line_index(t, line_of(t, cur) + count - 1);
+                let target = line_down(t, cur, count - 1);
                 let e = line_end(t, target);
                 self.want_col = Some(usize::MAX);
-                (cur, if e > line_start(t, target) && !for_op { e - 1 } else { e }, if for_op { Kind::Excl } else { Kind::Incl })
+                (cur, if e > target && !for_op { e - 1 } else { e }, if for_op { Kind::Excl } else { Kind::Incl })
             }
             Motion::LastLine | Motion::FirstLine => {
-                let n = match (m, explicit) {
-                    (_, Some(n)) => n.saturating_sub(1),
-                    (Motion::LastLine, None) => line_count(t) - 1,
+                let s = match (m, explicit) {
+                    (_, Some(n)) => line_index(t, n.saturating_sub(1)),
+                    (Motion::LastLine, None) => line_start(t, t.len()),
                     _ => 0,
                 };
-                (cur, first_nonblank(t, line_index(t, n)), Kind::Line)
+                (cur, first_nonblank(t, s), Kind::Line)
             }
-            Motion::ParaFwd | Motion::ParaBack => {
-                let fwd = m == Motion::ParaFwd;
-                let mut s = ls;
-                for _ in 0..count {
-                    // Skip empty lines, then find the next empty line.
-                    loop {
-                        let nx = if fwd { next_line(t, s) } else { prev_line(t, s) };
-                        match nx {
-                            None => { s = if fwd { t.len() } else { 0 }; break; }
-                            Some(x) => { s = x; if line_end(t, s) == s && !(fwd && s == t.len()) { break; } }
-                        }
-                    }
-                }
-                (cur, s, Kind::Excl)
-            }
+            Motion::ParaFwd | Motion::ParaBack => (cur, repeat(count, ls, |s| para(t, s, m == Motion::ParaFwd)), Kind::Excl),
             Motion::Find { ch, fwd, till } => {
                 self.last_find = Some((ch, fwd, till));
                 (cur, self.find_char(t, cur, ch, fwd, till, count, false)?, if fwd { Kind::Incl } else { Kind::Excl })
@@ -740,20 +827,12 @@ impl Vim {
                 }
                 (cur, j, Kind::Incl)
             }
-            Motion::DownFirst | Motion::UpFirst => {
-                let mut s = ls;
-                for _ in 0..count {
-                    let nx = if m == Motion::DownFirst { next_line(t, s) } else { prev_line(t, s) };
-                    match nx { Some(x) => s = x, None => break }
-                }
-                (cur, first_nonblank(t, s), Kind::Line)
-            }
+            Motion::DownFirst => (cur, first_nonblank(t, line_down(t, cur, count)), Kind::Line),
+            Motion::UpFirst => (cur, first_nonblank(t, line_up(t, cur, count)), Kind::Line),
             Motion::SearchNext(rev) => {
                 if self.search.is_empty() { self.msg = "E35: No previous regular expression".into(); return None; }
                 let fwd = self.search_fwd != rev;
-                let mut j = cur;
-                for _ in 0..count { j = self.do_search(t, j, fwd)?; }
-                (cur, j, Kind::Excl)
+                (cur, self.search_n(t, cur, fwd, count)?, Kind::Excl)
             }
             Motion::Star(fwd) => {
                 let mut s = cur;
@@ -766,47 +845,61 @@ impl Vim {
                 self.search = t[a..e].to_vec();
                 self.search_fwd = fwd;
                 self.search_word = true;
-                let mut j = a;
-                for _ in 0..count { j = self.do_search(t, j, fwd)?; }
-                (cur, j, Kind::Excl)
+                (cur, self.search_n(t, a, fwd, count)?, Kind::Excl)
             }
             Motion::Object { inner, ch } => { let (s, e) = self.object(t, cur, inner, ch)?; (s, e, Kind::Excl) }
         };
         Some(r)
     }
 
-    fn find_char(&self, t: &[u16], cur: usize, ch: u16, fwd: bool, till: bool, count: usize, repeat: bool) -> Option<usize> {
+    fn find_char(&self, t: &[u16], cur: usize, ch: u32, fwd: bool, till: bool, count: usize, repeat: bool) -> Option<usize> {
         let ls = line_start(t, cur);
         let le = line_end(t, cur);
         let mut j = cur;
         for n in 0..count {
             // Repeating `t`/`T` must not get stuck on the character right next to the cursor.
-            let skip = if till && repeat && n == 0 { 1 } else { 0 };
-            if fwd {
-                j = (j + 1 + skip..le).find(|&x| t[x] == ch)?;
+            let skip = till && repeat && n == 0;
+            j = if fwd {
+                let from = next_char(t, if skip { next_char(t, j) } else { j });
+                (from..le).find(|&x| char_at(t, x) == ch)?
             } else {
-                j = (ls..j.saturating_sub(skip)).rev().find(|&x| t[x] == ch)?;
-            }
+                (ls..if skip { prev_char(t, j) } else { j }).rev().find(|&x| char_at(t, x) == ch)?
+            };
         }
-        Some(if till { if fwd { j - 1 } else { j + 1 } } else { j })
+        Some(if till { if fwd { prev_char(t, j) } else { next_char(t, j) } } else { j })
+    }
+
+    /// The `count`th match of the search pattern from `from`.
+    fn search_n(&mut self, t: &[u16], from: usize, fwd: bool, count: usize) -> Option<usize> {
+        let first = self.do_search(t, from, fwd)?;
+        let mut j = first;
+        for _ in 1..count {
+            j = self.do_search(t, j, fwd)?;
+            // shortcut: a count above the number of matches stops on the first one
+            // instead of going round again (Vim's way); count the lap if that matters.
+            if j == first { break; }
+        }
+        Some(j)
     }
 
     fn do_search(&mut self, t: &[u16], from: usize, fwd: bool) -> Option<usize> {
-        let p = self.search.clone();
-        let r = if fwd { find_lit(t, &p, from + 1, true, self.search_word) } else { find_lit(t, &p, from, false, self.search_word) };
+        let (p, word) = (&self.search[..], self.search_word);
+        let r = if fwd { find_lit(t, p, from + 1, true, word) } else { find_lit(t, p, from, false, word) };
         if r.is_some() { return r; }
-        let r = if fwd { find_lit(t, &p, 0, true, self.search_word) } else { find_lit(t, &p, t.len(), false, self.search_word) };
-        match r {
-            Some(x) => { self.msg = if fwd { "search hit BOTTOM, continuing at TOP" } else { "search hit TOP, continuing at BOTTOM" }.into(); Some(x) }
-            None => { self.msg = format!("E486: Pattern not found: {}", to_s(&p)); None }
-        }
+        let r = if fwd { find_lit(t, p, 0, true, word) } else { find_lit(t, p, t.len(), false, word) };
+        self.msg = match r {
+            Some(_) => if fwd { "search hit BOTTOM, continuing at TOP" } else { "search hit TOP, continuing at BOTTOM" }.into(),
+            None => format!("E486: Pattern not found: {}", to_s(&self.search)),
+        };
+        r
     }
 
     /// Text objects: iw aw iW aW, quotes, and brackets. Returns [s, e).
-    fn object(&self, t: &[u16], cur: usize, inner: bool, ch: u16) -> Option<(usize, usize)> {
+    fn object(&self, t: &[u16], cur: usize, inner: bool, ch: u32) -> Option<(usize, usize)> {
         let ls = line_start(t, cur);
         let le = line_end(t, cur);
         if ch > 127 { return None; }
+        let ch = ch as u16;
         match ch as u8 {
             b'w' | b'W' => {
                 if cur >= le { return None; }
@@ -889,22 +982,25 @@ impl Vim {
         if kind == Kind::Line {
             let first = line_start(t, s);
             let last = e;
-            let mut e2 = match next_line(t, last) { Some(x) => x, None => t.len() };
+            let next = next_line(t, last); // start of the line after the range
+            let e2 = next.unwrap_or(t.len());
             s = first;
+            if matches!(op, Op::Delete | Op::Change | Op::Yank) {
+                // A linewise register always ends in a line break.
+                let mut text = t[s..e2].to_vec();
+                if next.is_none() { text.extend_from_slice(c.nl); }
+                self.set_reg(text, true);
+            }
             match op {
                 Op::Delete => {
-                    let mut text = t[s..e2].to_vec();
-                    if next_line(t, last).is_none() { text.extend_from_slice(c.nl); }
-                    self.set_reg(text, true);
                     let mut cursor_line = s;
-                    if next_line(t, last).is_none() && s > 0 {
+                    if next.is_none() && s > 0 {
                         // Deleting the last lines also removes the line break before them.
                         let mut p = s - 1;
                         if t[p] == LF && p > 0 && t[p - 1] == CR { p -= 1; }
                         s = p;
                         cursor_line = line_start(t, p);
                     }
-                    let n = line_of(t, last) - line_of(t, first) + 1;
                     out.effects.push(Effect::Edit(s, e2, Vec::new()));
                     // First non-blank of the line now at cursor_line.
                     let rest: &[u16] = if cursor_line == s { &t[e2..] } else { &t[cursor_line..s] };
@@ -912,28 +1008,22 @@ impl Vim {
                     let len = rest.iter().take_while(|&&x| !is_nl(x)).count();
                     let p = cursor_line + if lead >= len && len > 0 { len - 1 } else { lead };
                     out.effects.push(Effect::Select(p, p));
+                    let n = breaks(t, first, last) + 1;
                     if n >= 3 { self.msg = format!("{} fewer lines", n); }
                 }
                 Op::Change => {
-                    let mut text = t[s..e2].to_vec();
-                    if next_line(t, last).is_none() { text.extend_from_slice(c.nl); }
-                    self.set_reg(text, true);
-                    let le = line_end(t, last);
-                    out.effects.push(Effect::Edit(s, le, Vec::new()));
+                    out.effects.push(Effect::Edit(s, line_end(t, last), Vec::new()));
                     out.effects.push(Effect::Select(s, s));
                     self.mode = Mode::Insert;
                 }
                 Op::Yank => {
-                    let mut text = t[s..e2].to_vec();
-                    if next_line(t, last).is_none() { text.extend_from_slice(c.nl); }
-                    let n = line_of(t, last) - line_of(t, first) + 1;
-                    self.set_reg(text, true);
                     let p = if line_start(t, c.caret) == first { clamp(t, c.caret) } else { clamp(t, a.min(b)) };
                     out.effects.push(Effect::Select(p, p));
+                    let n = breaks(t, first, last) + 1;
                     if n >= 3 { self.msg = format!("{} lines yanked", n); }
                 }
                 Op::Indent | Op::Outdent | Op::Toggle | Op::Lower | Op::Upper => {
-                    e2 = line_end(t, last);
+                    let e2 = line_end(t, last);
                     let src = &t[s..e2];
                     let new = if matches!(op, Op::Indent | Op::Outdent) { shift(src, op == Op::Indent) } else { map_case(src, op) };
                     out.effects.push(Effect::Edit(s, e2, new));
@@ -942,7 +1032,11 @@ impl Vim {
                         let first_line = shift(&t[s..line_end(t, s)], op == Op::Indent);
                         let l = first_line.iter().take_while(|&&x| is_blank(x)).count();
                         s + if l >= first_line.len() && !first_line.is_empty() { first_line.len() - 1 } else { l }
-                    } else { clamp(t, a.min(b)) };
+                    } else {
+                        // The same character as before, which the case change may
+                        // have moved (ß -> SS earlier in the line).
+                        s + map_case(&t[s..clamp(t, a.min(b))], op).len()
+                    };
                     out.effects.push(Effect::Select(p, p));
                 }
             }
@@ -960,9 +1054,8 @@ impl Vim {
                     out.effects.push(Effect::Select(s, s));
                 } else {
                     // After the delete, keep the cursor on a character of the same line.
-                    let ls = line_start(t, s);
-                    let after = t[e..].iter().take_while(|&&x| !is_nl(x)).count();
-                    let p = if after == 0 && s > ls { s - 1 } else { s };
+                    let at_end = e >= t.len() || is_nl(t[e]);
+                    let p = if at_end && s > line_start(t, s) { prev_char(t, s) } else { s };
                     out.effects.push(Effect::Select(p, p));
                 }
             }
@@ -988,32 +1081,34 @@ impl Vim {
     fn put(&mut self, after: bool, n: usize, cur: usize, c: &Ctx, out: &mut Out) {
         let t = c.t;
         if self.reg.is_empty() { return; }
-        let mut text = Vec::with_capacity(self.reg.len() * n);
+        // Lines put after a last line that has no line break get one in front
+        // (and lose their trailing one).
+        let at_end = self.reg_line && after && next_line(t, cur).is_none();
+        // Refuse a paste too big to allocate (`999999p`) rather than abort the editor.
+        let mut text = Vec::new();
+        let size = self.reg.len().checked_mul(n).and_then(|x| x.checked_add(c.nl.len()));
+        if size.map_or(true, |x| text.try_reserve_exact(x).is_err()) {
+            self.msg = "E342: Out of memory!".into();
+            return;
+        }
+        if at_end { text.extend_from_slice(c.nl); }
         for _ in 0..n { text.extend_from_slice(&self.reg); }
+        if at_end {
+            if text.ends_with(c.nl) { text.truncate(text.len() - c.nl.len()); }
+            else if text.last().map_or(false, |&x| is_nl(x)) { text.pop(); }
+        }
         if self.reg_line {
-            let (pos, ins) = if after {
-                match next_line(t, cur) {
-                    Some(x) => (x, text),
-                    None => {
-                        // Last line has no line break: add one before, drop the trailing one.
-                        let mut v = c.nl.to_vec();
-                        let mut body = text;
-                        if body.ends_with(c.nl) { body.truncate(body.len() - c.nl.len()); }
-                        else if body.last().map_or(false, |&x| is_nl(x)) { body.pop(); }
-                        v.extend_from_slice(&body);
-                        (t.len(), v)
-                    }
-                }
-            } else { (line_start(t, cur), text) };
-            let line_at = if pos == t.len() && after && next_line(t, cur).is_none() { pos + c.nl.len() } else { pos };
-            let lead = ins[line_at - pos..].iter().take_while(|&&x| is_blank(x)).count();
-            out.effects.push(Effect::Edit(pos, pos, ins));
+            let pos = if at_end { t.len() } else if after { next_line(t, cur).unwrap_or(t.len()) } else { line_start(t, cur) };
+            // The cursor goes to the first non-blank of the first new line.
+            let line_at = if at_end { pos + c.nl.len() } else { pos };
+            let lead = text[line_at - pos..].iter().take_while(|&&x| is_blank(x)).count();
+            out.effects.push(Effect::Edit(pos, pos, text));
             out.effects.push(Effect::Select(line_at + lead, line_at + lead));
         } else {
             let pos = if after && cur < line_end(t, cur) { next_char(t, cur) } else { cur };
-            let len = text.len();
+            // On the last character put: the start of a pair if it ends in one.
+            let p = pos + prev_char(&text, text.len());
             out.effects.push(Effect::Edit(pos, pos, text));
-            let p = pos + len.saturating_sub(1);
             out.effects.push(Effect::Select(p, p));
         }
     }
@@ -1085,8 +1180,8 @@ impl Vim {
         // Text object selects it.
         if key == b'i' as u16 || key == b'a' as u16 {
             let Some(&ch) = k.get(i + 1) else { return None };
-            if let Some((s, e)) = self.object(t, self.cur, key == b'i' as u16, ch) {
-                if e > s { self.anchor = s; self.cur = e - 1; }
+            if let Some((s, e)) = self.object(t, self.cur, key == b'i' as u16, ch as u32) {
+                if e > s { self.anchor = s; self.cur = prev_char(t, e); }
             }
             self.show_visual(t, out);
             return Some(false);
@@ -1136,8 +1231,7 @@ impl Vim {
             b'J' => {
                 self.last_visual = (a, b);
                 self.mode = Mode::Normal;
-                let lines = line_of(t, b) - line_of(t, a);
-                self.join(a, lines.max(1), c, out);
+                self.join(a, breaks(t, a, b).max(1), c, out);
             }
             b'p' | b'P' => {
                 let (s, e) = self.vrange(t);
@@ -1150,11 +1244,10 @@ impl Vim {
                 self.set_reg(old, line);
             }
             b'r' => {
-                let Some(&r) = k.get(i + 1) else { return None };
+                let Some((r, _)) = key_char(k, i + 1) else { return None };
                 let (s, e) = self.vrange(t);
-                let new: Vec<u16> = t[s..e].iter().map(|&x| if is_nl(x) || r == ESC { x } else { r }).collect();
                 self.mode = Mode::Normal;
-                out.effects.push(Effect::Edit(s, e, new));
+                out.effects.push(Effect::Edit(s, e, replace_chars(&t[s..e], &units(r))));
                 out.effects.push(Effect::Select(s, s));
             }
             b':' => {
@@ -1176,7 +1269,8 @@ impl Vim {
         let p = *p;
         match k {
             ESC => { self.cmdline = None; self.cmd_op = None; }
-            BS => { if buf.pop().is_none() { self.cmdline = None; self.cmd_op = None; } }
+            BS if buf.is_empty() => { self.cmdline = None; self.cmd_op = None; }
+            BS => { let n = prev_char(buf, buf.len()); buf.truncate(n); }
             x if x == ctrl(b'U') => buf.clear(),
             CR => {
                 let line = core::mem::take(buf);
@@ -1197,11 +1291,7 @@ impl Vim {
         let op = self.cmd_op.take();
         let cur = clamp(t, c.caret);
         if self.search.is_empty() { self.msg = "E35: No previous regular expression".into(); return; }
-        let count = op.map_or(1, |o| o.1);
-        let mut j = cur;
-        for _ in 0..count {
-            match self.do_search(t, j, fwd) { Some(x) => j = x, None => return }
-        }
+        let Some(j) = self.search_n(t, cur, fwd, op.map_or(1, |o| o.1)) else { return };
         match op {
             Some((op, _)) => {
                 self.apply(op, cur, j, Kind::Excl, c, out);
@@ -1213,49 +1303,48 @@ impl Vim {
     fn ex(&mut self, line: &str, c: &Ctx, out: &mut Out) {
         let t = c.t;
         let cur = clamp(t, c.caret);
-        let total = line_count(t);
-        let here = line_of(t, cur);
+        // Line numbers count from the top of the document, so work them out
+        // only for a command that uses them (not for `:w`, say).
+        let (here_n, total_n) = (OnceCell::new(), OnceCell::new());
+        let here = || *here_n.get_or_init(|| line_of(t, cur));
+        let total = || *total_n.get_or_init(|| line_count(t));
         let s = line.trim_start_matches(':').trim();
-        // Range: %, '<,'>, or addresses (N, ., $, with +N/-N) separated by a comma.
+        // Range: %, '<,'>, or addresses (N, ., $, with +N/-N) separated by a
+        // comma. Addresses are 0-based lines; one past the end means the last.
         let b = s.as_bytes();
         let mut i = 0;
+        let num = |i: &mut usize| {
+            let st = *i;
+            while *i < b.len() && b[*i].is_ascii_digit() { *i += 1; }
+            (*i > st).then(|| s[st..*i].parse::<usize>().unwrap_or(usize::MAX))
+        };
         let addr = |i: &mut usize| -> Option<usize> {
-            let mut base: Option<usize> = None;
-            if *i < b.len() {
-                match b[*i] {
-                    b'.' => { *i += 1; base = Some(here); }
-                    b'$' => { *i += 1; base = Some(total - 1); }
-                    d if d.is_ascii_digit() => {
-                        let st = *i;
-                        while *i < b.len() && b[*i].is_ascii_digit() { *i += 1; }
-                        base = Some(s[st..*i].parse::<usize>().unwrap_or(1).saturating_sub(1));
-                    }
-                    _ => {}
-                }
-            }
-            while *i < b.len() && (b[*i] == b'+' || b[*i] == b'-') {
-                let plus = b[*i] == b'+';
+            let mut base = match b.get(*i) {
+                Some(b'.') => { *i += 1; Some(here()) }
+                Some(b'$') => { *i += 1; Some(total() - 1) }
+                _ => num(i).map(|n| n.saturating_sub(1)),
+            };
+            while let Some(&sign @ (b'+' | b'-')) = b.get(*i) {
                 *i += 1;
-                let st = *i;
-                while *i < b.len() && b[*i].is_ascii_digit() { *i += 1; }
-                let n: usize = if st == *i { 1 } else { s[st..*i].parse().unwrap_or(0) };
-                let v = base.unwrap_or(here);
-                base = Some(if plus { v + n } else { v.saturating_sub(n) });
+                let n = num(i).unwrap_or(1);
+                let v = base.unwrap_or_else(|| here());
+                base = Some(if sign == b'+' { v.saturating_add(n) } else { v.saturating_sub(n) });
             }
-            base.map(|v| v.min(total - 1))
+            base
         };
         let range: Option<(usize, usize)> = if s.starts_with('%') {
-            i = 1; Some((0, total - 1))
+            i = 1; Some((0, usize::MAX))
         } else if s.starts_with("'<,'>") {
             i = 5; Some((line_of(t, self.last_visual.0), line_of(t, self.last_visual.1)))
         } else {
             match addr(&mut i) {
                 None => None,
                 Some(a) => {
-                    if i < b.len() && b[i] == b',' { i += 1; let e = addr(&mut i).unwrap_or(a); Some((a.min(e), a.max(e))) } else { Some((a, a)) }
+                    if b.get(i) == Some(&b',') { i += 1; let e = addr(&mut i).unwrap_or(a); Some((a.min(e), a.max(e))) } else { Some((a, a)) }
                 }
             }
         };
+        let here_range = || (here(), here());
         let rest = s[i..].trim();
         // Command name: letters plus an optional "!". "s" takes any delimiter right after it.
         let (name, arg) = if rest.starts_with('s') && !rest[1..].starts_with(|ch: char| ch.is_ascii_alphabetic()) {
@@ -1283,13 +1372,13 @@ impl Vim {
                 o => self.msg = format!("E518: Unknown option: {}", o),
             },
             "d" | "de" | "del" | "delete" | "y" | "ya" | "yank" => {
-                let (a, b2) = range.unwrap_or((here, here));
+                let (a, b2) = range.unwrap_or_else(here_range);
                 let op = if name.starts_with('d') { Op::Delete } else { Op::Yank };
                 let (sa, sb) = (line_index(t, a), line_index(t, b2));
                 self.apply(op, sa, sb, Kind::Line, &Ctx { caret: sa, ..*c }, out);
             }
-            "s" | "substitute" => self.substitute(arg, range.unwrap_or((here, here)), c, out),
-            "h" | "help" => self.msg = "Vim keys: see README. Turn off in Help > About.".into(),
+            "s" | "substitute" => self.substitute(arg, range.unwrap_or_else(here_range), c, out),
+            "h" | "help" => self.msg = "Vim keys: see the README. To turn them off, delete plugins\\vim.dll.".into(),
             _ => self.msg = format!("E492: Not an editor command: {}", s),
         }
     }
@@ -1318,10 +1407,13 @@ impl Vim {
         let s = line_index(t, first);
         let e = line_end(t, line_index(t, last));
         let mut new = Vec::with_capacity(e - s);
-        let (mut n, mut lines, mut last_line) = (0usize, 0usize, None);
+        let (mut n, mut lines) = (0usize, 0usize);
+        // The cursor goes to the start of the last changed line, in the new text.
+        let mut cursor = s;
         let mut ls = s;
         loop {
             let le = line_end(t, ls);
+            let line_at = s + new.len();
             let mut i = ls;
             let mut hit = false;
             while let Some(p) = find_lit(&t[..le], &pat, i, true, false) {
@@ -1333,33 +1425,15 @@ impl Vim {
                 if !global { break; }
             }
             new.extend_from_slice(&t[i..le]);
-            if hit { lines += 1; last_line = Some(ls); }
+            if hit { lines += 1; cursor = line_at; }
             if le >= e { break; }
             let nx = skip_nl(t, le);
             new.extend_from_slice(&t[le..nx]);
             ls = nx;
         }
         if n == 0 { self.msg = format!("E486: Pattern not found: {}", to_s(&pat)); return; }
-        let ll = last_line.unwrap_or(s);
-        let delta_before: isize = {
-            // Cursor goes to the start of the last changed line, in the new text.
-            let mut d = 0isize;
-            let mut i = s;
-            while i < ll {
-                let le = line_end(t, i);
-                let cnt = {
-                    let mut k = 0; let mut q = i;
-                    while let Some(p) = find_lit(&t[..le], &pat, q, true, false) { k += 1; q = p + pat.len(); if !global { break; } }
-                    k
-                };
-                d += cnt as isize * (rep.len() as isize - pat.len() as isize);
-                i = skip_nl(t, le);
-            }
-            d
-        };
         out.effects.push(Effect::Edit(s, e, new));
-        let p = (ll as isize + delta_before).max(0) as usize;
-        out.effects.push(Effect::Select(p, p));
+        out.effects.push(Effect::Select(cursor, cursor));
         if lines > 1 || n > 1 { self.msg = format!("{} substitution{} on {} line{}", n, if n == 1 { "" } else { "s" }, lines, if lines == 1 { "" } else { "s" }); }
     }
 }
@@ -1399,7 +1473,11 @@ fn shift(src: &[u16], indent: bool) -> Vec<u16> {
 mod tests {
     use super::*;
 
-    /// A stand-in for the edit control: applies effects to a Vec.
+    /// Not between the two halves of a surrogate pair.
+    fn whole(t: &[u16], i: usize) -> bool { i == 0 || i >= t.len() || !(is_low(t[i]) && is_high(t[i - 1])) }
+
+    /// A stand-in for the edit control: applies effects to a Vec, checking
+    /// that each one is in bounds and leaves surrogate pairs whole.
     struct Buf { t: Vec<u16>, caret: usize, anchor: usize, v: Vim, saved: bool, quit: Option<bool> }
 
     impl Buf {
@@ -1410,16 +1488,30 @@ mod tests {
             let out = self.v.feed(k, &Ctx { t: &self.t, caret: self.caret, nl: &nl, page: 20 });
             if out.pass {
                 match k {
-                    BS => { if self.caret > 0 { self.t.remove(self.caret - 1); self.caret -= 1; } }
+                    BS => { let p = prev_char(&self.t, self.caret); self.t.drain(p..self.caret); self.caret = p; }
                     CR => { self.t.insert(self.caret, LF); self.caret += 1; }
+                    // Caret keys, the clipboard and undo aren't modelled here.
+                    0x03 | 0x16 | 0x18 | 0x1A | 0xF700..=K_END => {}
                     _ => { self.t.insert(self.caret, k); self.caret += 1; }
                 }
                 self.anchor = self.caret;
             }
             for e in out.effects {
                 match e {
-                    Effect::Edit(s, e, txt) => { let n = txt.len(); self.t.splice(s..e, txt); self.caret = s + n; self.anchor = self.caret; }
-                    Effect::Select(a, c) => { self.anchor = a; self.caret = c; }
+                    Effect::Edit(s, e, txt) => {
+                        assert!(s <= e && e <= self.t.len(), "edit {s}..{e} outside 0..{}", self.t.len());
+                        assert!(whole(&self.t, s) && whole(&self.t, e), "edit {s}..{e} splits a surrogate pair");
+                        let n = txt.len();
+                        self.t.splice(s..e, txt);
+                        self.caret = s + n;
+                        self.anchor = self.caret;
+                    }
+                    Effect::Select(a, c) => {
+                        assert!(a <= self.t.len() && c <= self.t.len(), "selection {a}..{c} outside 0..{}", self.t.len());
+                        assert!(whole(&self.t, a) && whole(&self.t, c), "selection {a}..{c} splits a surrogate pair");
+                        self.anchor = a;
+                        self.caret = c;
+                    }
                     Effect::Replay(keys) => { self.v.replaying = true; for k in keys { self.key(k); } self.v.replaying = false; }
                     Effect::Save => self.saved = true,
                     Effect::Quit(f) => self.quit = Some(f),
@@ -1592,6 +1684,96 @@ mod tests {
     #[test] fn escape_cancels_pending() {
         let b = run("abc", "d<Esc>x");
         assert_eq!(b.text(), "bc");
+    }
+
+    /// An emoji is two UTF-16 units; every command must treat it as one
+    /// character and never split it (a lone half is saved as U+FFFD).
+    #[test] fn surrogate_pairs_are_one_character() {
+        // "a😀b": the emoji is units 1 and 2.
+        assert_eq!(run("a😀b", "ll").at(), 3, "l steps over the whole pair");
+        assert_eq!(run("a😀b", "$h").at(), 1);
+        assert_eq!(run("😀b", "x").text(), "b");
+        assert_eq!(run("😀a", "$X").text(), "a");
+        assert_eq!(run("a😀b", "$dh").text(), "ab");
+        assert_eq!(run("😀b", "dl").text(), "b");
+        assert_eq!(run("😀b", "sX<Esc>").text(), "Xb");
+        assert_eq!(run("ab", "r😀").text(), "😀b");
+        assert_eq!(run("abc", "2r😀").text(), "😀😀c");
+        assert_eq!(run("😀😀b", "vlr-").text(), "--b");
+        // 😀 and 😁 share their first half, so f/t must match the whole pair.
+        assert_eq!(run("x😀y😁z", "f😁").at(), 4);
+        assert_eq!(run("x😀y😁z", "dt😁").text(), "😁z");
+        assert_eq!(run("x😀y😁z", "cf😁<Esc>").text(), "z", "no stray half typed in Insert mode");
+        let b = run("a😀", "yl$p");
+        assert_eq!(b.text(), "a😀a");
+        let b = run("😀", "ylp");
+        assert_eq!((b.text().as_str(), b.at()), ("😀😀", 2), "cursor on the pasted pair's first half");
+        let b = run("ab😀", "$i<Esc>");
+        assert_eq!(b.at(), 1);
+        // Upper case can be longer (ß -> SS): the cursor follows its character.
+        let b = run("ß😀", "lV~");
+        assert_eq!((b.text().as_str(), b.at()), ("SS😀", 2));
+        assert_eq!(run("ß😀", "lg~~").text(), "SS😀");
+    }
+
+    /// Counts are capped and loops stop when they stop moving, so a mistyped
+    /// count can't hang the editor (a hang or a panic loses unsaved work).
+    #[test] fn huge_counts_finish() {
+        assert_eq!(run("a b c", "999999d999999w").text(), "");
+        assert_eq!(run("a\n\nb\n\nc", "999999}").at(), 6);
+        assert_eq!(run("a\n\nb\n\nc", "G999999{").at(), 0);
+        assert_eq!(run("foo x foo", "999999w").at(), 8);
+        assert_eq!(run("foo x foo", "$999999b").at(), 0);
+        assert_eq!(run("foo x foo", "999999e").at(), 8);
+        let b = run("foo x foo y", "/foo<CR>999999n");
+        assert!(b.at() == 0 || b.at() == 6);
+        let b = run("foo x foo y", "999999*");
+        assert!(b.at() == 0 || b.at() == 6);
+        assert_eq!(run("a foo foo b", "d999999/foo<CR>").text(), "foo foo b");
+        let mut b = Buf::new(&"x".repeat(100_000));
+        b.keys("yy999999p");
+        assert_eq!(b.t.len(), 100_000, "a paste too big to allocate is refused");
+        assert!(b.v.msg.starts_with("E342"), "{}", b.v.msg);
+    }
+
+    /// Random keys on random text, through the checks in `Buf::key`. In the
+    /// editor a panic would end the process, unsaved document and all.
+    /// `N7E_FUZZ_ITERS` and `N7E_FUZZ_SEED` work as in the host's property
+    /// tests (CLAUDE.md §6).
+    #[test] fn fuzz_random_keys() {
+        let iters: usize = std::env::var("N7E_FUZZ_ITERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(5_000);
+        let seed = match std::env::var("N7E_FUZZ_SEED").unwrap_or_default().trim() {
+            "" => 0x7669_6D5F_6675_7A7A,
+            v if v.eq_ignore_ascii_case("random") => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64,
+            v => match v.strip_prefix("0x") { Some(h) => u64::from_str_radix(h, 16), None => v.parse() }.expect("N7E_FUZZ_SEED"),
+        };
+        println!("fuzz_random_keys: N7E_FUZZ_SEED={seed:#x} iterations={iters}");
+        let mut x = seed.max(1);
+        let mut below = move |n: usize| { x ^= x >> 12; x ^= x << 25; x ^= x >> 27; (x.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64) as usize };
+        const TEXT: &[&str] = &["a", "b", " ", "\t", "\n", "\r\n", "\r", "(", ")", "\"", "ß", "é", "😀", "😁"];
+        // Whole keystrokes: a pair is typed as both halves in a row, as WM_CHAR sends it.
+        const KEYS: &[&str] = &[
+            "h", "j", "k", "l", "w", "b", "e", "W", "B", "E", "0", "^", "$", "G", "gg", "f", "t", "F", "T", ";", ",", "%",
+            "{", "}", "+", "-", "n", "N", "*", "#", "i", "a", "I", "A", "o", "O", "x", "X", "s", "S", "D", "C", "Y", "p",
+            "P", "J", "~", "r", "u", ".", "v", "V", "d", "c", "y", ">", "<", "g~", "gu", "gU", "zz", "zt", "iw", "aw",
+            "i(", "a)", "i\"", "2", "3", "😀", "😁", "ß", "\u{1B}", "\u{1B}", "\r", "\u{8}", "\u{4}", "\u{15}", "\u{2}",
+            "\u{12}", "\u{F700}", "\u{F701}", "\u{F703}", "\u{F705}", "/a\r", "?b\r", "/😁\r", ":s/a/b/g\r",
+            ":%s/b/😀/\r", ":2,3d\r", ":$\r", ":.+1y\r", ":set wrap\r", ":w\r", ":q\r", ":bogus\r",
+        ];
+        for case in 0..iters {
+            let doc: String = (0..below(40)).map(|_| TEXT[below(TEXT.len())]).collect();
+            let keys: Vec<&str> = (0..below(30)).map(|_| KEYS[below(KEYS.len())]).collect();
+            let mut b = Buf::new(&doc);
+            b.caret = below(b.t.len() + 1);
+            if !whole(&b.t, b.caret) { b.caret -= 1; }
+            let start = b.caret;
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for k in &keys { for u in k.encode_utf16() { b.key(u); } }
+            }));
+            if run.is_err() {
+                panic!("case {case} (N7E_FUZZ_SEED={seed:#x}): text {doc:?}, caret {start}, keys {keys:?}");
+            }
+        }
     }
 
     #[test] fn status_text() {

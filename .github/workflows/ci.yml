@@ -51,10 +51,12 @@ jobs:
           rustup override set $env:TOOLCHAIN
           rustc --version --verbose
 
+      # One cargo command per step: a pwsh step fails only on its last command.
       - name: Unit and fuzz tests (debug, overflow checks)
-        run: |
-          cargo test --locked --bin n7e_pad
-          cargo test --locked -p n7e_vim
+        run: cargo test --locked --bin n7e_pad
+
+      - name: Vim engine tests and fuzz (debug, overflow checks)
+        run: cargo test --locked -p n7e_vim
 
       - name: End-to-end tests (debug build of the exe)
         run: cargo test --locked --test gui --test monkey

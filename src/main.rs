@@ -739,31 +739,42 @@ fn on_find_msg() {
 
 // ---------------------------------------------------------------- Go To dialog
 
-fn goto_template() -> Vec<u32> {
+/// A dialog item: (style, x, y, cx, cy, id, class atom, text), in dialog
+/// units. Class atoms: 0x80 button, 0x81 edit, 0x82 static.
+type DlgItem<'a> = (u32, u16, u16, u16, u16, u16, u16, &'a str);
+
+/// An in-memory modal dialog template (DLGTEMPLATE plus items) in 9 pt
+/// Segoe UI, for DialogBoxIndirectParamW. As u32s, so it is DWORD-aligned.
+fn dialog_template(title: &str, cx: u16, cy: u16, items: &[DlgItem]) -> Vec<u32> {
     let mut v: Vec<u16> = Vec::new();
     let push32 = |v: &mut Vec<u16>, x: u32| { v.push(x as u16); v.push((x >> 16) as u16); };
     let push_str = |v: &mut Vec<u16>, s: &str| { v.extend(s.encode_utf16()); v.push(0); };
     push32(&mut v, WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_SETFONT | DS_CENTER);
     push32(&mut v, 0);
-    v.extend_from_slice(&[4, 0, 0, 180, 62]); // cdit, x, y, cx, cy
+    v.extend_from_slice(&[items.len() as u16, 0, 0, cx, cy]); // cdit, x, y, cx, cy
     v.extend_from_slice(&[0, 0]); // no menu, default class
-    push_str(&mut v, "Go To Line");
+    push_str(&mut v, title);
     v.push(9);
     push_str(&mut v, "Segoe UI");
-    let item = |v: &mut Vec<u16>, style: u32, x: u16, y: u16, cx: u16, cy: u16, id: u16, class: u16, text: &str| {
-        if v.len() % 2 == 1 { v.push(0); }
-        push32(v, style | WS_CHILD | WS_VISIBLE);
-        push32(v, 0);
+    for &(style, x, y, cx, cy, id, class, text) in items {
+        if v.len() % 2 == 1 { v.push(0); } // each item starts on a DWORD
+        push32(&mut v, style | WS_CHILD | WS_VISIBLE);
+        push32(&mut v, 0);
         v.extend_from_slice(&[x, y, cx, cy, id, 0xFFFF, class]);
-        push_str(v, text);
-        v.push(0);
-    };
-    item(&mut v, 0, 7, 7, 166, 9, 0xFFFF, 0x82, "&Line number:");
-    item(&mut v, WS_BORDER | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, 7, 18, 166, 13, 100, 0x81, "");
-    item(&mut v, WS_TABSTOP | BS_DEFPUSHBUTTON, 69, 40, 50, 14, IDOK as u16, 0x80, "Go To");
-    item(&mut v, WS_TABSTOP, 123, 40, 50, 14, IDCANCEL as u16, 0x80, "Cancel");
+        push_str(&mut v, text);
+        v.push(0); // no creation data
+    }
     if v.len() % 2 == 1 { v.push(0); }
     v.chunks(2).map(|c| c[0] as u32 | (c[1] as u32) << 16).collect()
+}
+
+fn goto_template() -> Vec<u32> {
+    dialog_template("Go To Line", 180, 62, &[
+        (0, 7, 7, 166, 9, 0xFFFF, 0x82, "&Line number:"),
+        (WS_BORDER | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, 7, 18, 166, 13, 100, 0x81, ""),
+        (WS_TABSTOP | BS_DEFPUSHBUTTON, 69, 40, 50, 14, IDOK as u16, 0x80, "Go To"),
+        (WS_TABSTOP, 123, 40, 50, 14, IDCANCEL as u16, 0x80, "Cancel"),
+    ])
 }
 
 unsafe extern "system" fn goto_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> isize {
@@ -861,40 +872,18 @@ fn new_window() {
 const ID_ABOUT_ICON: u16 = 100;
 const ID_ABOUT_PLUGINS: u16 = 101;
 
-/// In-memory dialog template, built like the Go To one. Each item is
-/// (style, x, y, cx, cy, id, class atom, text) in dialog units. `plugins` is
-/// the text from `logic::plugin_list`.
+/// The About box; `plugins` is the text from `logic::plugin_list`.
 fn about_template(plugins: &str) -> Vec<u32> {
-    let mut v: Vec<u16> = Vec::new();
-    let push32 = |v: &mut Vec<u16>, x: u32| { v.push(x as u16); v.push((x >> 16) as u16); };
-    let push_str = |v: &mut Vec<u16>, s: &str| { v.extend(s.encode_utf16()); v.push(0); };
     let text = format!("{} (Rust rewrite)\nVersion {}\n\nA fast, dependency-free plain text editor.", APP_NAME, env!("APP_VERSION"));
     // The "none" text wraps onto two lines; a list has one line per DLL.
     let lines = plugins.lines().count().clamp(2, 40) as u16;
     let ok_y = 58 + 9 * lines + 10;
-    let items: [(u32, u16, u16, u16, u16, u16, u16, &str); 4] = [
+    dialog_template(&format!("About {}", APP_NAME), 222, ok_y + 22, &[
         (SS_ICON, 10, 10, 21, 20, ID_ABOUT_ICON, 0x82, ""),
         (0, 42, 10, 170, 40, 0xFFFF, 0x82, &text),
         (SS_NOPREFIX, 42, 58, 170, 9 * lines, ID_ABOUT_PLUGINS, 0x82, plugins),
         (WS_TABSTOP | BS_DEFPUSHBUTTON, 162, ok_y, 50, 14, IDOK as u16, 0x80, "OK"),
-    ];
-    push32(&mut v, WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_SETFONT | DS_CENTER);
-    push32(&mut v, 0);
-    v.extend_from_slice(&[items.len() as u16, 0, 0, 222, ok_y + 22]); // cdit, x, y, cx, cy
-    v.extend_from_slice(&[0, 0]); // no menu, default class
-    push_str(&mut v, &format!("About {}", APP_NAME));
-    v.push(9);
-    push_str(&mut v, "Segoe UI");
-    for (style, x, y, cx, cy, id, class, text) in items {
-        if v.len() % 2 == 1 { v.push(0); }
-        push32(&mut v, style | WS_CHILD | WS_VISIBLE);
-        push32(&mut v, 0);
-        v.extend_from_slice(&[x, y, cx, cy, id, 0xFFFF, class]);
-        push_str(&mut v, text);
-        v.push(0);
-    }
-    if v.len() % 2 == 1 { v.push(0); }
-    v.chunks(2).map(|c| c[0] as u32 | (c[1] as u32) << 16).collect()
+    ])
 }
 
 unsafe extern "system" fn about_proc(h: HWND, m: u32, w: WPARAM, _l: LPARAM) -> isize {
@@ -1122,7 +1111,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         WM_QUERYENDSESSION => check_save() as isize,
         // Logoff or shutdown ends the process without a WM_CLOSE.
-        WM_ENDSESSION => { if w != 0 { save_settings(); } 0 }
+        WM_ENDSESSION => { if w != 0 { save_settings(); plugins::shutdown(); } 0 }
         WM_CLOSE => {
             if check_save() {
                 save_settings();

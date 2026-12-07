@@ -12,7 +12,7 @@ n7e_plugin_api = { path = "plugin_api" }
 
 # The app, the plugin ABI, and plugins (CLAUDE.md §4). `cargo build` and
 # `cargo test` cover the default members; plugins/testplug is built only by
-# the end-to-end tests (tests/common/plugins.rs).
+# the end-to-end tests (plugin_build_dir in tests/common/mod.rs).
 [workspace]
 members = [".", "plugin_api", "plugins/vim", "plugins/testplug"]
 default-members = [".", "plugin_api", "plugins/vim"]

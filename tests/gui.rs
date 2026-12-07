@@ -769,6 +769,21 @@ fn vim_undo_reverts_whole_commands() {
     }
 }
 
+/// `.` types the insert again through `call_edit`, which keeps n7e pad's own
+/// key handling: the Ctrl+Backspace in it deletes a word again instead of
+/// typing a DEL character.
+#[test]
+fn vim_dot_replays_ctrl_backspace() {
+    let vim = Install::with_vim("vimdot");
+    let pad = vim.launch("", None);
+    pad.wait_visible();
+    pad.type_text("ione two\u{7F}\u{1B}");
+    assert_eq!(pad.text(), "one ");
+    pad.type_text(".");
+    assert_eq!(pad.text(), "oneone  ");
+    pad.close_discarding();
+}
+
 /// A plugin gets typed keys, and only from outside the edit control.
 #[test]
 fn plugin_sees_keystrokes() {
