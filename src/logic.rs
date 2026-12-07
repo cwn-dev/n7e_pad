@@ -212,3 +212,16 @@ pub fn wrap_len(rest: &[u16], fit: usize) -> usize {
     }
     n
 }
+
+/// The plugin list in Help > About, from (file, name if loaded) pairs.
+pub fn plugin_list<'a>(files: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> String {
+    let lines: Vec<String> = files.into_iter().map(|(file, name)| match name {
+        Some(n) => format!("    {} ({})", n, file),
+        None => format!("    {} (not loaded)", file),
+    }).collect();
+    if lines.is_empty() {
+        "Plugins: none. To add one, copy its DLL into the plugins folder next to n7e_pad.exe.".into()
+    } else {
+        format!("Plugins:\n{}", lines.join("\n"))
+    }
+}

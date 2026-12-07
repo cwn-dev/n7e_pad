@@ -27,6 +27,7 @@ A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as
 - Find with wrap-around, Replace (Replace All is a single undo step) and Go To.
 - Zoom, word wrap, font selection and a status bar.
 - Printing and Page Setup.
+- Plugins: DLLs dropped into a `plugins` folder next to the exe. Vim keys come as one (see [Vim keys](#vim-keys) and [Plugins](#plugins)).
 
 <p align="center">
   <img src="docs/screenshots/edit-menu.png" alt="The Edit menu" width="387">
@@ -35,7 +36,7 @@ A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as
 
 ## Install
 
-Download `n7e_pad-<version>-x86_64-windows.exe` (or the `.zip`) from the Releases page and run it. There is no installer. Preferences are stored in `HKCU\Software\n7e_pad`.
+Download `n7e_pad-<version>-x86_64-windows.zip` from the Releases page, unzip it anywhere and run `n7e_pad.exe`. There is no installer. The zip also holds `plugins\vim.dll`, which turns on Vim keys; delete it (or download the bare `n7e_pad-<version>-x86_64-windows.exe` instead) for a plain Notepad. Preferences are stored in `HKCU\Software\n7e_pad`.
 
 ```powershell
 n7e_pad.exe "C:\path\to\file.txt"
@@ -58,6 +59,43 @@ powershell -ExecutionPolicy Bypass -File context-menu.ps1 -Uninstall
 ```
 
 On Windows 11 the entry is under **Show more options** (or Shift+right-click). The new short menu only lists handlers from packaged apps, which a script can't add.
+
+## Vim keys
+
+Vim keys are a plugin, `vim.dll`. They are on when `plugins\vim.dll` sits next to `n7e_pad.exe` and off when it doesn't; **Help > About Notepad** lists the plugins that loaded. A change takes effect the next time the editor starts. With Vim keys on, the editor starts in Normal mode with a block cursor; the status bar shows the mode, any half-typed command, and the `:` or `/` line as you type it. If the status bar is hidden, the command line appears in the title bar instead.
+
+| | Supported |
+|---|---|
+| Modes | Normal, Insert (`i a I A o O`), Visual (`v`), Visual Line (`V`), `Esc` / `Ctrl+[` |
+| Motions | `h j k l`, arrows, `w b e W B E`, `0 ^ $`, `gg G`, `{ }`, `%`, `f F t T ; ,`, `Enter + -`, counts (`3w`) |
+| Operators | `d c y > < g~ gu gU` with any motion or text object, doubled for whole lines (`dd`, `>>`) |
+| Text objects | `iw aw iW aW`, `i" a" i' a'`, `i( a( ib`, `i[ a[`, `i{ a{ iB`, `i< a<` |
+| Edits | `x X s S D C Y r J ~ p P`, `.` repeat, `u` undo |
+| Search | `/ ? n N * #` (plain text, wraps around) |
+| Scrolling | `Ctrl+D Ctrl+U Ctrl+B`, `zz zt zb` |
+| Ex commands | `:w :q :q! :wq :x`, `:N` (go to line), `:s/a/b/g` with `%`, `N,M` or `'<,'>` ranges, `:d`, `:y`, `:set wrap` / `nowrap` |
+
+Limits, mostly set by the Windows edit control underneath:
+
+- Undo is one level deep. `u` undoes the last change (an insert and its typing count as one), and `u` again or `Ctrl+R` redoes it.
+- One unnamed register, separate from the Windows clipboard. `Ctrl+C`, `Ctrl+V`, `Ctrl+X` and `Ctrl+Z` keep their Windows meaning, and every Notepad shortcut (`Ctrl+F`, `Ctrl+S`, …) still works.
+- Search and `:s` match plain text, not regular expressions.
+- No macros, marks, named registers, Replace mode or visual block mode.
+
+## Plugins
+
+At startup n7e pad loads every `*.dll` in the `plugins` folder next to `n7e_pad.exe`, in file-name order. To install a plugin, copy its DLL there; to remove it, delete it. Without a `plugins` folder nothing is loaded and startup is unchanged. A DLL that isn't a usable plugin is skipped without an error message and shows as "not loaded" in **Help > About Notepad**.
+
+Plugins are ordinary native code running inside the editor, with no sandbox, so only install ones you trust. If a plugin crashes, the editor closes with it.
+
+Writing one: a plugin exports a single C function, `n7e_plugin_init`, and talks to the editor through two tables of function pointers, so it can be written in Rust, C, Zig or anything else that builds a DLL. The editor gives the plugin:
+
+- read access to the text, caret, selection, line ending and visible line count;
+- undoable edits, selection, undo, save, close, scrolling and word wrap;
+- the first status-bar part (or the title bar for a prompt) and the caret shape;
+- a way to pass a message on to the edit control, for example to type a key.
+
+The plugin gets the keystrokes and mouse clicks sent to the text area, and a call when a document is opened. The ABI and its rules on versions and memory are documented in [`plugin_api/src/lib.rs`](plugin_api/src/lib.rs); [`plugins/vim`](plugins/vim) is a complete example. Menu items, settings pages and unloading are not part of the API yet.
 
 ## Differences by design
 
@@ -108,7 +146,7 @@ $env:CARGO_TARGET_DIR = "$env:TEMP\n7e_pad-target"   # keeps paths under MAX_PAT
 cargo build --release
 ```
 
-The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`.
+The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`, with the Vim plugin, `vim.dll`, beside it. To use the plugin, make a `plugins` folder next to the exe and copy `vim.dll` into it.
 
 `cargo test` runs the unit tests, randomised property ("fuzz") tests, and end-to-end tests that launch the app and drive it like a user would. The end-to-end tests need a normal desktop session and use their own registry key, so your settings aren't touched. See `CLAUDE.md` §6 for the details and for running longer fuzz campaigns.
 
@@ -117,7 +155,11 @@ The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`.
 | Path | Contents |
 |---|---|
 | `src/main.rs` | Window, menus, accelerators, commands, find/replace, Go To dialog |
+| `src/plugins.rs` | Loads `plugins\*.dll` and implements the editor's side of the plugin API |
 | `src/logic.rs` | Find/replace, word deletion, command-line parsing and other pure text logic |
+| `plugin_api/` | The plugin ABI: C-compatible structs and constants shared by the editor and plugins |
+| `plugins/vim/` | The Vim keys plugin (`vim.dll`): a key-by-key engine with no Win32 calls, its tests, and the adapter to the plugin API |
+| `plugins/testplug/` | A plugin used only by the end-to-end tests |
 | `src/text.rs` | File I/O, encoding detection and conversion |
 | `src/filedlg.rs` | Open and Save As dialogs with the Encoding box (COM, loaded on first use) |
 | `src/tests/`, `tests/` | Unit and fuzz tests; end-to-end and monkey tests of the built app |

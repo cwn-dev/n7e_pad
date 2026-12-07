@@ -14,6 +14,7 @@ mod logic;
 mod print;
 mod settings;
 mod text;
+mod plugins;
 #[cfg(test)]
 mod tests;
 
@@ -81,6 +82,24 @@ pub struct App {
     caret_hook: isize,
     dev_mode: HANDLE,
     dev_names: HANDLE,
+    /// Nesting of calls into the stock edit control's window procedure.
+    edit_depth: u32,
+    /// Loaded plugins, in load order (plugins.rs).
+    plugins: Vec<&'static n7e_plugin_api::PluginApi>,
+    /// Every DLL found in the plugins folder, loaded or not (for About).
+    plugin_files: Vec<plugins::PluginFile>,
+    /// A plugin callback is running; don't call plugins again.
+    in_plugin: bool,
+    /// The edit buffer while a plugin has it borrowed (`HostApi::text`).
+    text_lock: HANDLE,
+    text_ptr: *const u16,
+    text_len: usize,
+    /// What plugins last put in status-bar part 0.
+    plugin_status: String,
+    /// The title bar is showing a plugin's prompt (status bar hidden).
+    status_title: bool,
+    /// A plugin asked for a block caret.
+    caret_block: bool,
 }
 
 struct Global(UnsafeCell<Option<App>>);
@@ -202,19 +221,85 @@ fn set_zoom(pct: u32) {
 
 // ---------------------------------------------------------------- edit control
 
+/// Hand a message to the stock edit control, counting the nesting so that
+/// messages the control sends itself meanwhile are not taken for keystrokes.
+unsafe fn edit_call(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let a = app();
+    a.edit_depth += 1;
+    let r = CallWindowProcW(a.edit_proc, h, m, w, l);
+    app().edit_depth -= 1;
+    r
+}
+
 unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let a = app();
+    // The control undoes typing by sending itself WM_CHAR backspaces, so only
+    // messages from outside the control go to plugins.
+    if a.edit_depth == 0 && !a.plugins.is_empty() {
+        if let Some(r) = plugins::dispatch(m, w, l) { return r; }
+    }
     match m {
         // Ctrl+Backspace arrives as WM_CHAR 0x7F; delete the previous word instead of inserting a box.
         WM_CHAR if w == 0x7F => { delete_prev_word(); return 0; }
         WM_MOUSEWHEEL if GetKeyState(VK_CONTROL) < 0 => {
-            let r = CallWindowProcW(a.edit_proc, h, m, w, l);
+            let r = edit_call(h, m, w, l);
             update_status(true);
+            if app().caret_block { apply_caret(); }
+            return r;
+        }
+        // The control recreates its caret on these; put a plugin's block caret back.
+        WM_SETFOCUS | WM_SETFONT | EM_SETZOOM if a.caret_block => {
+            let r = edit_call(h, m, w, l);
+            apply_caret();
             return r;
         }
         _ => {}
     }
-    CallWindowProcW(a.edit_proc, h, m, w, l)
+    edit_call(h, m, w, l)
+}
+
+fn eol_str() -> &'static [u16] {
+    match app().eol { EC_ENDOFLINE_LF => &[10], EC_ENDOFLINE_CR => &[13], _ => &[13, 10] }
+}
+
+/// Character cell (width, height) at the current font and zoom.
+fn cell_size() -> (i32, i32) {
+    let a = app();
+    unsafe {
+        let dc = GetDC(a.edit);
+        let old = SelectObject(dc, a.font);
+        let mut tm: TEXTMETRICW = core::mem::zeroed();
+        GetTextMetricsW(dc, &mut tm);
+        SelectObject(dc, old);
+        ReleaseDC(a.edit, dc);
+        let z = zoom_percent() as i32;
+        ((tm.tmAveCharWidth * z / 100).max(2), (tm.tmHeight * z / 100).max(4))
+    }
+}
+
+/// The caret shape plugins asked for: a block one cell wide, or the usual thin one.
+fn apply_caret() {
+    let a = app();
+    unsafe {
+        if a.edit == 0 || GetFocus() != a.edit { return; }
+        let cell = cell_size();
+        let w = if a.caret_block { cell.0 } else {
+            let mut cw: u32 = 1;
+            SystemParametersInfoW(SPI_GETCARETWIDTH, 0, (&mut cw as *mut u32).cast(), 0);
+            cw.max(1) as i32
+        };
+        CreateCaret(a.edit, 0, w, cell.1);
+        // Put it where the control's own caret was.
+        let caret = send(a.edit, EM_GETCARETINDEX, 0, 0) as usize;
+        let p = send(a.edit, EM_POSFROMCHAR, caret, 0);
+        if p != -1 {
+            SetCaretPos(loword(p as usize) as i16 as i32, hiword(p as usize) as i16 as i32);
+        } else {
+            let (s, e) = get_sel();
+            if caret == s { send(a.edit, EM_SETSEL, e, s as isize); } else { send(a.edit, EM_SETSEL, s, e as isize); }
+        }
+        ShowCaret(a.edit);
+    }
 }
 
 fn delete_prev_word() {
@@ -343,6 +428,7 @@ fn update_status(force: bool) {
         }
         if force || zoom != a.last_status.2 { set_part(2, &format!(" {}%", zoom)); }
         if force {
+            if !a.plugins.is_empty() { set_part(0, &format!(" {}", a.plugin_status)); }
             set_part(3, match a.eol { EC_ENDOFLINE_LF => " Unix (LF)", EC_ENDOFLINE_CR => " Macintosh (CR)", _ => " Windows (CRLF)" });
             set_part(4, &format!(" {}", a.encoding.label()));
         }
@@ -388,6 +474,7 @@ fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>) -> bool {
     a.path = path;
     update_title();
     update_status(true);
+    plugins::document_loaded();
     true
 }
 
@@ -652,31 +739,42 @@ fn on_find_msg() {
 
 // ---------------------------------------------------------------- Go To dialog
 
-fn goto_template() -> Vec<u32> {
+/// A dialog item: (style, x, y, cx, cy, id, class atom, text), in dialog
+/// units. Class atoms: 0x80 button, 0x81 edit, 0x82 static.
+type DlgItem<'a> = (u32, u16, u16, u16, u16, u16, u16, &'a str);
+
+/// An in-memory modal dialog template (DLGTEMPLATE plus items) in 9 pt
+/// Segoe UI, for DialogBoxIndirectParamW. As u32s, so it is DWORD-aligned.
+fn dialog_template(title: &str, cx: u16, cy: u16, items: &[DlgItem]) -> Vec<u32> {
     let mut v: Vec<u16> = Vec::new();
     let push32 = |v: &mut Vec<u16>, x: u32| { v.push(x as u16); v.push((x >> 16) as u16); };
     let push_str = |v: &mut Vec<u16>, s: &str| { v.extend(s.encode_utf16()); v.push(0); };
     push32(&mut v, WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_SETFONT | DS_CENTER);
     push32(&mut v, 0);
-    v.extend_from_slice(&[4, 0, 0, 180, 62]); // cdit, x, y, cx, cy
+    v.extend_from_slice(&[items.len() as u16, 0, 0, cx, cy]); // cdit, x, y, cx, cy
     v.extend_from_slice(&[0, 0]); // no menu, default class
-    push_str(&mut v, "Go To Line");
+    push_str(&mut v, title);
     v.push(9);
     push_str(&mut v, "Segoe UI");
-    let item = |v: &mut Vec<u16>, style: u32, x: u16, y: u16, cx: u16, cy: u16, id: u16, class: u16, text: &str| {
-        if v.len() % 2 == 1 { v.push(0); }
-        push32(v, style | WS_CHILD | WS_VISIBLE);
-        push32(v, 0);
+    for &(style, x, y, cx, cy, id, class, text) in items {
+        if v.len() % 2 == 1 { v.push(0); } // each item starts on a DWORD
+        push32(&mut v, style | WS_CHILD | WS_VISIBLE);
+        push32(&mut v, 0);
         v.extend_from_slice(&[x, y, cx, cy, id, 0xFFFF, class]);
-        push_str(v, text);
-        v.push(0);
-    };
-    item(&mut v, 0, 7, 7, 166, 9, 0xFFFF, 0x82, "&Line number:");
-    item(&mut v, WS_BORDER | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, 7, 18, 166, 13, 100, 0x81, "");
-    item(&mut v, WS_TABSTOP | BS_DEFPUSHBUTTON, 69, 40, 50, 14, IDOK as u16, 0x80, "Go To");
-    item(&mut v, WS_TABSTOP, 123, 40, 50, 14, IDCANCEL as u16, 0x80, "Cancel");
+        push_str(&mut v, text);
+        v.push(0); // no creation data
+    }
     if v.len() % 2 == 1 { v.push(0); }
     v.chunks(2).map(|c| c[0] as u32 | (c[1] as u32) << 16).collect()
+}
+
+fn goto_template() -> Vec<u32> {
+    dialog_template("Go To Line", 180, 62, &[
+        (0, 7, 7, 166, 9, 0xFFFF, 0x82, "&Line number:"),
+        (WS_BORDER | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, 7, 18, 166, 13, 100, 0x81, ""),
+        (WS_TABSTOP | BS_DEFPUSHBUTTON, 69, 40, 50, 14, IDOK as u16, 0x80, "Go To"),
+        (WS_TABSTOP, 123, 40, 50, 14, IDCANCEL as u16, 0x80, "Cancel"),
+    ])
 }
 
 unsafe extern "system" fn goto_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> isize {
@@ -771,9 +869,42 @@ fn new_window() {
     if let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).spawn(); }
 }
 
+const ID_ABOUT_ICON: u16 = 100;
+const ID_ABOUT_PLUGINS: u16 = 101;
+
+/// The About box; `plugins` is the text from `logic::plugin_list`.
+fn about_template(plugins: &str) -> Vec<u32> {
+    let text = format!("{} (Rust rewrite)\nVersion {}\n\nA fast, dependency-free plain text editor.", APP_NAME, env!("APP_VERSION"));
+    // The "none" text wraps onto two lines; a list has one line per DLL.
+    let lines = plugins.lines().count().clamp(2, 40) as u16;
+    let ok_y = 58 + 9 * lines + 10;
+    dialog_template(&format!("About {}", APP_NAME), 222, ok_y + 22, &[
+        (SS_ICON, 10, 10, 21, 20, ID_ABOUT_ICON, 0x82, ""),
+        (0, 42, 10, 170, 40, 0xFFFF, 0x82, &text),
+        (SS_NOPREFIX, 42, 58, 170, 9 * lines, ID_ABOUT_PLUGINS, 0x82, plugins),
+        (WS_TABSTOP | BS_DEFPUSHBUTTON, 162, ok_y, 50, 14, IDOK as u16, 0x80, "OK"),
+    ])
+}
+
+unsafe extern "system" fn about_proc(h: HWND, m: u32, w: WPARAM, _l: LPARAM) -> isize {
+    match m {
+        WM_INITDIALOG => {
+            send(GetDlgItem(h, ID_ABOUT_ICON as i32), STM_SETICON, LoadIconW(app().hinst, 1 as *const u16) as usize, 0);
+            1
+        }
+        WM_COMMAND => match loword(w) as i32 {
+            IDOK | IDCANCEL => { EndDialog(h, 0); 1 }
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
 fn about() {
-    msgbox(app().hwnd, &format!("{} (Rust rewrite)\nVersion {}\n\nA fast, dependency-free plain text editor.", APP_NAME, env!("APP_VERSION")),
-           MB_OK | MB_ICONINFORMATION);
+    let a = app();
+    let list = logic::plugin_list(a.plugin_files.iter().map(|f| (f.file.as_str(), f.name.as_deref())));
+    let t = about_template(&list);
+    unsafe { DialogBoxIndirectParamW(a.hinst, t.as_ptr().cast(), a.hwnd, about_proc, 0) };
 }
 
 fn init_menu() {
@@ -980,7 +1111,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         WM_QUERYENDSESSION => check_save() as isize,
         // Logoff or shutdown ends the process without a WM_CLOSE.
-        WM_ENDSESSION => { if w != 0 { save_settings(); } 0 }
+        WM_ENDSESSION => { if w != 0 { save_settings(); plugins::shutdown(); } 0 }
         WM_CLOSE => {
             if check_save() {
                 save_settings();
@@ -989,6 +1120,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             0
         }
         WM_DESTROY => {
+            plugins::shutdown();
             if a.caret_hook != 0 { UnhookWinEvent(a.caret_hook); a.caret_hook = 0; }
             PostQuitMessage(0);
             0
@@ -1031,6 +1163,9 @@ fn main() {
             fr_msg: 0, fr: core::mem::zeroed(), find_buf: [0; 256], repl_buf: [0; 256], font: 0,
             s: settings::load(), path: Vec::new(), encoding: Encoding::Utf8, eol: EC_ENDOFLINE_CRLF,
             title_dirty: false, last_status: (-1, -1, 0), edit_proc: 0, caret_hook: 0, dev_mode: 0, dev_names: 0,
+            edit_depth: 0, plugins: Vec::new(), plugin_files: Vec::new(), in_plugin: false,
+            text_lock: 0, text_ptr: null(), text_len: 0, plugin_status: String::new(), status_title: false,
+            caret_block: false,
         });
         let a = app();
 
@@ -1069,6 +1204,7 @@ fn main() {
         }
         a.edit = create_edit();
         apply_font();
+        plugins::load();
         a.fr_msg = RegisterWindowMessageW(wz!("commdlg_FindReplace"));
 
         let (print_mode, file) = parse_cmdline();

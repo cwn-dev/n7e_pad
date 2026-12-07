@@ -681,3 +681,151 @@ fn junk_settings_are_survivable() {
     pad.close_discarding();
     reg_delete(&key);
 }
+
+// ---------------------------------------------------------------- plugins and vim keys
+
+const ID_ABOUT_PLUGINS: i32 = 101;
+
+/// Open Help > About, return the plugin list it shows, and close it.
+fn about_plugins(pad: &Pad) -> String {
+    pad.command_async(IDM_ABOUT);
+    let dlg = pad.dialog("About Notepad");
+    let list = get_text(dlg_item(dlg, ID_ABOUT_PLUGINS));
+    pad.press(dlg, IDOK);
+    wait_for("about closed", || pad.find_dialog("About Notepad").is_none().then_some(()));
+    list
+}
+
+#[test]
+fn vim_keys_come_from_the_plugin() {
+    // No plugins folder: plain typing, even with the old VimMode setting on.
+    let key = new_key();
+    reg_set_dword(&key, "VimMode", 1);
+    let plain = Install::new("noplug", &[]);
+    let pad = plain.launch("", Some(&key));
+    pad.wait_visible();
+    pad.type_text("dd");
+    assert_eq!(pad.text(), "dd", "plain typing without vim.dll");
+    assert!(about_plugins(&pad).starts_with("Plugins: none."));
+    pad.close_discarding();
+
+    // With plugins\vim.dll: Normal mode, so "x" deletes instead of typing.
+    let vim = Install::with_vim("vimplug");
+    let pad = vim.launch("", Some(&key));
+    pad.wait_visible();
+    pad.type_text("ihi\u{1B}");
+    assert_eq!(pad.text(), "hi");
+    pad.type_text("x");
+    assert_eq!(pad.text(), "h");
+    pad.type_text("Aend\u{1B}");
+    assert_eq!(pad.text(), "hend");
+    assert_eq!(about_plugins(&pad), "Plugins:\n    Vim keys (vim.dll)");
+    pad.close_discarding();
+    reg_delete(&key);
+}
+
+#[test]
+fn vim_commands_edit_and_save() {
+    let vim = Install::with_vim("vim");
+    let d = TempDir::new("vimfiles");
+    let p = d.file("v.txt", b"one two three\r\nsecond line\r\nthird\r\n");
+    let mut pad = vim.launch(&format!("\"{}\"", p.display()), None);
+    pad.wait_visible();
+    pad.type_text("wdw");
+    assert_eq!(pad.text(), "one three\r\nsecond line\r\nthird\r\n");
+    pad.type_text("jddp");
+    assert_eq!(pad.text(), "one three\r\nthird\r\nsecond line\r\n");
+    pad.type_text("ggotop\u{1B}");
+    assert_eq!(pad.text(), "one three\r\ntop\r\nthird\r\nsecond line\r\n", "new lines use the file's CRLF");
+    pad.type_text("u");
+    assert_eq!(pad.text(), "one three\r\nthird\r\nsecond line\r\n", "u undoes");
+    pad.type_text(":%s/e/E/g\r");
+    assert_eq!(pad.text(), "onE thrEE\r\nthird\r\nsEcond linE\r\n");
+    pad.type_text(":w\r");
+    assert!(!pad.has_message_box());
+    assert_eq!(std::fs::read(&p).unwrap(), b"onE thrEE\r\nthird\r\nsEcond linE\r\n");
+    assert!(!pad.modified());
+    pad.type_text("x:q!\r");
+    assert_eq!(pad.wait_exit(), 0, ":q! closes without asking");
+}
+
+/// The edit control has one level of undo and undoes typing by sending itself
+/// backspaces; Vim must not swallow those, and an insert command plus what was
+/// typed should come back out as one step.
+#[test]
+fn vim_undo_reverts_whole_commands() {
+    let vim = Install::with_vim("vimundo");
+    let d = TempDir::new("vimundofiles");
+    let start = "one two\r\nthree\r\n";
+    for keys in ["itop\u{1B}", "Atop\u{1B}", "cwnew\u{1B}", "ccnew\u{1B}", "otop\u{1B}", "jOtop\u{1B}", "x", "dd", "jdd", "itop\u{1B}0"] {
+        let p = d.file("u.txt", start.as_bytes());
+        let pad = vim.launch(&format!("\"{}\"", p.display()), None);
+        pad.wait_visible();
+        pad.type_text(keys);
+        assert_ne!(pad.text(), start, "{keys:?} changed nothing");
+        pad.type_text("u");
+        assert_eq!(pad.text(), start, "u after {keys:?}");
+        pad.close_discarding();
+    }
+}
+
+/// `.` types the insert again through `call_edit`, which keeps n7e pad's own
+/// key handling: the Ctrl+Backspace in it deletes a word again instead of
+/// typing a DEL character.
+#[test]
+fn vim_dot_replays_ctrl_backspace() {
+    let vim = Install::with_vim("vimdot");
+    let pad = vim.launch("", None);
+    pad.wait_visible();
+    pad.type_text("ione two\u{7F}\u{1B}");
+    assert_eq!(pad.text(), "one ");
+    pad.type_text(".");
+    assert_eq!(pad.text(), "oneone  ");
+    pad.close_discarding();
+}
+
+/// A plugin gets typed keys, and only from outside the edit control.
+#[test]
+fn plugin_sees_keystrokes() {
+    let inst = Install::new("testplug", &[("testplug.dll", std::fs::read(plugin_dll("testplug")).unwrap())]);
+    let pad = inst.launch("", None);
+    pad.wait_visible();
+    pad.type_text("a!b");
+    assert_eq!(pad.text(), "a?b");
+    // Undo works as usual (the control's own backspaces bypass plugins).
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "");
+    assert_eq!(about_plugins(&pad), "Plugins:\n    Test plugin (testplug.dll)");
+    pad.close_discarding();
+}
+
+/// Files in plugins\ that aren't usable plugins are skipped quietly.
+#[test]
+fn bad_plugins_are_skipped() {
+    let testplug = std::fs::read(plugin_dll("testplug")).unwrap();
+    let no_export = std::fs::read(r"C:\Windows\System32\version.dll").unwrap();
+    let inst = Install::new("badplug", &[
+        ("empty.dll", Vec::new()),
+        ("text.dll", b"not a DLL at all".to_vec()),
+        ("noexport.dll", no_export),
+        ("plugin.dll", testplug),
+    ]);
+    std::fs::create_dir_all(inst.dir.0.join("plugins").join("folder.dll")).unwrap();
+    for mode in ["refuse", "old", "short"] {
+        let pad = inst.launch_env("", None, &[("N7E_TESTPLUG", mode)]);
+        pad.wait_visible();
+        assert!(!pad.has_message_box(), "{mode}: no error box");
+        pad.type_text("a!");
+        assert_eq!(pad.text(), "a!", "{mode}: plugin not active");
+        assert_eq!(about_plugins(&pad),
+                   "Plugins:\n    empty.dll (not loaded)\n    noexport.dll (not loaded)\n    plugin.dll (not loaded)\n    text.dll (not loaded)",
+                   "{mode}");
+        pad.close_discarding();
+    }
+    // The same folder with a well-behaved plugin.dll: only that one loads.
+    let pad = inst.launch_env("", None, &[("N7E_TESTPLUG", "ok")]);
+    pad.wait_visible();
+    pad.type_text("a!");
+    assert_eq!(pad.text(), "a?");
+    pad.close_discarding();
+}

@@ -39,23 +39,44 @@ const CHARS: &[char] = &['a', 'Z', ' ', '\t', '\r', '\u{7F}', '\u{8}', 'é', 'Σ
 const COMMANDS: &[u16] = &[IDM_UNDO, IDM_SELECTALL, IDM_DELETE, IDM_TIMEDATE, IDM_WRAP, IDM_STATUSBAR,
                            IDM_ZOOMIN, IDM_ZOOMOUT, IDM_ZOOMRESET];
 
+/// Vim commands, motions and operators, plus Esc and Enter. No ':' so the
+/// monkey can't type ":q" and close the window.
+const VIM_CHARS: &[char] = &['h', 'j', 'k', 'l', 'w', 'b', 'e', 'W', 'B', 'E', '0', '^', '$', 'x', 'X', 'd', 'c', 'y',
+                             'p', 'P', 'J', 'u', 'o', 'O', 'i', 'a', 'A', 'I', '~', 'r', 'v', 'V', '.', '/', '?', 'n',
+                             'N', '*', '#', '%', 'f', 't', ';', ',', 'g', 'G', '{', '}', '<', '>', 's', 'S', 'D', 'C',
+                             '2', '3', '(', '"', '\u{1B}', '\u{1B}', '\r', '\u{12}', '\u{4}', '\u{15}'];
+
 #[test]
-fn monkey() {
+fn monkey() { run(false); }
+
+/// The same, with plugins\vim.dll loaded: the engine must never panic (that aborts the
+/// process) and the editor must stay consistent with what is saved.
+#[test]
+fn monkey_vim() { run(true); }
+
+fn run(vim: bool) {
     let steps: usize = std::env::var("N7E_MONKEY_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);
     let seed = seed();
-    println!("monkey: N7E_FUZZ_SEED={seed:#x} N7E_MONKEY_STEPS={steps}");
+    println!("monkey: N7E_FUZZ_SEED={seed:#x} N7E_MONKEY_STEPS={steps} vim={vim}");
     let mut r = Rng(seed);
 
-    let d = TempDir::new("monkey");
-    let p = d.file("monkey.txt", "start\nline two\r\nthree\n".as_bytes());
-    let mut pad = Pad::open(&p);
+    let d = TempDir::new(if vim { "monkey_vim" } else { "monkey" });
+    let p = d.file("monkey.txt", "start\nline two\r\nthree (a [b] \"c\")\n".as_bytes());
+    let key = new_key();
+    // With Vim keys, run a copy of the exe that has plugins\vim.dll beside it.
+    let install = if vim { Some(Install::with_vim("monkey_vim_exe")) } else { None };
+    let args = format!("\"{}\"", p.display());
+    let mut pad = match &install {
+        Some(i) => i.launch(&args, Some(&key)),
+        None => Pad::launch_with_key(&args, Some(&key)),
+    };
     pad.wait_visible();
 
     for step in 0..steps {
         let e = pad.edit();
         match r.below(10) {
             0..=4 => {
-                let c = CHARS[r.below(CHARS.len())];
+                let c = if vim && r.below(3) != 0 { VIM_CHARS[r.below(VIM_CHARS.len())] } else { CHARS[r.below(CHARS.len())] };
                 let mut buf = [0u16; 2];
                 for u in c.encode_utf16(&mut buf) { send(e, WM_CHAR, *u as usize, 1); }
             }
@@ -92,4 +113,5 @@ fn monkey() {
     let saved = String::from_utf8(std::fs::read(&p).unwrap()).expect("saved as UTF-8");
     assert!(saved == on_screen, "saved file differs from the editor (seed {seed:#x})");
     pad.close_discarding();
+    reg_delete(&key);
 }

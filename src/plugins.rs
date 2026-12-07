@@ -1,0 +1,280 @@
+//! Plugin DLLs: loading, message dispatch, and the host side of the plugin
+//! API (`n7e_plugin_api`, in `plugin_api/`).
+//!
+//! At startup every `plugins\*.dll` next to the exe is loaded by full path, in
+//! file-name order. A DLL without the `n7e_plugin_init` export, or one that
+//! refuses the host or reports a different API version, is unloaded again and
+//! listed in Help > About as "not loaded"; no error is shown.
+//!
+//! Plugins see edit-control messages from outside the control (`edit_depth ==
+//! 0`) and are never re-entered: while one of their callbacks runs, messages
+//! go straight to the control.
+
+use super::*;
+use core::ffi::c_void;
+use n7e_plugin_api::*;
+
+/// A DLL found in the plugins folder; `name` is None if it didn't load.
+pub struct PluginFile {
+    pub file: String,
+    pub name: Option<String>,
+}
+
+static HOST: HostApi = HostApi {
+    size: core::mem::size_of::<HostApi>() as u32,
+    version: API_VERSION,
+    ctx: null_mut(),
+    text: h_text,
+    caret: h_caret,
+    selection: h_selection,
+    line_ending: h_line_ending,
+    visible_lines: h_visible_lines,
+    replace: h_replace,
+    set_selection: h_set_selection,
+    undo: h_undo,
+    save: h_save,
+    close: h_close,
+    scroll: h_scroll,
+    set_wrap: h_set_wrap,
+    set_status: h_set_status,
+    set_caret: h_set_caret,
+    call_edit: h_call_edit,
+};
+
+/// Load `<exe dir>\plugins\*.dll`. With no plugins folder this costs one
+/// failed directory lookup.
+pub fn load() {
+    let mut buf = [0u16; 32768];
+    let n = unsafe { GetModuleFileNameW(0, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let Some(slash) = buf[..n].iter().rposition(|&c| c == b'\\' as u16) else { return };
+    let mut dir = buf[..=slash].to_vec();
+    dir.extend("plugins\\".encode_utf16());
+    let mut pattern = dir.clone();
+    pattern.extend("*.dll".encode_utf16());
+    pattern.push(0);
+
+    let mut names: Vec<Vec<u16>> = Vec::new();
+    unsafe {
+        let mut fd: WIN32_FIND_DATAW = core::mem::zeroed();
+        let h = FindFirstFileW(pattern.as_ptr(), &mut fd);
+        if h == INVALID_HANDLE_VALUE { return; }
+        loop {
+            // "*.dll" also matches "x.dllfoo" through 8.3 names; keep real .dll files only.
+            let name = logic::until_nul(&fd.cFileName);
+            let is_dll = name.len() > 4 && lower(&name[name.len() - 4..]).eq(".dll".encode_utf16());
+            if fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 && is_dll { names.push(name.to_vec()); }
+            if FindNextFileW(h, &mut fd) == 0 { break; }
+        }
+        FindClose(h);
+    }
+    // Load order is file-name order (ASCII case ignored), whatever the file system returns.
+    names.sort_by(|a, b| lower(a).cmp(lower(b)));
+
+    // A file that isn't a valid DLL must fail quietly, not with a system error box.
+    let mut old_mode = 0;
+    unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &mut old_mode) };
+    for name in names {
+        let mut path = dir.clone();
+        path.extend_from_slice(&name);
+        path.push(0);
+        let loaded = unsafe { load_one(&path) };
+        app().plugin_files.push(PluginFile { file: String::from_utf16_lossy(&name), name: loaded });
+    }
+    unsafe { SetThreadErrorMode(old_mode, null_mut()) };
+}
+
+/// ASCII-lowercased UTF-16, without pulling in Unicode case tables.
+fn lower(s: &[u16]) -> impl Iterator<Item = u16> + '_ {
+    s.iter().map(|&c| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c })
+}
+
+/// Load one DLL by full path and initialise it. Returns its name if it loaded.
+unsafe fn load_one(path: &[u16]) -> Option<String> {
+    // Full path plus these flags: the DLL's own dependencies come from its
+    // folder or System32, never from the working directory or PATH.
+    let m = LoadLibraryExW(path.as_ptr(), 0, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if m == 0 { return None; }
+    let f = GetProcAddress(m, INIT_SYMBOL.as_ptr());
+    let api = if f == 0 { None } else {
+        let init: InitFn = core::mem::transmute(f);
+        let p = guarded(|| init(&HOST, API_VERSION));
+        // Check size and version before reading anything else.
+        (!p.is_null() && (*p).version == API_VERSION && (*p).size as usize >= core::mem::size_of::<PluginApi>())
+            .then(|| &*p)
+    };
+    match api {
+        Some(api) => {
+            let name = String::from_utf8_lossy(api.name.as_slice()).into_owned();
+            app().plugins.push(api);
+            Some(name)
+        }
+        None => { FreeLibrary(m); None }
+    }
+}
+
+/// Run a plugin callback: no re-entry while it runs, and no text left locked after.
+fn guarded<R>(f: impl FnOnce() -> R) -> R {
+    app().in_plugin = true;
+    let r = f();
+    app().in_plugin = false;
+    unlock_text();
+    r
+}
+
+/// Call `f` for each plugin in load order until one returns Some, unless a
+/// plugin callback is already running (then nobody is called: no re-entry).
+fn each<R>(mut f: impl FnMut(&'static PluginApi) -> Option<R>) -> Option<R> {
+    if app().in_plugin { return None; }
+    for i in 0..app().plugins.len() {
+        let p = app().plugins[i];
+        if let Some(r) = guarded(|| f(p)) { return Some(r); }
+    }
+    None
+}
+
+/// Offer an edit-control message to each plugin in turn. Some(result) if one
+/// handled it.
+pub fn dispatch(m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+    each(|p| { let mut r = 0; (p.on_message)(m, w, l, &mut r).then_some(r) })
+}
+
+pub fn document_loaded() {
+    each(|p| { (p.on_document_loaded)(); None::<()> });
+}
+
+/// Tell the plugins the editor is closing (`WM_DESTROY`, or `WM_ENDSESSION`
+/// at logoff). Once only: they hear nothing more after it.
+pub fn shutdown() {
+    each(|p| { (p.shutdown)(); None::<()> });
+    if !app().in_plugin { app().plugins.clear(); }
+}
+
+// ---------------------------------------------------------------- host services
+
+/// `HostApi::text` locks the edit control's buffer; this releases it. Called
+/// before anything that changes the text, and when a callback returns.
+fn unlock_text() {
+    let a = app();
+    if a.text_lock != 0 {
+        unsafe { LocalUnlock(a.text_lock) };
+        a.text_lock = 0;
+    }
+}
+
+extern "C" fn h_text(_: *mut c_void) -> Utf16 {
+    let a = app();
+    unsafe {
+        if a.text_lock == 0 {
+            let h = send(a.edit, EM_GETHANDLE, 0, 0);
+            let p = LocalLock(h);
+            if p.is_null() { return Utf16::EMPTY; }
+            a.text_lock = h;
+            a.text_ptr = p;
+            a.text_len = GetWindowTextLengthW(a.edit).max(0) as usize;
+        }
+        Utf16 { ptr: a.text_ptr, len: a.text_len }
+    }
+}
+
+extern "C" fn h_caret(_: *mut c_void) -> usize { unsafe { send(app().edit, EM_GETCARETINDEX, 0, 0) as usize } }
+
+extern "C" fn h_selection(_: *mut c_void, s: *mut usize, e: *mut usize) {
+    let (a, b) = get_sel();
+    unsafe {
+        if !s.is_null() { *s = a; }
+        if !e.is_null() { *e = b; }
+    }
+}
+
+extern "C" fn h_line_ending(_: *mut c_void) -> Utf16 { Utf16::new(eol_str()) }
+
+extern "C" fn h_visible_lines(_: *mut c_void) -> usize {
+    let a = app();
+    let mut rc = RECT::default();
+    unsafe { GetClientRect(a.edit, &mut rc) };
+    (rc.bottom / cell_size().1.max(1)).max(1) as usize
+}
+
+extern "C" fn h_replace(_: *mut c_void, s: usize, e: usize, t: Utf16) {
+    // Copy first, as the new text may point into the buffer being replaced,
+    // with room for replace_sel's NUL, and without aborting if memory is short.
+    let src = unsafe { t.as_slice() };
+    let mut v = Vec::new();
+    if v.try_reserve_exact(src.len() + 1).is_err() { return out_of_memory(); }
+    v.extend_from_slice(src);
+    unlock_text();
+    unsafe { send(app().edit, EM_SETSEL, s, e as isize) };
+    replace_sel(v);
+}
+
+extern "C" fn h_set_selection(_: *mut c_void, anchor: usize, caret: usize) { set_sel(anchor, caret) }
+
+extern "C" fn h_undo(_: *mut c_void) {
+    unlock_text();
+    unsafe { send(app().edit, WM_UNDO, 0, 0) };
+}
+
+extern "C" fn h_save(_: *mut c_void) -> bool {
+    unlock_text();
+    save(false)
+}
+
+extern "C" fn h_close(_: *mut c_void, discard: bool) {
+    let a = app();
+    unsafe {
+        if discard { send(a.edit, EM_SETMODIFY, 0, 0); }
+        PostMessageW(a.hwnd, WM_CLOSE, 0, 0);
+    }
+}
+
+extern "C" fn h_scroll(_: *mut c_void, kind: u32, lines: isize) {
+    let a = app();
+    unsafe {
+        let caret = send(a.edit, EM_GETCARETINDEX, 0, 0) as usize;
+        let line = send(a.edit, EM_LINEFROMCHAR, caret, 0);
+        let first = send(a.edit, EM_GETFIRSTVISIBLELINE, 0, 0);
+        let page = h_visible_lines(null_mut()) as isize;
+        let delta = match kind {
+            SCROLL_LINES => lines,
+            SCROLL_CENTER => line - first - page / 2,
+            SCROLL_TOP => line - first,
+            SCROLL_BOTTOM => line - first - (page - 1),
+            _ => return,
+        };
+        send(a.edit, EM_LINESCROLL, 0, delta);
+        send(a.edit, EM_SCROLLCARET, 0, 0);
+    }
+}
+
+extern "C" fn h_set_wrap(_: *mut c_void, on: bool) {
+    unlock_text();
+    if app().s.wrap != on { toggle_wrap(); }
+}
+
+extern "C" fn h_set_status(_: *mut c_void, t: Utf16, flags: u32) {
+    let text = String::from_utf16_lossy(unsafe { t.as_slice() });
+    let prompt = flags & STATUS_PROMPT != 0;
+    let a = app();
+    if a.status != 0 && a.s.status_bar {
+        set_part(0, &format!(" {}", text));
+    } else if prompt {
+        // No status bar to type into: borrow the title bar.
+        let w = wide(&text);
+        unsafe { SetWindowTextW(a.hwnd, w.as_ptr()) };
+        a.status_title = true;
+    }
+    a.plugin_status = text;
+    if a.status_title && !prompt { a.status_title = false; update_title(); }
+}
+
+extern "C" fn h_set_caret(_: *mut c_void, shape: u32) {
+    app().caret_block = shape == CARET_BLOCK;
+    apply_caret();
+}
+
+extern "C" fn h_call_edit(_: *mut c_void, m: u32, w: usize, l: isize) -> isize {
+    unlock_text();
+    // Through edit_subclass, which skips the plugins (one is running) but keeps
+    // n7e pad's own handling: a replayed Ctrl+Backspace deletes a word.
+    unsafe { send(app().edit, m, w, l) }
+}
