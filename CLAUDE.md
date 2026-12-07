@@ -137,7 +137,7 @@ Command ids: New 1, Open 2, Save 3, Save As 4, Page Setup 5, Print 6, Exit 7, Ne
 
 | Empty window, median | Round 1 | Round 2 |
 |---|---|---|
-| `main` (no plugin support) | 46.8 ms | 45.7 ms |
+| `main` before plugins | 46.8 ms | 45.7 ms |
 | plugins branch, no `plugins` folder | 46.5 ms | 46.7 ms |
 | plugins branch, `plugins\vim.dll` | 46.7 ms | 46.4 ms |
 
