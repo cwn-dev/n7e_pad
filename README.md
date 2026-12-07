@@ -37,6 +37,22 @@ n7e_pad.exe "C:\path\to\file.txt"
 
 To build it yourself, see [Building from source](#building-from-source).
 
+### Explorer context menu
+
+[`tools/context-menu.ps1`](tools/context-menu.ps1) adds **Edit with n7e pad** to Explorer's right-click menu for files (not folders). It only changes your own user's settings, so it doesn't need admin rights. Put `n7e_pad.exe` where it will stay, then run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File context-menu.ps1 -Exe "C:\Tools\n7e_pad.exe"
+```
+
+`-ExecutionPolicy Bypass` applies to that one run only. Without `-Exe`, the script uses the `n7e_pad.exe` in its own folder. The entry stores the exe's full path, so run the script again after moving the exe. To remove the entry:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File context-menu.ps1 -Uninstall
+```
+
+On Windows 11 the entry is under **Show more options** (or Shift+right-click). The new short menu only lists handlers from packaged apps, which a script can't add.
+
 ## Differences by design
 
 - There is no Search with Bing item (Ctrl+E) in the Edit menu.
@@ -105,5 +121,5 @@ The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`.
 | `build.rs` | Embeds the app manifest (visual styles, Per-Monitor v2 DPI) and icon without `rc.exe` |
 | `assets/` | Logo, wordmark and app icon (`tools/make-icon.ps1` regenerates `n7e.ico`) |
 | `docs/screenshots/` | The screenshots on this page |
-| `tools/` | Benchmark, screenshot and UI Automation test scripts, plus the Ghidra export script |
+| `tools/` | The Explorer context-menu script; benchmark, screenshot and UI Automation test scripts; the Ghidra export script |
 | `CLAUDE.md` | Handover notes for future AI-assisted development: decisions, traps, how to test |
