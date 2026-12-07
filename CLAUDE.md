@@ -6,9 +6,14 @@ This file tells future Claude sessions how to work on this project: what it is, 
 
 **n7e pad** (crate and executable `n7e_pad`) is a Rust rewrite of Windows 10 Notepad: `C:\Windows\System32\notepad.exe`, version 10.0.19041, from Windows 10 IoT Enterprise LTSC 2021. It is a native Win32 GUI app with no external crates.
 
+### Two branches: v1 and v2 (decided 2026-12-07)
+- **`v1`** stays true to Windows 10 Notepad: fast and reliable. It takes bug fixes only, no new features or modernisation. It was branched from `main` at `bf3fb3e`, after release tag `v1.1.3`.
+- **`main`** is where **v2** is developed, modernising the app a bit. v2 may depart from the original's behaviour where the user asks for it; record each departure in the README's "Differences by design".
+- **A bug found on `main` that `v1` also has** is fixed on `v1` too (cherry-pick, or rewrite if the code has diverged), and a new v1 release is tagged on `v1` (next after the latest `v1.x.y`). Pushing and tagging still need the user's go-ahead (§8). Never bring v2 features into `v1`.
+
 The owner's requirements, in priority order:
-1. Behave like the original Notepad: same menus, shortcuts and file handling.
-2. **Stay fast, especially at startup.** This is an explicit requirement. Don't add anything that slows startup without measuring it (§6).
+1. Behave like the original Notepad: same menus, shortcuts and file handling. This is absolute on `v1`; on `main` it is the default unless a v2 change says otherwise.
+2. **Stay fast, especially at startup.** This is an explicit requirement on both branches. Don't add anything that slows startup without measuring it (§6).
 
 The Forgejo repo is `craig/n7e_pad` (§8). The crate and executable were renamed from `notepad-rs` to `n7e_pad` on 2026-12-04. On 2026-12-05 the window class and manifest assembly name became `n7e_pad` and the registry key became `HKCU\Software\n7e_pad`. Preferences under the old `HKCU\Software\NotepadRs` key are deliberately not migrated (the user decided they need not carry over).
 
@@ -157,7 +162,7 @@ Highest value first:
 
 ## 8. Git and publishing workflow
 
-- **Remote:** `ssh://git@<forgejo-host>/craig/n7e_pad.git`, a self-hosted Forgejo. Branch `main`.
+- **Remote:** `ssh://git@<forgejo-host>/craig/n7e_pad.git`, a self-hosted Forgejo. Branches `main` (v2) and `v1` (see §1). Releases are tags `vX.Y.Z`; v1 fixes have bumped the last number.
 - **SSH:** Forgejo's SSH is **not on port 22**; port 22 is the Debian host's own sshd, which will reject the key. `~/.ssh/config` maps `<forgejo-host>` to the LAN host on **port 49173** and uses `~/.ssh/id_ed25519_notepad_rs`. That key has no passphrase and authenticates as Forgejo user `claude`. The repo's local `core.sshCommand` points at the same key.
 - **Commit identity and signing:** set in the **repo's local** git config, not globally, so the owner's other repos aren't affected:
   - `user.name = n7e_dev1`, `user.email = dev1@n7e.dev`, chosen by the user.
