@@ -329,6 +329,7 @@ pub const WM_SETFOCUS: u32 = 0x0007;
 pub const WM_SETTEXT: u32 = 0x000C;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUERYENDSESSION: u32 = 0x0011;
+pub const WM_ENDSESSION: u32 = 0x0016;
 pub const WM_SETFONT: u32 = 0x0030;
 pub const WM_COMMAND: u32 = 0x0111;
 pub const WM_INITDIALOG: u32 = 0x0110;

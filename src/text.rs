@@ -45,12 +45,13 @@ pub fn read_file(path: &[u16]) -> Result<Vec<u8>, LoadError> {
             CloseHandle(h);
             return Err(LoadError::Other);
         }
-        // The edit control tops out around 2^31 chars; refuse anything larger.
-        if size > MAX_FILE_SIZE {
+        // The edit control tops out around 2^31 chars; refuse anything larger,
+        // or anything there isn't memory for.
+        let mut buf: Vec<u8> = Vec::new();
+        if size > MAX_FILE_SIZE || buf.try_reserve_exact(size as usize).is_err() {
             CloseHandle(h);
             return Err(LoadError::TooLarge);
         }
-        let mut buf: Vec<u8> = Vec::with_capacity(size as usize);
         let mut total = 0usize;
         while total < size as usize {
             let want = ((size as usize - total).min(1 << 30)) as u32;
@@ -73,8 +74,6 @@ pub fn detect(b: &[u8]) -> Encoding {
     if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xFE { return Encoding::Utf16Le; }
     if b.len() >= 2 && b[0] == 0xFE && b[1] == 0xFF { return Encoding::Utf16Be; }
     if b.is_empty() { return Encoding::Utf8; }
-    // Cheap check first: valid UTF-8 (which includes pure ASCII) is by far the common case.
-    let utf8_ok = core::str::from_utf8(b).is_ok();
     // IsTextUnicode only matters for BOM-less UTF-16, which always contains NUL bytes
     // for typical text; skip the call when there are none (keeps the fast path fast).
     if b.len() >= 2 && b.len() % 2 == 0 && memchr0(b) {
@@ -83,7 +82,7 @@ pub fn detect(b: &[u8]) -> Encoding {
         // Same rule as the original: a weak "statistics" hit (flag 2) on tiny files is ignored.
         if r != 0 && !(flags == 2 && b.len() < 100) { return Encoding::Utf16Le; }
     }
-    if utf8_ok { Encoding::Utf8 } else { Encoding::Ansi }
+    if core::str::from_utf8(b).is_ok() { Encoding::Utf8 } else { Encoding::Ansi }
 }
 
 fn memchr0(b: &[u8]) -> bool { b.iter().take(4096).any(|&c| c == 0) }
@@ -134,11 +133,13 @@ fn mb_to_wide(cp: u32, s: &[u8]) -> Vec<u16> {
 
 /// Encode text for saving. Returns `(bytes, lost_chars)`; `lost_chars` is set
 /// when saving as ANSI would replace characters with '?'. `None` means the
-/// conversion failed, so the caller must not write an empty or partial file.
+/// conversion failed, or there wasn't memory for it, so the caller must not
+/// write an empty or partial file.
 pub fn encode(text: &[u16], enc: Encoding) -> Option<(Vec<u8>, bool)> {
     match enc {
         Encoding::Utf16Le | Encoding::Utf16Be => {
-            let mut out = Vec::with_capacity(text.len() * 2 + 2);
+            let mut out = Vec::new();
+            out.try_reserve_exact(text.len().checked_mul(2)?.checked_add(2)?).ok()?;
             let le = enc == Encoding::Utf16Le;
             out.extend_from_slice(if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
             for &c in text { out.extend_from_slice(&if le { c.to_le_bytes() } else { c.to_be_bytes() }); }
@@ -161,7 +162,7 @@ pub fn encode(text: &[u16], enc: Encoding) -> Option<(Vec<u8>, bool)> {
                 let n = WideCharToMultiByte(cp, flags, text.as_ptr(), len, null_mut(), 0, null(), null_mut());
                 if n <= 0 { return None; }
                 let start = out.len();
-                out.reserve(n as usize);
+                out.try_reserve_exact(n as usize).ok()?;
                 let got = WideCharToMultiByte(cp, flags, text.as_ptr(), len, out.as_mut_ptr().add(start), n, null(), used_ptr);
                 if got != n { return None; }
                 out.set_len(start + n as usize);

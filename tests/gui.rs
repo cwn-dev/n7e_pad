@@ -630,6 +630,21 @@ fn settings_persist_between_runs() {
     reg_delete(&key);
 }
 
+/// Logoff and shutdown end the process without a WM_CLOSE, so the settings
+/// are saved on WM_ENDSESSION.
+#[test]
+fn settings_are_saved_when_the_session_ends() {
+    let key = new_key();
+    let pad = Pad::launch_with_key("", Some(&key));
+    pad.wait_visible();
+    pad.command(IDM_WRAP);
+    assert_eq!(reg_query(&key, "fWrap"), None, "nothing saved yet");
+    send(pad.hwnd, WM_ENDSESSION, 1, 0);
+    assert_eq!(reg_query(&key, "fWrap"), Some(1));
+    pad.close_discarding();
+    reg_delete(&key);
+}
+
 #[test]
 fn window_position_is_restored_exactly() {
     let pos = [("iWindowPosX", 100), ("iWindowPosY", 120), ("iWindowPosDX", 640), ("iWindowPosDY", 480)];
