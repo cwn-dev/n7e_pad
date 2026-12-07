@@ -40,7 +40,6 @@ const IDM_GOTO: u16 = 24;
 const IDM_SELECTALL: u16 = 25;
 const IDM_TIMEDATE: u16 = 26;
 const IDM_STATUSBAR: u16 = 27;
-const IDM_SEARCHWEB: u16 = 28;
 const IDM_FINDPREV: u16 = 29;
 const IDM_WRAP: u16 = 32;
 const IDM_FONT: u16 = 33;
@@ -815,13 +814,6 @@ fn open_url(url: &str) {
     unsafe { ShellExecuteW(app().hwnd, wz!("open"), u.as_ptr(), null(), null(), SW_SHOWNORMAL) };
 }
 
-fn search_web() {
-    let (s, e) = get_sel();
-    if s == e { return; }
-    let sel = with_text(|t| String::from_utf16_lossy(&t[s.min(t.len())..e.min(t.len()).min(s + 2048)]));
-    open_url(&format!("https://www.bing.com/search?q={}", logic::url_query(&sel)));
-}
-
 fn choose_font() {
     let a = app();
     // The dialog reads lfHeight with the screen DC's DPI (the system DPI), as
@@ -926,7 +918,6 @@ fn init_menu() {
         en(IDM_CUT, has_sel);
         en(IDM_COPY, has_sel);
         en(IDM_DELETE, has_sel);
-        en(IDM_SEARCHWEB, has_sel);
         en(IDM_PASTE, IsClipboardFormatAvailable(CF_UNICODETEXT) != 0);
         en(IDM_FIND, has_text);
         en(IDM_FINDNEXT, has_text);
@@ -953,7 +944,6 @@ fn command(id: u16) {
         IDM_COPY => unsafe { send(a.edit, WM_COPY, 0, 0); }
         IDM_PASTE => unsafe { send(a.edit, WM_PASTE, 0, 0); }
         IDM_DELETE => unsafe { send(a.edit, WM_CLEAR, 0, 0); }
-        IDM_SEARCHWEB => search_web(),
         IDM_FIND => open_find(false),
         IDM_REPLACE => open_find(true),
         IDM_FINDNEXT => { search(true); }
@@ -1004,7 +994,6 @@ fn build_menu() -> HMENU {
         add(e, IDM_PASTE, "&Paste\tCtrl+V");
         add(e, IDM_DELETE, "De&lete\tDel");
         sep(e);
-        add(e, IDM_SEARCHWEB, "&Search with Bing...\tCtrl+E");
         add(e, IDM_FIND, "&Find...\tCtrl+F");
         add(e, IDM_FINDNEXT, "Find &Next\tF3");
         add(e, IDM_FINDPREV, "Find Pre&vious\tShift+F3");
@@ -1049,7 +1038,6 @@ fn build_accel() -> HACCEL {
         ACCEL { fVirt: c, key: b'S' as u16, cmd: IDM_SAVE },
         ACCEL { fVirt: cs, key: b'S' as u16, cmd: IDM_SAVEAS },
         ACCEL { fVirt: c, key: b'P' as u16, cmd: IDM_PRINT },
-        ACCEL { fVirt: c, key: b'E' as u16, cmd: IDM_SEARCHWEB },
         ACCEL { fVirt: c, key: b'F' as u16, cmd: IDM_FIND },
         ACCEL { fVirt: v, key: VK_F3, cmd: IDM_FINDNEXT },
         ACCEL { fVirt: FVIRTKEY | FSHIFT, key: VK_F3, cmd: IDM_FINDPREV },

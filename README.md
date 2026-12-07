@@ -8,7 +8,7 @@
 A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as the original, in a single ~400 KB executable with no dependencies.
 
 <p align="center">
-  <img src="docs/screenshots/main.png" alt="n7e pad with a text file open and the status bar showing line, column, zoom, line endings and encoding" width="700">
+  <img src="docs/screenshots/main.png" alt="n7e pad with a text file open and the status bar showing line, column, zoom, line endings and encoding" width="719">
 </p>
 
 ## Features
@@ -23,12 +23,10 @@ A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as
 - Printing and Page Setup.
 - Plugins: DLLs dropped into a `plugins` folder next to the exe. Vim keys come as one (see [Vim keys](#vim-keys) and [Plugins](#plugins)).
 
-<table>
-  <tr>
-    <td><img src="docs/screenshots/edit-menu.png" alt="The Edit menu"></td>
-    <td><img src="docs/screenshots/find.png" alt="The Replace dialog"></td>
-  </tr>
-</table>
+<p align="center">
+  <img src="docs/screenshots/edit-menu.png" alt="The Edit menu" width="387">
+  <img src="docs/screenshots/find.png" alt="The Replace dialog" width="387">
+</p>
 
 ## Install
 
@@ -39,6 +37,22 @@ n7e_pad.exe "C:\path\to\file.txt"
 ```
 
 To build it yourself, see [Building from source](#building-from-source).
+
+### Explorer context menu
+
+[`tools/context-menu.ps1`](tools/context-menu.ps1) adds **Edit with n7e pad** to Explorer's right-click menu for files (not folders). It only changes your own user's settings, so it doesn't need admin rights. Put `n7e_pad.exe` where it will stay, then run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File context-menu.ps1 -Exe "C:\Tools\n7e_pad.exe"
+```
+
+`-ExecutionPolicy Bypass` applies to that one run only. Without `-Exe`, the script uses the `n7e_pad.exe` in its own folder. The entry stores the exe's full path, so run the script again after moving the exe. To remove the entry:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File context-menu.ps1 -Uninstall
+```
+
+On Windows 11 the entry is under **Show more options** (or Shift+right-click). The new short menu only lists handlers from packaged apps, which a script can't add.
 
 ## Vim keys
 
@@ -77,12 +91,10 @@ Writing one: a plugin exports a single C function, `n7e_plugin_init`, and talks 
 
 The plugin gets the keystrokes and mouse clicks sent to the text area, and a call when a document is opened. The ABI and its rules on versions and memory are documented in [`plugin_api/src/lib.rs`](plugin_api/src/lib.rs); [`plugins/vim`](plugins/vim) is a complete example. Menu items, settings pages and unloading are not part of the API yet.
 
-## Not implemented yet
-
-- The Send Feedback menu item.
-
 ## Differences by design
 
+- There is no Search with Bing item (Ctrl+E) in the Edit menu.
+- There is no Send Feedback item in the Help menu.
 - The title bar always shows the file's extension (`file.txt`), even when Explorer hides known extensions.
 - Page Setup has no custom header and footer fields. Printing uses the file name as the header and "Page N" as the footer.
 
@@ -151,5 +163,5 @@ The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`, with the 
 | `build.rs` | Embeds the app manifest (visual styles, Per-Monitor v2 DPI) and icon without `rc.exe` |
 | `assets/` | Logo, wordmark and app icon (`tools/make-icon.ps1` regenerates `n7e.ico`) |
 | `docs/screenshots/` | The screenshots on this page |
-| `tools/` | Benchmark, screenshot and UI Automation test scripts, plus the Ghidra export script |
+| `tools/` | The Explorer context-menu script; benchmark, screenshot and UI Automation test scripts; the Ghidra export script |
 | `CLAUDE.md` | Handover notes for future AI-assisted development: decisions, traps, how to test |
