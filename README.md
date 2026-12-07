@@ -34,6 +34,20 @@ A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as
   <img src="docs/screenshots/find.png" alt="The Replace dialog" width="387">
 </p>
 
+## Versions
+
+n7e pad comes in two lines:
+
+- **v1** stays as close as possible to Windows 10 Notepad. It gets bug fixes when needed, but no new features. It lives on the `v1` branch, and its releases are tagged `v1.x.y`.
+- **v2** adds some modernisations on top of the original. Where v2 behaves differently from the original, it is listed under [Differences by design](#differences-by-design). v2 is developed on the `main` branch.
+
+A bug fixed in v2 that v1 also has is fixed in v1 too, with a new v1 release.
+
+### New in v2
+
+- **Vim keys**: Normal, Insert and Visual modes, motions, operators, text objects, `.` repeat, search and `:` commands, with a block cursor and the mode shown in the status bar. See [Vim keys](#vim-keys).
+- **Plugins**: DLLs dropped into a `plugins` folder next to the exe add features; Vim keys is the first. See [Plugins](#plugins).
+
 ## Install
 
 Download `n7e_pad-<version>-x86_64-windows.zip` from the Releases page, unzip it anywhere and run `n7e_pad.exe`. There is no installer. The zip also holds `plugins\vim.dll`, which turns on Vim keys; delete it (or download the bare `n7e_pad-<version>-x86_64-windows.exe` instead) for a plain Notepad. Preferences are stored in `HKCU\Software\n7e_pad`.
