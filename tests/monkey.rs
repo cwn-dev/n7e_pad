@@ -92,8 +92,11 @@ fn run(vim: bool) {
             }
             8 => pad.command(COMMANDS[r.below(COMMANDS.len())]),
             _ => {
-                // Occasionally a burst of text, including long lines.
-                let max = if r.below(20) == 0 { 5000 } else { 40 };
+                // Occasionally a burst of text, including long lines. With Vim keys a burst
+                // can become an insert that `.` replays in one message, about 1 ms a key in
+                // debug, so keep it well inside the 10 s hang timeout (a 4000-key replay
+                // timed out on CI).
+                let max = if r.below(20) == 0 { if vim { 500 } else { 5000 } } else { 40 };
                 let n = r.below(max);
                 let s: String = (0..n).map(|_| CHARS[r.below(5)]).collect();
                 pad.type_text(&s);
