@@ -43,6 +43,8 @@ n7e pad comes in two lines:
 
 A bug fixed in v2 that v1 also has is fixed in v1 too, with a new v1 release.
 
+If you clone the repository and build the `main` branch, you get the latest v2 features, including ones not yet in a release. Check out the `v1` branch instead for the faithful Notepad. See [Building from source](#building-from-source).
+
 ### New in v2
 
 - **Vim keys**: Normal, Insert and Visual modes, motions, operators, text objects, `.` repeat, search and `:` commands, with a block cursor and the mode shown in the status bar. See [Vim keys](#vim-keys).
@@ -158,6 +160,9 @@ Measured with `tools/bench.ps1` (launch until the window is ready; times include
 Requires the Rust `stable-x86_64-pc-windows-gnu` toolchain. Visual Studio is not needed.
 
 ```powershell
+git clone https://github.com/cwn-dev/n7e_pad.git
+cd n7e_pad
+git checkout main                                     # latest v2 features; use v1 for the faithful Notepad
 $env:CARGO_TARGET_DIR = "$env:TEMP\n7e_pad-target"   # keeps paths under MAX_PATH
 cargo build --release
 ```
