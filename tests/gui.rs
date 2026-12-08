@@ -475,6 +475,33 @@ fn tab_indents_the_selected_lines() {
     pad.close_discarding();
 }
 
+/// A tab is as wide as 4 spaces (the original's are 8), whatever the font, zoom or word wrap.
+#[test]
+fn tabs_are_four_characters_wide() {
+    let key = new_key();
+    // Far from the system font the control has before n7e pad sets its font.
+    reg_set_dword(&key, "iPointSize", 300);
+    let d = TempDir::new("tabs");
+    let pad = Pad::launch_with_key(&format!("\"{}\"", d.file("t.txt", b"\tx\r\n    x").display()), Some(&key));
+    pad.wait_visible();
+    // Low word: the character's x position.
+    let x = |i: usize| send(pad.edit(), EM_POSFROMCHAR, i, 0) & 0xFFFF;
+    let check = |when: &str| {
+        assert!(x(1) > x(0), "{when}");
+        assert_eq!(x(1), x(8), "the x after the tab and after 4 spaces, {when}");
+    };
+    // Every zoom level, 10% to 500%.
+    for _ in 0..9 { pad.command(IDM_ZOOMOUT); }
+    for step in 0..50 {
+        check(&format!("at zoom step {step}"));
+        pad.command(IDM_ZOOMIN);
+    }
+    pad.command(IDM_WRAP);
+    check("after Word Wrap rebuilt the control");
+    pad.close_discarding();
+    reg_delete(&key);
+}
+
 #[test]
 fn time_date_inserts_text() {
     let pad = Pad::empty();

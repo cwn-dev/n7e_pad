@@ -124,6 +124,9 @@ pub fn prev_word_start(t: &[u16], caret: usize) -> usize {
     i
 }
 
+/// Columns per tab stop: on screen, in print and for Shift+Tab. The original's are 8.
+pub const TAB_WIDTH: usize = 4;
+
 /// What Tab or Shift+Tab does to the caret's line, or to every line the
 /// selection touches except one it only reaches the start of: Tab puts a tab
 /// before each non-empty line, Shift+Tab takes one tab stop's worth of
@@ -187,11 +190,11 @@ fn line_edit(t: &[u16], ls: usize, le: usize, indent: bool) -> (usize, usize) {
 }
 
 /// One tab stop's worth of indentation at the line start `i`: a tab, or up
-/// to 8 spaces and the tab after them if there are fewer.
+/// to `TAB_WIDTH` spaces and the tab after them if there are fewer.
 fn indent_step(t: &[u16], i: usize) -> usize {
     let mut n = 0;
-    while n < 8 && t.get(i + n) == Some(&SPACE) { n += 1; }
-    if n < 8 && t.get(i + n) == Some(&TAB) { n += 1; }
+    while n < TAB_WIDTH && t.get(i + n) == Some(&SPACE) { n += 1; }
+    if n < TAB_WIDTH && t.get(i + n) == Some(&TAB) { n += 1; }
     n
 }
 
@@ -270,7 +273,7 @@ pub fn nul_to_space(t: &mut [u16]) {
 
 // ---------------------------------------------------------------- printing
 
-/// Split into physical lines (CRLF, LF or CR) and expand tabs to 8 columns.
+/// Split into physical lines (CRLF, LF or CR) and expand tabs to `TAB_WIDTH` columns.
 pub fn print_lines(text: &[u16]) -> Vec<Vec<u16>> {
     let mut out = Vec::new();
     let mut cur: Vec<u16> = Vec::new();
@@ -281,7 +284,7 @@ pub fn print_lines(text: &[u16]) -> Vec<Vec<u16>> {
             out.push(core::mem::take(&mut cur));
             if c == CR && i + 1 < text.len() && text[i + 1] == LF { i += 1; }
         } else if c == TAB {
-            let n = 8 - cur.len() % 8;
+            let n = TAB_WIDTH - cur.len() % TAB_WIDTH;
             cur.extend(core::iter::repeat(SPACE).take(n));
         } else {
             cur.push(c);

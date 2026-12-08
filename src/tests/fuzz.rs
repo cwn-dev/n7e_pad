@@ -147,8 +147,8 @@ fn ref_shift(t: &[u16], a: usize, b: usize, indent: bool) -> Option<(Vec<u16>, (
         }
         if touched && !indent {
             let mut col = 0;
-            while j < next && col < 8 && (t[j] == sp || t[j] == tab) {
-                col = if t[j] == tab { 8 } else { col + 1 };
+            while j < next && col < TAB_WIDTH && (t[j] == sp || t[j] == tab) {
+                col = if t[j] == tab { TAB_WIDTH } else { col + 1 };
                 j += 1;
             }
         }
@@ -234,7 +234,7 @@ fn fuzz_prev_word_start() {
 #[test]
 fn fuzz_shift_matches_reference() {
     let mut r = rng("shift");
-    // Mostly blanks and line breaks, so lines are often indented, sometimes by more than 8.
+    // Mostly blanks and line breaks, so lines are often indented, sometimes by more than one tab stop.
     let alpha = [b' ' as u16, b' ' as u16, b' ' as u16, b'\t' as u16, b'\t' as u16, b'\r' as u16, b'\n' as u16,
                  b'a' as u16, 0xA0, 0xD83D, 0xDE00];
     for i in 0..iters() {

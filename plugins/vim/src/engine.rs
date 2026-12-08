@@ -1567,7 +1567,8 @@ impl Vim {
     }
 }
 
-/// Add or remove one level of indent (a tab, or up to 8 spaces) on each non-empty line.
+/// Add or remove one level of indent (a tab, or up to 4 spaces: n7e pad's tabs
+/// are 4 columns wide) on each non-empty line.
 fn shift(src: &[u16], indent: bool) -> Vec<u16> {
     let mut out = Vec::with_capacity(src.len() + 16);
     let mut i = 0;
@@ -1584,8 +1585,8 @@ fn shift(src: &[u16], indent: bool) -> Vec<u16> {
                 continue;
             } else {
                 let mut n = 0;
-                while i < src.len() && src[i] == SP && n < 8 { i += 1; n += 1; }
-                if n < 8 && i < src.len() && src[i] == TAB { i += 1; }
+                while i < src.len() && src[i] == SP && n < 4 { i += 1; n += 1; }
+                if n < 4 && i < src.len() && src[i] == TAB { i += 1; }
                 continue;
             }
         }
@@ -1724,6 +1725,7 @@ mod tests {
         assert_eq!(run("a\nb\nc", "ddp").text(), "b\na\nc");
         assert_eq!(run("x\n  a\nb", "j>>").text(), "x\n\t  a\nb");
         assert_eq!(run("\tx\n\ty", "<j").text(), "x\ny");
+        assert_eq!(run("      x\n  \ty", "<j").text(), "  x\ny", "at most 4 spaces, or fewer and a tab");
         assert_eq!(run("a\r\nb\r\nc", "dd").text(), "b\r\nc");
     }
 

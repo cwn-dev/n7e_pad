@@ -207,6 +207,15 @@ fn apply_font() {
     }
 }
 
+/// Tab stops every `TAB_WIDTH` characters (the original keeps the control's
+/// default of 8). The control works them out in pixels from the font and zoom
+/// it has at the time, so this follows every change to either.
+unsafe fn set_tab_stops(e: HWND) {
+    let dlu = (logic::TAB_WIDTH * 4) as u32; // 4 dialog units to a character
+    send(e, EM_SETTABSTOPS, 1, &dlu as *const u32 as isize);
+    InvalidateRect(e, null(), 1); // EM_SETTABSTOPS doesn't redraw
+}
+
 fn zoom_percent() -> u32 {
     let (mut n, mut d) = (0i32, 0i32);
     unsafe { send(app().edit, EM_GETZOOM, &mut n as *mut i32 as usize, &mut d as *mut i32 as isize) };
@@ -247,12 +256,20 @@ unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -
         WM_CHAR if w == 9 && app_has_selection() => { shift_lines(true); return 0; }
         WM_MOUSEWHEEL if GetKeyState(VK_CONTROL) < 0 => {
             let r = edit_call(h, m, w, l);
+            set_tab_stops(h);
             update_status(true);
             if app().caret_block { apply_caret(); }
             return r;
         }
-        // The control recreates its caret on these; put a plugin's block caret back.
-        WM_SETFOCUS | WM_SETFONT | EM_SETZOOM if a.caret_block => {
+        // The control recreates its caret on these, and works tab stops out
+        // from the font and zoom at the time: put both back.
+        WM_SETFONT | EM_SETZOOM => {
+            let r = edit_call(h, m, w, l);
+            set_tab_stops(h);
+            if app().caret_block { apply_caret(); }
+            return r;
+        }
+        WM_SETFOCUS if a.caret_block => {
             let r = edit_call(h, m, w, l);
             apply_caret();
             return r;
@@ -341,7 +358,11 @@ fn create_edit() -> HWND {
         send(e, EM_SETEXTENDEDSTYLE, ES_EX_ALLOWEOL_ALL, ES_EX_ALLOWEOL_ALL as isize);
         send(e, EM_SETEXTENDEDSTYLE, ES_EX_CONVERT_EOL_ON_PASTE, ES_EX_CONVERT_EOL_ON_PASTE as isize);
         send(e, EM_SETEXTENDEDSTYLE, ES_EX_ZOOMABLE, ES_EX_ZOOMABLE as isize);
-        if a.font != 0 { send(e, WM_SETFONT, a.font as usize, 0); }
+        // Not subclassed yet, so edit_subclass won't set the tab stops.
+        if a.font != 0 {
+            send(e, WM_SETFONT, a.font as usize, 0);
+            set_tab_stops(e);
+        }
         a.edit_proc = SetWindowLongPtrW(e, GWLP_WNDPROC, edit_subclass as *const () as isize) as usize;
         e
     }

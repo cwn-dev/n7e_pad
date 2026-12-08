@@ -168,8 +168,8 @@ fn shift_tab_outdents_the_caret_line() {
     assert_eq!(od("\t\tone", 4, 4), some("\tone", (3, 3)), "from anywhere in the line");
     assert_eq!(od("\tone", 0, 0), some("one", (0, 0)), "from the line start");
     assert_eq!(od("\t\tx", 1, 1), some("\tx", (0, 0)), "a caret inside the cut goes to its start");
-    assert_eq!(od("    four", 8, 8), some("four", (4, 4)), "fewer than 8 spaces");
-    assert_eq!(od("          ten", 13, 13), some("  ten", (5, 5)), "at most 8 spaces");
+    assert_eq!(od("  two", 5, 5), some("two", (3, 3)), "fewer than 4 spaces");
+    assert_eq!(od("      six", 9, 9), some("  six", (5, 5)), "at most 4 spaces");
     assert_eq!(od("  \tx", 4, 4), some("x", (1, 1)), "spaces and the tab that ends their tab stop");
     assert_eq!(od("\t  x", 4, 4), some("  x", (3, 3)), "a tab, and nothing after it");
     assert_eq!(od("\tx\ty", 3, 3), some("x\ty", (2, 2)), "only indentation, not a tab after text");
@@ -267,9 +267,9 @@ fn print_line_splitting() {
     assert_eq!(pl("a\n"), vec!["a", ""]);
     assert_eq!(pl("\r\n\r\n"), vec!["", "", ""]);
     assert_eq!(pl("\n\r"), vec!["", "", ""], "LF CR is two breaks");
-    assert_eq!(pl("\tx"), vec!["        x"]);
-    assert_eq!(pl("abc\tx"), vec!["abc     x"]);
-    assert_eq!(pl("12345678\tx"), vec!["12345678        x"]);
+    assert_eq!(pl("\tx"), vec!["    x"]);
+    assert_eq!(pl("abc\tx"), vec!["abc x"]);
+    assert_eq!(pl("1234\tx"), vec!["1234    x"]);
 }
 
 #[test]

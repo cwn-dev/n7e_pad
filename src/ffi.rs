@@ -250,6 +250,7 @@ extern "system" {
     pub fn CreateCaret(h: HWND, bmp: HANDLE, w: i32, hh: i32) -> BOOL;
     pub fn ShowCaret(h: HWND) -> BOOL;
     pub fn SetCaretPos(x: i32, y: i32) -> BOOL;
+    pub fn InvalidateRect(h: HWND, r: *const RECT, erase: BOOL) -> BOOL;
     pub fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, ini: u32) -> BOOL;
 }
 
@@ -381,6 +382,7 @@ pub const EM_REPLACESEL: u32 = 0x00C2;
 pub const EM_LIMITTEXT: u32 = 0x00C5;
 pub const EM_CANUNDO: u32 = 0x00C6;
 pub const EM_LINEFROMCHAR: u32 = 0x00C9;
+pub const EM_SETTABSTOPS: u32 = 0x00CB;
 pub const EM_EMPTYUNDOBUFFER: u32 = 0x00CD;
 pub const EM_SETMARGINS: u32 = 0x00D3;
 pub const EC_LEFTMARGIN: usize = 1;

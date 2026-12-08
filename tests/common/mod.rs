@@ -135,6 +135,7 @@ pub const EM_GETSEL: u32 = 0x00B0;
 pub const EM_SETSEL: u32 = 0x00B1;
 pub const EM_GETMODIFY: u32 = 0x00B8;
 pub const EM_CANUNDO: u32 = 0x00C6;
+pub const EM_POSFROMCHAR: u32 = 0x00D6;
 pub const EM_GETCARETINDEX: u32 = 0x1512;
 pub const BM_GETCHECK: u32 = 0x00F0;
 pub const BM_CLICK: u32 = 0x00F5;
