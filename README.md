@@ -76,7 +76,7 @@ On Windows 11 the entry is under **Show more options** (or Shift+right-click). T
 
 ## Vim keys
 
-Vim keys are a plugin, `vim.dll`. They are on when `plugins\vim.dll` sits next to `n7e_pad.exe` and off when it doesn't; **Help > About Notepad** lists the plugins that loaded. A change takes effect the next time the editor starts. With Vim keys on, the editor starts in Normal mode with a block cursor; the status bar shows the mode, any half-typed command, and the `:` or `/` line as you type it. If the status bar is hidden, the command line appears in the title bar instead.
+Vim keys are a plugin, `vim.dll`. They are on when `plugins\vim.dll` sits next to `n7e_pad.exe` and off when it doesn't; **Help > About n7e_pad** lists the plugins that loaded. A change takes effect the next time the editor starts. With Vim keys on, the editor starts in Normal mode with a block cursor; the status bar shows the mode, any half-typed command, and the `:` or `/` line as you type it. If the status bar is hidden, the command line appears in the title bar instead.
 
 | | Supported |
 |---|---|
@@ -98,7 +98,7 @@ Limits, mostly set by the Windows edit control underneath:
 
 ## Plugins
 
-At startup n7e pad loads every `*.dll` in the `plugins` folder next to `n7e_pad.exe`, in file-name order. To install a plugin, copy its DLL there; to remove it, delete it. Without a `plugins` folder nothing is loaded and startup is unchanged. A DLL that isn't a usable plugin is skipped without an error message and shows as "not loaded" in **Help > About Notepad**.
+At startup n7e pad loads every `*.dll` in the `plugins` folder next to `n7e_pad.exe`, in file-name order. To install a plugin, copy its DLL there; to remove it, delete it. Without a `plugins` folder nothing is loaded and startup is unchanged. A DLL that isn't a usable plugin is skipped without an error message and shows as "not loaded" in **Help > About n7e_pad**.
 
 Plugins are ordinary native code running inside the editor, with no sandbox, so only install ones you trust. If a plugin crashes, the editor closes with it.
 
@@ -114,6 +114,7 @@ The plugin gets the keystrokes and mouse clicks sent to the text area, and a cal
 ## Differences by design
 
 - Plugins: DLLs in a `plugins` folder next to `n7e_pad.exe` add features, and Vim keys come as one (see [Plugins](#plugins)). Help > About lists them. Without a `plugins` folder, n7e pad behaves like the original.
+- The editor calls itself n7e_pad, not Notepad: in the title bar (`Untitled - n7e_pad`), message boxes, Help > About n7e_pad and the Go To warning.
 - There is no Search with Bing item (Ctrl+E) in the Edit menu.
 - There is no Send Feedback item in the Help menu.
 - The title bar always shows the file's extension (`file.txt`), even when Explorer hides known extensions.

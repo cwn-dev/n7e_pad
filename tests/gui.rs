@@ -15,7 +15,7 @@ fn opens_a_file_and_names_it_in_the_title() {
     let pad = Pad::open(&p);
     pad.wait_visible();
     assert_eq!(pad.text(), "Hello\r\nWorld");
-    assert_eq!(pad.title(), "hello.txt - Notepad");
+    assert_eq!(pad.title(), "hello.txt - n7e_pad");
     assert!(!pad.modified());
     assert!(!pad.can_undo(), "loading isn't an undoable edit");
     pad.close_discarding();
@@ -25,7 +25,7 @@ fn opens_a_file_and_names_it_in_the_title() {
 fn starts_untitled_without_arguments() {
     let pad = Pad::empty();
     pad.wait_visible();
-    assert_eq!(pad.title(), "Untitled - Notepad");
+    assert_eq!(pad.title(), "Untitled - n7e_pad");
     assert_eq!(pad.text(), "");
     pad.close_discarding();
 }
@@ -67,7 +67,7 @@ fn a_name_without_extension_falls_back_to_dot_txt() {
     let pad = Pad::open(&d.0.join("notes"));
     pad.wait_visible();
     assert_eq!(pad.text(), "found me");
-    assert_eq!(pad.title(), "notes.txt - Notepad");
+    assert_eq!(pad.title(), "notes.txt - n7e_pad");
     pad.close_discarding();
 }
 
@@ -122,7 +122,7 @@ fn missing_file_yes_creates_it() {
     pad.wait_visible();
     assert!(p.exists());
     assert_eq!(std::fs::read(&p).unwrap(), b"");
-    assert_eq!(pad.title(), "new.txt - Notepad");
+    assert_eq!(pad.title(), "new.txt - n7e_pad");
     pad.close_discarding();
 }
 
@@ -135,7 +135,7 @@ fn missing_file_no_opens_untitled() {
     pad.press(h, IDNO);
     pad.wait_visible();
     assert!(!p.exists());
-    assert_eq!(pad.title(), "Untitled - Notepad");
+    assert_eq!(pad.title(), "Untitled - n7e_pad");
     pad.close_discarding();
 }
 
@@ -262,7 +262,7 @@ fn opening_with_a_chosen_encoding_skips_detection() {
     choose_encoding(dlg, "UTF-16 LE");
     submit_file_dialog(dlg, &p);
     wait_for("file loaded as UTF-16 LE", || (pad.text() == "\u{6261}\u{6463}").then_some(()));
-    assert_eq!(pad.title(), "abcd.txt - Notepad");
+    assert_eq!(pad.title(), "abcd.txt - n7e_pad");
     // Auto-Detect again: plain ASCII.
     pad.command_async(IDM_OPEN);
     let dlg = pad.dialog("Open");
@@ -315,7 +315,7 @@ fn save_as_writes_the_chosen_encoding_and_keeps_it() {
         choose_encoding(dlg, label);
         submit_file_dialog(dlg, &p);
         wait_for("saved", || (!pad.modified() && p.exists()).then_some(()));
-        assert_eq!(pad.title(), format!("out{i}.txt - Notepad"));
+        assert_eq!(pad.title(), format!("out{i}.txt - n7e_pad"));
         // A plain Save afterwards keeps the encoding picked in Save As.
         pad.caret_to_end();
         pad.type_text("!");
@@ -599,9 +599,9 @@ fn go_to_line() {
     let dlg = pad.dialog("Go To Line");
     set_text(dlg_item(dlg, 100), "99");
     pad.press(dlg, IDOK);
-    let warn = pad.dialog("Notepad - Goto Line");
+    let warn = pad.dialog("n7e_pad - Goto Line");
     pad.press(warn, IDCANCEL);
-    wait_for("warning closed", || pad.find_dialog("Notepad - Goto Line").is_none().then_some(()));
+    wait_for("warning closed", || pad.find_dialog("n7e_pad - Goto Line").is_none().then_some(()));
     let dlg = pad.dialog("Go To Line");
     pad.press(dlg, IDCANCEL);
     wait_for("go to closed", || pad.find_dialog("Go To Line").is_none().then_some(()));
@@ -689,10 +689,10 @@ const ID_ABOUT_PLUGINS: i32 = 101;
 /// Open Help > About, return the plugin list it shows, and close it.
 fn about_plugins(pad: &Pad) -> String {
     pad.command_async(IDM_ABOUT);
-    let dlg = pad.dialog("About Notepad");
+    let dlg = pad.dialog("About n7e_pad");
     let list = get_text(dlg_item(dlg, ID_ABOUT_PLUGINS));
     pad.press(dlg, IDOK);
-    wait_for("about closed", || pad.find_dialog("About Notepad").is_none().then_some(()));
+    wait_for("about closed", || pad.find_dialog("About n7e_pad").is_none().then_some(()));
     list
 }
 
