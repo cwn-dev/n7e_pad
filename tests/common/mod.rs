@@ -351,15 +351,15 @@ impl Pad {
             .map(|(h, _, _)| h)
     }
 
-    /// The text of a visible message box (title "Notepad").
+    /// The text of a visible message box (title "n7e_pad").
     pub fn message_box(&self) -> (HWND, String) {
-        let h = self.dialog("Notepad");
+        let h = self.dialog("n7e_pad");
         (h, get_text(dlg_item(h, 0xFFFF)))
     }
 
     pub fn press(&self, dlg: HWND, id: i32) { post(dlg, WM_COMMAND, id as usize, 0); }
 
-    pub fn has_message_box(&self) -> bool { self.find_dialog("Notepad").is_some() }
+    pub fn has_message_box(&self) -> bool { self.find_dialog("n7e_pad").is_some() }
 
     pub fn menu_checked(&self, id: u16) -> bool {
         unsafe { GetMenuState(GetMenu(self.hwnd), id as u32, 0) & 8 != 0 }
@@ -384,7 +384,7 @@ impl Pad {
         post(self.hwnd, WM_CLOSE, 0, 0);
         let start = Instant::now();
         while self.alive() && start.elapsed() < TIMEOUT {
-            if let Some(h) = self.find_dialog("Notepad") { self.press(h, IDNO); }
+            if let Some(h) = self.find_dialog("n7e_pad") { self.press(h, IDNO); }
             std::thread::sleep(Duration::from_millis(15));
         }
         assert_eq!(self.wait_exit(), 0);

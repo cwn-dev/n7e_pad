@@ -55,7 +55,7 @@ const IDM_DELETE: u16 = 771;
 const ID_EDIT: isize = 15; // same control id as the original (0xf)
 const ID_STATUS: isize = 16;
 
-const APP_NAME: &str = "Notepad";
+const APP_NAME: &str = "n7e_pad";
 
 pub struct App {
     hinst: HINSTANCE,
@@ -422,7 +422,7 @@ fn load_file_as(path: Vec<u16>, forced: Option<Encoding>) -> bool {
     let msg = match err {
         text::LoadError::NotFound => fmt_name("Cannot find the %% file.", &name),
         text::LoadError::AccessDenied => fmt_name("%%\nYou do not have permission to open this file.  See the owner of the file or an administrator to obtain permission.", &name),
-        text::LoadError::TooLarge => fmt_name("The %% file is too large for Notepad.\n\nUse another editor to edit the file.", &name),
+        text::LoadError::TooLarge => fmt_name("The %% file is too large for n7e_pad.\n\nUse another editor to edit the file.", &name),
         text::LoadError::Other => fmt_name("Cannot open the %% file.", &name),
     };
     msgbox(app().hwnd, &msg, MB_OK | MB_ICONERROR);
@@ -693,7 +693,7 @@ unsafe extern "system" fn goto_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> is
                 let max = send(app().edit, EM_GETFILELINECOUNT, 0, 0) as u32;
                 if ok == 0 || n == 0 || n > max {
                     let t = wide("The line number is beyond the total number of lines");
-                    MessageBoxW(h, t.as_ptr(), wz!("Notepad - Goto Line"), MB_OK);
+                    MessageBoxW(h, t.as_ptr(), wz!("n7e_pad - Goto Line"), MB_OK);
                     send(GetDlgItem(h, 100), EM_SETSEL, 0, -1);
                     SetFocus(GetDlgItem(h, 100));
                 } else {
@@ -891,7 +891,7 @@ fn build_menu() -> HMENU {
         let h = CreatePopupMenu();
         add(h, IDM_HELP, "View &Help");
         sep(h);
-        add(h, IDM_ABOUT, "&About Notepad");
+        add(h, IDM_ABOUT, "&About n7e_pad");
         pop(bar, h, "&Help");
         bar
     }
