@@ -62,6 +62,8 @@ pub enum Effect {
     /// Feed these keys again (the `.` command).
     Replay(Vec<u16>),
     Wrap(bool),
+    /// Put this text on the Windows clipboard (`"+y`).
+    Clip(Vec<u16>),
 }
 
 pub struct Out {
@@ -78,6 +80,8 @@ pub struct Ctx<'a> {
     pub nl: &'a [u16],
     /// Number of lines visible in the window (for Ctrl+D / Ctrl+U / Ctrl+B).
     pub page: usize,
+    /// Reads the Windows clipboard's text, for `"+p`. Called only then.
+    pub clip: &'a dyn Fn() -> Vec<u16>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,14 +109,43 @@ enum Motion {
 
 enum Parse<T> { More, Bad, Done(T, usize) }
 
+/// A register's text; whole lines (`yy`) always end in a line break.
+#[derive(Clone, Default)]
+struct Reg { text: Vec<u16>, line: bool }
+
+/// Register slots: "0-"9 are 0-9, "a-"z 10-35, then these.
+const MINUS: usize = 36;
+/// "+ and "*: the Windows clipboard.
+const CLIP: usize = 37;
+/// "_ is never written, so it reads empty.
+const HOLE: usize = 38;
+
+/// The slot of register `r` (`A`-`Z` append to `a`-`z`), or None if it isn't one.
+fn slot(r: u16) -> Option<usize> {
+    let c = u8::try_from(r).ok()?;
+    Some(match c {
+        b'0'..=b'9' => (c - b'0') as usize,
+        b'a'..=b'z' => (c - b'a') as usize + 10,
+        b'A'..=b'Z' => (c - b'A') as usize + 10,
+        b'-' => MINUS,
+        b'+' | b'*' => CLIP,
+        b'_' => HOLE,
+        _ => return None,
+    })
+}
+
 pub struct Vim {
     pub mode: Mode,
     keys: Vec<u16>,
     anchor: usize,
     cur: usize,
     want_col: Option<usize>,
-    reg: Vec<u16>,
-    reg_line: bool,
+    /// Registers, by `slot`.
+    regs: Vec<Reg>,
+    /// The slot `""` reads: the register written last, as in Vim.
+    unnamed: usize,
+    /// The register named with `"x` for the command being run; 0 for none.
+    r: u16,
     last_find: Option<(u32, bool, bool)>,
     search: Vec<u16>,
     search_fwd: bool,
@@ -250,6 +283,15 @@ fn replace_chars(src: &[u16], with: &[u16]) -> Vec<u16> {
     while i < src.len() {
         if is_nl(src[i]) { out.push(src[i]); } else { out.extend_from_slice(with); }
         i = next_char(src, i);
+    }
+    out
+}
+/// `src` with every line break (CRLF, LF or CR) made `nl`.
+fn with_nl(src: &[u16], nl: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(src.len());
+    let mut i = 0;
+    while i < src.len() {
+        if is_nl(src[i]) { out.extend_from_slice(nl); i = skip_nl(src, i); } else { out.push(src[i]); i += 1; }
     }
     out
 }
@@ -454,7 +496,7 @@ impl Vim {
     pub fn new() -> Vim {
         Vim {
             mode: Mode::Normal, keys: Vec::new(), anchor: 0, cur: 0, want_col: None,
-            reg: Vec::new(), reg_line: false, last_find: None, search: Vec::new(), search_fwd: true,
+            regs: vec![Reg::default(); HOLE + 1], unnamed: 0, r: 0, last_find: None, search: Vec::new(), search_fwd: true,
             search_word: false, cmdline: None, cmd_op: None, msg: String::new(), rec: None,
             last_change: Vec::new(), replaying: false, last_visual: (0, 0),
         }
@@ -559,12 +601,29 @@ impl Vim {
 
     // ------------------------------------------------------------ Normal mode
 
+    /// A `"x` at `k[*i]` names the register for this command (`self.r`; 0 for
+    /// none or `""`). A count after it multiplies the one before (`2"a3yy`).
+    /// Err is what `normal` or `visual` returns: more keys needed, or a bad name.
+    fn reg_prefix(&mut self, k: &[u16], i: &mut usize, count: &mut Option<usize>) -> Result<(), Option<bool>> {
+        self.r = 0;
+        if k.get(*i) != Some(&(b'"' as u16)) { return Ok(()); }
+        let &r = k.get(*i + 1).ok_or(None)?;
+        if r != b'"' as u16 {
+            slot(r).ok_or(Some(false))?;
+            self.r = r;
+        }
+        *i += 2;
+        if let Some(n) = parse_count(k, i) { *count = Some(count.unwrap_or(1).saturating_mul(n).min(MAX_COUNT)); }
+        Ok(())
+    }
+
     /// Returns None if more keys are needed, Some(is_change) when finished.
     fn normal(&mut self, k: &[u16], c: &Ctx, out: &mut Out) -> Option<bool> {
         let t = c.t;
         let cur = clamp(t, c.caret);
         let mut i = 0;
-        let count1 = parse_count(k, &mut i);
+        let mut count1 = parse_count(k, &mut i);
+        if let Err(r) = self.reg_prefix(k, &mut i, &mut count1) { return r; }
         if i >= k.len() { return None; }
         let key = k[i];
 
@@ -974,7 +1033,50 @@ impl Vim {
 
     // ------------------------------------------------------------ operators
 
-    fn set_reg(&mut self, v: Vec<u16>, line: bool) { self.reg = v; self.reg_line = line; }
+    /// Keep yanked or deleted (`del`) text in the register named with `"x`
+    /// (`"A`-`"Z` append, `"_` keeps nothing). Without one, a yank goes to "0,
+    /// a delete of a line or more to "1 (moving "1-"8 on to "2-"9) and a
+    /// smaller one to "-. `""` then reads that register.
+    fn store(&mut self, text: Vec<u16>, line: bool, del: bool, c: &Ctx, out: &mut Out) {
+        if text.is_empty() { return; } // an empty change (`s` on an empty line) keeps the registers
+        // shortcut: Vim also puts a delete within a line into "1 when its motion is % / ? n N { or };
+        // add a flag from the motion if anyone relies on it.
+        let s = match slot(self.r) {
+            Some(HOLE) => return,
+            Some(s) => s,
+            None if !del => 0,
+            None if line || text.iter().any(|&x| is_nl(x)) => { self.regs[1..=9].rotate_right(1); 1 }
+            None => MINUS,
+        };
+        let reg = &mut self.regs[s];
+        if (b'A' as u16..=b'Z' as u16).contains(&self.r) && !reg.text.is_empty() {
+            // As in Vim: lines win, and lines and characters added to each other
+            // keep a line break between them.
+            if line && !reg.line { reg.text.extend_from_slice(c.nl); }
+            reg.text.extend_from_slice(&text);
+            if reg.line && !line { reg.text.extend_from_slice(c.nl); }
+            reg.line |= line;
+        } else {
+            *reg = Reg { text, line };
+        }
+        if s == CLIP { out.effects.push(Effect::Clip(with_nl(&reg.text, &[CR, LF]))); }
+        self.unnamed = s;
+    }
+
+    /// The slot to put from: the register named with `"x`, else `""`. `"+`
+    /// and `"*` read the clipboard, with the document's line breaks; text that
+    /// ends in one goes in as whole lines, as in Vim.
+    fn fetch(&mut self, c: &Ctx) -> usize {
+        let s = slot(self.r).unwrap_or(self.unnamed);
+        if s == CLIP && self.r != 0 {
+            // shortcut: our own `"+y` of characters ending in a line break comes back as lines;
+            // Vim keeps the kind in a private clipboard format.
+            let text = with_nl(&(c.clip)(), c.nl);
+            let line = text.last().map_or(false, |&x| is_nl(x));
+            self.regs[CLIP] = Reg { text, line };
+        }
+        s
+    }
 
     fn apply(&mut self, op: Op, a: usize, b: usize, kind: Kind, c: &Ctx, out: &mut Out) {
         let t = c.t;
@@ -989,7 +1091,7 @@ impl Vim {
                 // A linewise register always ends in a line break.
                 let mut text = t[s..e2].to_vec();
                 if next.is_none() { text.extend_from_slice(c.nl); }
-                self.set_reg(text, true);
+                self.store(text, true, op != Op::Yank, c, out);
             }
             match op {
                 Op::Delete => {
@@ -1047,7 +1149,7 @@ impl Vim {
         s = s.min(e);
         match op {
             Op::Delete | Op::Change => {
-                self.set_reg(t[s..e].to_vec(), false);
+                self.store(t[s..e].to_vec(), false, true, c, out);
                 out.effects.push(Effect::Edit(s, e, Vec::new()));
                 if op == Op::Change {
                     self.mode = Mode::Insert;
@@ -1060,7 +1162,7 @@ impl Vim {
                 }
             }
             Op::Yank => {
-                self.set_reg(t[s..e].to_vec(), false);
+                self.store(t[s..e].to_vec(), false, false, c, out);
                 let p = clamp(t, s);
                 out.effects.push(Effect::Select(p, p));
             }
@@ -1080,24 +1182,29 @@ impl Vim {
 
     fn put(&mut self, after: bool, n: usize, cur: usize, c: &Ctx, out: &mut Out) {
         let t = c.t;
-        if self.reg.is_empty() { return; }
+        let s = self.fetch(c);
+        let reg = &self.regs[s];
+        if reg.text.is_empty() {
+            self.msg = format!("E353: Nothing in register {}", if self.r == 0 { '"' } else { self.r as u8 as char });
+            return;
+        }
         // Lines put after a last line that has no line break get one in front
         // (and lose their trailing one).
-        let at_end = self.reg_line && after && next_line(t, cur).is_none();
+        let at_end = reg.line && after && next_line(t, cur).is_none();
         // Refuse a paste too big to allocate (`999999p`) rather than abort the editor.
         let mut text = Vec::new();
-        let size = self.reg.len().checked_mul(n).and_then(|x| x.checked_add(c.nl.len()));
+        let size = reg.text.len().checked_mul(n).and_then(|x| x.checked_add(c.nl.len()));
         if size.map_or(true, |x| text.try_reserve_exact(x).is_err()) {
             self.msg = "E342: Out of memory!".into();
             return;
         }
         if at_end { text.extend_from_slice(c.nl); }
-        for _ in 0..n { text.extend_from_slice(&self.reg); }
+        for _ in 0..n { text.extend_from_slice(&reg.text); }
         if at_end {
             if text.ends_with(c.nl) { text.truncate(text.len() - c.nl.len()); }
             else if text.last().map_or(false, |&x| is_nl(x)) { text.pop(); }
         }
-        if self.reg_line {
+        if reg.line {
             let pos = if at_end { t.len() } else if after { next_line(t, cur).unwrap_or(t.len()) } else { line_start(t, cur) };
             // The cursor goes to the first non-blank of the first new line.
             let line_at = if at_end { pos + c.nl.len() } else { pos };
@@ -1170,7 +1277,8 @@ impl Vim {
     fn visual(&mut self, k: &[u16], c: &Ctx, out: &mut Out) -> Option<bool> {
         let t = c.t;
         let mut i = 0;
-        let count = parse_count(k, &mut i);
+        let mut count = parse_count(k, &mut i);
+        if let Err(r) = self.reg_prefix(k, &mut i, &mut count) { return r; }
         if i >= k.len() { return None; }
         let key = k[i];
         let n = count.unwrap_or(1);
@@ -1236,12 +1344,15 @@ impl Vim {
             b'p' | b'P' => {
                 let (s, e) = self.vrange(t);
                 let old = t[s..e].to_vec();
-                let mut ins = self.reg.clone();
-                if line && !self.reg_line { ins.extend_from_slice(c.nl); }
+                let from = self.fetch(c);
+                let mut ins = self.regs[from].text.clone();
+                if line && !self.regs[from].line { ins.extend_from_slice(c.nl); }
                 self.mode = Mode::Normal;
                 out.effects.push(Effect::Edit(s, e, ins));
                 out.effects.push(Effect::Select(s, s));
-                self.set_reg(old, line);
+                // The replaced text goes where a delete without a register would.
+                self.r = 0;
+                self.store(old, line, true, c, out);
             }
             b'r' => {
                 let Some((r, _)) = key_char(k, i + 1) else { return None };
@@ -1478,14 +1589,15 @@ mod tests {
 
     /// A stand-in for the edit control: applies effects to a Vec, checking
     /// that each one is in bounds and leaves surrogate pairs whole.
-    struct Buf { t: Vec<u16>, caret: usize, anchor: usize, v: Vim, saved: bool, quit: Option<bool> }
+    /// `clip` stands in for the Windows clipboard.
+    struct Buf { t: Vec<u16>, caret: usize, anchor: usize, v: Vim, saved: bool, quit: Option<bool>, clip: Vec<u16> }
 
     impl Buf {
-        fn new(s: &str) -> Buf { Buf { t: s.encode_utf16().collect(), caret: 0, anchor: 0, v: Vim::new(), saved: false, quit: None } }
+        fn new(s: &str) -> Buf { Buf { t: s.encode_utf16().collect(), caret: 0, anchor: 0, v: Vim::new(), saved: false, quit: None, clip: Vec::new() } }
         fn text(&self) -> String { String::from_utf16_lossy(&self.t) }
         fn key(&mut self, k: u16) {
             let nl: Vec<u16> = vec![LF];
-            let out = self.v.feed(k, &Ctx { t: &self.t, caret: self.caret, nl: &nl, page: 20 });
+            let out = self.v.feed(k, &Ctx { t: &self.t, caret: self.caret, nl: &nl, page: 20, clip: &|| self.clip.clone() });
             if out.pass {
                 match k {
                     BS => { let p = prev_char(&self.t, self.caret); self.t.drain(p..self.caret); self.caret = p; }
@@ -1516,6 +1628,7 @@ mod tests {
                     Effect::Save => self.saved = true,
                     Effect::Quit(f) => self.quit = Some(f),
                     Effect::SaveQuit => { self.saved = true; self.quit = Some(false); }
+                    Effect::Clip(t) => self.clip = t,
                     _ => {}
                 }
             }
@@ -1634,6 +1747,51 @@ mod tests {
         assert_eq!(run("one two", "wviwcX<Esc>").text(), "one X");
     }
 
+    #[test] fn registers() {
+        // Named registers; "" reads the one written last.
+        assert_eq!(run("a\nb", "\"ayyj\"byy\"ap").text(), "a\nb\na");
+        assert_eq!(run("a\nb", "\"ayyj\"byyp").text(), "a\nb\nb");
+        assert_eq!(run("a\nb\nc\nd\ne", "2\"a2yyG\"ap").text(), "a\nb\nc\nd\ne\na\nb\nc\nd", "counts before and after multiply");
+        // Upper case appends; lines and characters keep a line break between them.
+        assert_eq!(run("a\nb\nc", "\"ayyj\"Ayy\"ap").text(), "a\nb\na\nb\nc");
+        assert_eq!(run("foo bar", "\"aywW\"Ayw$\"ap").text(), "foo barfoo bar");
+        assert_eq!(run("ab\ncd", "\"aylj\"Ayy\"aP").text(), "ab\na\ncd\ncd");
+        assert_eq!(run("a\nb\nc", "\"Add.\"ap").text(), "c\na\nb", ". repeats with the register");
+        // "0 keeps the last yank, "1-"9 the last deletes of lines, "- smaller ones.
+        assert_eq!(run("a\nb\nc", "yyjdd\"0p").text(), "a\nc\na");
+        assert_eq!(run("a\nb\nc\nd", "dddd\"2p").text(), "c\na\nd");
+        assert_eq!(run("ab\ncd", "ddx\"1p\"-p").text(), "d\nacb");
+        // "_ keeps nothing.
+        assert_eq!(run("a\nb", "yyj\"_ddp").text(), "a\na");
+        // Visual mode: the replaced text goes to "- (or "1), so p then swaps.
+        assert_eq!(run("one two", "viw\"ay$\"ap").text(), "one twoone");
+        assert_eq!(run("one two", "\"ayiwwviw\"ap0P").text(), "twoone one");
+        let b = run("abc", "\"bp");
+        assert_eq!((b.text().as_str(), b.v.msg.as_str()), ("abc", "E353: Nothing in register b"));
+    }
+
+    /// "+ and "* are the Windows clipboard, which has CRLF line breaks.
+    #[test] fn clipboard_registers() {
+        let mut b = Buf::new("one\ntwo");
+        b.keys("\"+yj");
+        assert_eq!(String::from_utf16_lossy(&b.clip), "one\r\ntwo\r\n");
+        b.clip = "x\r\ny\r\n".encode_utf16().collect();
+        b.keys("\"*p");
+        assert_eq!(b.text(), "one\nx\ny\ntwo", "ends in a line break: whole lines, in the document's line breaks");
+        b.clip = "z".encode_utf16().collect();
+        b.keys("\"+P");
+        assert_eq!(b.text(), "one\nzx\ny\ntwo");
+        // p reads what "+y last yanked, as Vim does, not the clipboard again.
+        let mut b = Buf::new("a\nb");
+        b.keys("\"+yy");
+        b.clip = "other".encode_utf16().collect();
+        b.keys("jp");
+        assert_eq!(b.text(), "a\nb\na");
+        b.clip.clear();
+        b.keys("\"+p");
+        assert_eq!((b.text().as_str(), b.v.msg.as_str()), ("a\nb\na", "E353: Nothing in register +"));
+    }
+
     #[test] fn search_and_goto() {
         let b = run("foo bar foo baz", "/foo<CR>");
         assert_eq!(b.at(), 8);
@@ -1671,13 +1829,13 @@ mod tests {
 
     #[test] fn undo_is_passed_on() {
         let mut b = Buf::new("abc");
-        let out = b.v.feed(b'u' as u16, &Ctx { t: &b.t, caret: 0, nl: &[LF], page: 20 });
+        let out = b.v.feed(b'u' as u16, &Ctx { t: &b.t, caret: 0, nl: &[LF], page: 20, clip: &Vec::new });
         assert_eq!(out.effects, vec![Effect::Undo]);
     }
 
     #[test] fn clipboard_keys_pass_through() {
         let mut b = Buf::new("abc");
-        let out = b.v.feed(0x16, &Ctx { t: &b.t, caret: 0, nl: &[LF], page: 20 });
+        let out = b.v.feed(0x16, &Ctx { t: &b.t, caret: 0, nl: &[LF], page: 20, clip: &Vec::new });
         assert!(out.pass);
     }
 
@@ -1759,11 +1917,13 @@ mod tests {
             "i(", "a)", "i\"", "2", "3", "😀", "😁", "ß", "\u{1B}", "\u{1B}", "\r", "\u{8}", "\u{4}", "\u{15}", "\u{2}",
             "\u{12}", "\u{F700}", "\u{F701}", "\u{F703}", "\u{F705}", "/a\r", "?b\r", "/😁\r", ":s/a/b/g\r",
             ":%s/b/😀/\r", ":2,3d\r", ":$\r", ":.+1y\r", ":set wrap\r", ":w\r", ":q\r", ":bogus\r",
+            "\"a", "\"A", "\"0", "\"1", "\"-", "\"_", "\"+", "\"*", "\"\"",
         ];
         for case in 0..iters {
             let doc: String = (0..below(40)).map(|_| TEXT[below(TEXT.len())]).collect();
             let keys: Vec<&str> = (0..below(30)).map(|_| KEYS[below(KEYS.len())]).collect();
             let mut b = Buf::new(&doc);
+            b.clip = (0..below(8)).map(|_| TEXT[below(TEXT.len())]).collect::<String>().encode_utf16().collect();
             b.caret = below(b.t.len() + 1);
             if !whole(&b.t, b.caret) { b.caret -= 1; }
             let start = b.caret;

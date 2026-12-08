@@ -47,7 +47,7 @@ If you clone the repository and build the `main` branch, you get the latest v2 f
 
 ### New in v2
 
-- **Vim keys**: Normal, Insert and Visual modes, motions, operators, text objects, `.` repeat, search and `:` commands, with a block cursor and the mode shown in the status bar. See [Vim keys](#vim-keys).
+- **Vim keys**: Normal, Insert and Visual modes, motions, operators, text objects, registers (`"+` is the Windows clipboard), `.` repeat, search and `:` commands, with a block cursor and the mode shown in the status bar. See [Vim keys](#vim-keys).
 - **Plugins**: DLLs dropped into a `plugins` folder next to the exe add features; Vim keys is the first. See [Plugins](#plugins).
 
 ## Install
@@ -87,6 +87,7 @@ Vim keys are a plugin, `vim.dll`. They are on when `plugins\vim.dll` sits next t
 | Operators | `d c y > < g~ gu gU` with any motion or text object, doubled for whole lines (`dd`, `>>`) |
 | Text objects | `iw aw iW aW`, `i" a" i' a'`, `i( a( ib`, `i[ a[`, `i{ a{ iB`, `i< a<` |
 | Edits | `x X s S D C Y r J ~ p P`, `.` repeat, `u` undo |
+| Registers | `"x` before a yank, delete, change or put: `"a`–`"z` (`"A`–`"Z` append), `"0` (last yank), `"1`–`"9` (deletes of a line or more), `"-` (smaller deletes), `"_` (discard), `"+` and `"*` (the Windows clipboard) |
 | Search | `/ ? n N * #` (plain text, wraps around) |
 | Scrolling | `Ctrl+D Ctrl+U Ctrl+B`, `zz zt zb` |
 | Ex commands | `:w :q :q! :wq :x`, `:N` (go to line), `:s/a/b/g` with `%`, `N,M` or `'<,'>` ranges, `:d`, `:y`, `:set wrap` / `nowrap` |
@@ -94,9 +95,9 @@ Vim keys are a plugin, `vim.dll`. They are on when `plugins\vim.dll` sits next t
 Limits, mostly set by the Windows edit control underneath:
 
 - Undo is one level deep. `u` undoes the last change (an insert and its typing count as one), and `u` again or `Ctrl+R` redoes it.
-- One unnamed register, separate from the Windows clipboard. `Ctrl+C`, `Ctrl+V`, `Ctrl+X` and `Ctrl+Z` keep their Windows meaning, and every Notepad shortcut (`Ctrl+F`, `Ctrl+S`, …) still works.
+- Yanks and deletes reach the Windows clipboard only through `"+` or `"*`. `Ctrl+C`, `Ctrl+V`, `Ctrl+X` and `Ctrl+Z` keep their Windows meaning, and every Notepad shortcut (`Ctrl+F`, `Ctrl+S`, …) still works.
 - Search and `:s` match plain text, not regular expressions.
-- No macros, marks, named registers, Replace mode or visual block mode.
+- No macros, marks, Replace mode or visual block mode. No read-only registers (`".`, `":`, `"/`, `"%`), `:registers` or `Ctrl+R` in Insert mode.
 
 ## Plugins
 

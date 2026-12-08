@@ -15,7 +15,23 @@ use n7e_plugin_api::*;
 #[link(name = "user32")]
 extern "system" {
     fn GetKeyState(vk: i32) -> i16;
+    fn GetFocus() -> *mut c_void;
+    fn OpenClipboard(owner: *mut c_void) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn GetClipboardData(format: u32) -> *mut c_void;
+    fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
 }
+#[link(name = "kernel32")]
+extern "system" {
+    fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+    fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+    fn GlobalUnlock(mem: *mut c_void) -> i32;
+    fn GlobalSize(mem: *mut c_void) -> usize;
+    fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+}
+const CF_UNICODETEXT: u32 = 13;
+const GMEM_MOVEABLE: u32 = 2;
 
 struct State {
     host: &'static HostApi,
@@ -64,6 +80,47 @@ fn set_selection(anchor: usize, caret: usize) { (st().host.set_selection)(ctx(),
 fn call_edit(m: u32, w: usize, l: isize) -> isize { (st().host.call_edit)(ctx(), m, w, l) }
 /// The document; valid until the text changes or the callback returns.
 fn text<'a>() -> &'a [u16] { unsafe { (st().host.text)(ctx()).as_slice() } }
+
+// ---------------------------------------------------------------- clipboard (`"+`, `"*`)
+
+/// The clipboard's text; empty if it holds none or another program has it open.
+fn clipboard() -> Vec<u16> {
+    let mut v = Vec::new();
+    unsafe {
+        if OpenClipboard(GetFocus()) == 0 { return v; }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        let p = if h.is_null() { core::ptr::null() } else { GlobalLock(h) as *const u16 };
+        if !p.is_null() {
+            // Up to the NUL, but never past the end of the block.
+            let s = core::slice::from_raw_parts(p, GlobalSize(h) / 2);
+            let n = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+            // Another program's text may be too big to copy: then paste nothing rather than abort.
+            if v.try_reserve_exact(n).is_ok() { v.extend_from_slice(&s[..n]); }
+            GlobalUnlock(h);
+        }
+        CloseClipboard();
+    }
+    v
+}
+
+fn set_clipboard(t: &[u16]) {
+    unsafe {
+        if OpenClipboard(GetFocus()) == 0 { return; }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, (t.len() + 1) * 2);
+        let p = if h.is_null() { core::ptr::null_mut() } else { GlobalLock(h) as *mut u16 };
+        if !p.is_null() {
+            core::ptr::copy_nonoverlapping(t.as_ptr(), p, t.len());
+            *p.add(t.len()) = 0;
+            GlobalUnlock(h);
+            // On success the clipboard owns the memory.
+            if SetClipboardData(CF_UNICODETEXT, h).is_null() { GlobalFree(h); }
+        } else if !h.is_null() {
+            GlobalFree(h);
+        }
+        CloseClipboard();
+    }
+}
 
 // ---------------------------------------------------------------- callbacks
 
@@ -129,10 +186,10 @@ fn key(k: u16) -> bool {
     let before = st().vim.mode;
     let out = if before == Mode::Insert && k != engine::ESC && st().vim.cmdline.is_none() {
         // Typing: the engine only records the key, so ask the host for nothing.
-        st().vim.feed(k, &Ctx { t: &[], caret: 0, nl: &[], page: 1 })
+        st().vim.feed(k, &Ctx { t: &[], caret: 0, nl: &[], page: 1, clip: &clipboard })
     } else {
         let nl = unsafe { (h.line_ending)(h.ctx).as_slice() };
-        let ctx = Ctx { t: text(), caret: caret(), nl, page: (h.visible_lines)(h.ctx).max(1) };
+        let ctx = Ctx { t: text(), caret: caret(), nl, page: (h.visible_lines)(h.ctx).max(1), clip: &clipboard };
         st().vim.feed(k, &ctx)
     };
     for e in out.effects { apply(e); }
@@ -171,6 +228,7 @@ fn apply(e: Effect) {
             st().vim.replaying = false;
         }
         Effect::Wrap(on) => (h.set_wrap)(c, on),
+        Effect::Clip(t) => set_clipboard(&t),
     }
 }
 

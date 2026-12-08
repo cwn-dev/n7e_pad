@@ -40,10 +40,11 @@ const COMMANDS: &[u16] = &[IDM_UNDO, IDM_SELECTALL, IDM_DELETE, IDM_TIMEDATE, ID
                            IDM_ZOOMIN, IDM_ZOOMOUT, IDM_ZOOMRESET];
 
 /// Vim commands, motions and operators, plus Esc and Enter. No ':' so the
-/// monkey can't type ":q" and close the window.
+/// monkey can't type ":q" and close the window, and no '*' so it can't reach
+/// the real clipboard with the "* register.
 const VIM_CHARS: &[char] = &['h', 'j', 'k', 'l', 'w', 'b', 'e', 'W', 'B', 'E', '0', '^', '$', 'x', 'X', 'd', 'c', 'y',
                              'p', 'P', 'J', 'u', 'o', 'O', 'i', 'a', 'A', 'I', '~', 'r', 'v', 'V', '.', '/', '?', 'n',
-                             'N', '*', '#', '%', 'f', 't', ';', ',', 'g', 'G', '{', '}', '<', '>', 's', 'S', 'D', 'C',
+                             'N', '#', '%', 'f', 't', ';', ',', 'g', 'G', '{', '}', '<', '>', 's', 'S', 'D', 'C',
                              '2', '3', '(', '"', '\u{1B}', '\u{1B}', '\r', '\u{12}', '\u{4}', '\u{15}'];
 
 #[test]
