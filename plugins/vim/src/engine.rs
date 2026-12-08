@@ -62,7 +62,7 @@ pub enum Effect {
     /// Feed these keys again (the `.` command).
     Replay(Vec<u16>),
     Wrap(bool),
-    /// Put this text on the Windows clipboard (`"+y`).
+    /// Put this text on the Windows clipboard (`"+y`, `"+d`; Ctrl+C and Ctrl+X in Visual mode).
     Clip(Vec<u16>),
 }
 
@@ -80,7 +80,7 @@ pub struct Ctx<'a> {
     pub nl: &'a [u16],
     /// Number of lines visible in the window (for Ctrl+D / Ctrl+U / Ctrl+B).
     pub page: usize,
-    /// Reads the Windows clipboard's text, for `"+p`. Called only then.
+    /// Reads the Windows clipboard's text, for `"+p` (and Ctrl+V in Visual mode). Called only then.
     pub clip: &'a dyn Fn() -> Vec<u16>,
 }
 
@@ -571,9 +571,19 @@ impl Vim {
             }
             _ => {
                 self.msg.clear();
-                // Clipboard shortcuts and Undo keep their Windows meaning in Normal mode.
-                if self.mode == Mode::Normal && self.keys.is_empty() && matches!(k, 0x03 | 0x16 | 0x18 | 0x1A) {
-                    out.pass = true;
+                // Ctrl+C, Ctrl+X, Ctrl+V and Ctrl+Z keep their Windows meaning. Normal
+                // mode leaves them to the edit control. Visual mode runs `"+y`, `"+d`
+                // and `"+p` on the selection, as Vim's own Windows mappings (mswin.vim)
+                // do, and undoes on Ctrl+Z; each returns to Normal mode.
+                if self.keys.is_empty() && matches!(k, 0x03 | 0x16 | 0x18 | 0x1A) {
+                    match (self.mode, k) {
+                        (Mode::Normal, _) => out.pass = true,
+                        (_, 0x1A) => { self.leave_visual(c, &mut out); out.effects.push(Effect::Undo); }
+                        _ => {
+                            let cmd = match k { 0x03 => b'y', 0x18 => b'd', _ => b'p' };
+                            self.visual(&[b'"' as u16, b'+' as u16, cmd as u16], c, &mut out);
+                        }
+                    }
                     return out;
                 }
                 if k == ESC {
@@ -1342,11 +1352,19 @@ impl Vim {
                 self.join(a, breaks(t, a, b).max(1), c, out);
             }
             b'p' | b'P' => {
+                let from = self.fetch(c);
+                if self.regs[from].text.is_empty() {
+                    // Vim deletes the selection anyway; keep it, as Ctrl+V does with no text on the clipboard.
+                    self.msg = format!("E353: Nothing in register {}", if self.r == 0 { '"' } else { self.r as u8 as char });
+                    return Some(false);
+                }
                 let (s, e) = self.vrange(t);
                 let old = t[s..e].to_vec();
-                let from = self.fetch(c);
                 let mut ins = self.regs[from].text.clone();
                 if line && !self.regs[from].line { ins.extend_from_slice(c.nl); }
+                // A last line with no line break doesn't get one.
+                let ends_nl = |v: &[u16]| v.last().map_or(false, |&x| is_nl(x));
+                if line && !ends_nl(&old) && ends_nl(&ins) { ins.truncate(ins.len() - if ins.ends_with(&[CR, LF]) { 2 } else { 1 }); }
                 self.mode = Mode::Normal;
                 out.effects.push(Effect::Edit(s, e, ins));
                 out.effects.push(Effect::Select(s, s));
@@ -1792,6 +1810,50 @@ mod tests {
         assert_eq!((b.text().as_str(), b.v.msg.as_str()), ("a\nb\na", "E353: Nothing in register +"));
     }
 
+    /// In Visual mode Ctrl+C, Ctrl+X and Ctrl+V are `"+y`, `"+d` and `"+p`, and
+    /// Ctrl+Z undoes; each goes back to Normal mode.
+    #[test] fn clipboard_keys_in_visual_mode() {
+        let clip = |b: &Buf| String::from_utf16_lossy(&b.clip);
+        let mut b = Buf::new("one two\nthree");
+        b.keys("wve\u{3}");
+        assert_eq!((clip(&b).as_str(), b.v.mode, b.at()), ("two", Mode::Normal, 4), "Ctrl+C");
+        b.keys("$p");
+        assert_eq!(b.text(), "one twotwo\nthree", "p puts what Ctrl+C copied");
+        let mut b = Buf::new("one\ntwo\nthree");
+        b.keys("jVk\u{3}");
+        assert_eq!((clip(&b).as_str(), b.v.mode), ("one\r\ntwo\r\n", Mode::Normal), "whole lines, in CRLF");
+        let mut b = Buf::new("one two\nthree");
+        b.keys("wve\u{18}");
+        assert_eq!((b.text().as_str(), clip(&b).as_str(), b.v.mode), ("one \nthree", "two", Mode::Normal), "Ctrl+X");
+        b.keys("p");
+        assert_eq!(b.text(), "one two\nthree", "p puts what Ctrl+X cut");
+        let mut b = Buf::new("one two\nthree");
+        b.clip = "X".encode_utf16().collect();
+        b.keys("wve\u{16}");
+        assert_eq!((b.text().as_str(), b.v.mode), ("one X\nthree", Mode::Normal), "Ctrl+V");
+        let mut b = Buf::new("a\nb\nc");
+        b.clip = "X".encode_utf16().collect();
+        b.keys("jV\u{16}");
+        assert_eq!(b.text(), "a\nX\nc", "over whole lines, the text is a line");
+        let mut b = Buf::new("one\ntwo");
+        b.clip = "X\r\n".encode_utf16().collect();
+        b.keys("jV\u{16}");
+        assert_eq!(b.text(), "one\nX", "a last line with no line break doesn't get one");
+        assert_eq!(run("one\ntwo", "yyjVp").text(), "one\none", "nor from p");
+        let mut b = Buf::new("one\ntwo\n");
+        b.clip = "X".encode_utf16().collect();
+        b.keys("GV\u{16}");
+        assert_eq!(b.text(), "one\ntwo\nX", "nor an empty last line");
+        let mut b = Buf::new("one two");
+        b.keys("v\u{16}");
+        assert_eq!((b.text().as_str(), b.v.mode, b.v.msg.as_str()), ("one two", Mode::Visual, "E353: Nothing in register +"),
+                   "nothing on the clipboard: the selection stays");
+        let mut b = Buf::new("abc");
+        b.keys("vl");
+        let out = b.v.feed(0x1A, &Ctx { t: &b.t, caret: b.caret, nl: &[LF], page: 20, clip: &Vec::new });
+        assert_eq!((out.effects, b.v.mode), (vec![Effect::Select(1, 1), Effect::Undo], Mode::Normal), "Ctrl+Z");
+    }
+
     #[test] fn search_and_goto() {
         let b = run("foo bar foo baz", "/foo<CR>");
         assert_eq!(b.at(), 8);
@@ -1833,10 +1895,16 @@ mod tests {
         assert_eq!(out.effects, vec![Effect::Undo]);
     }
 
+    /// In Normal and Insert mode the edit control gets Ctrl+C, Ctrl+V, Ctrl+X and Ctrl+Z.
     #[test] fn clipboard_keys_pass_through() {
-        let mut b = Buf::new("abc");
-        let out = b.v.feed(0x16, &Ctx { t: &b.t, caret: 0, nl: &[LF], page: 20, clip: &Vec::new });
-        assert!(out.pass);
+        for keys in ["", "i"] {
+            for k in [0x03, 0x16, 0x18, 0x1A] {
+                let mut b = Buf::new("abc");
+                b.keys(keys);
+                let out = b.v.feed(k, &Ctx { t: &b.t, caret: 0, nl: &[LF], page: 20, clip: &Vec::new });
+                assert!(out.pass && out.effects.is_empty(), "{k:#x} after {keys:?}");
+            }
+        }
     }
 
     #[test] fn escape_cancels_pending() {
@@ -1915,7 +1983,7 @@ mod tests {
             "{", "}", "+", "-", "n", "N", "*", "#", "i", "a", "I", "A", "o", "O", "x", "X", "s", "S", "D", "C", "Y", "p",
             "P", "J", "~", "r", "u", ".", "v", "V", "d", "c", "y", ">", "<", "g~", "gu", "gU", "zz", "zt", "iw", "aw",
             "i(", "a)", "i\"", "2", "3", "😀", "😁", "ß", "\u{1B}", "\u{1B}", "\r", "\u{8}", "\u{4}", "\u{15}", "\u{2}",
-            "\u{12}", "\u{F700}", "\u{F701}", "\u{F703}", "\u{F705}", "/a\r", "?b\r", "/😁\r", ":s/a/b/g\r",
+            "\u{12}", "\u{3}", "\u{16}", "\u{18}", "\u{1A}", "\u{F700}", "\u{F701}", "\u{F703}", "\u{F705}", "/a\r", "?b\r", "/😁\r", ":s/a/b/g\r",
             ":%s/b/😀/\r", ":2,3d\r", ":$\r", ":.+1y\r", ":set wrap\r", ":w\r", ":q\r", ":bogus\r",
             "\"a", "\"A", "\"0", "\"1", "\"-", "\"_", "\"+", "\"*", "\"\"",
         ];

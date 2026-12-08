@@ -95,7 +95,7 @@ Vim keys are a plugin, `vim.dll`. They are on when `plugins\vim.dll` sits next t
 Limits, mostly set by the Windows edit control underneath:
 
 - Undo is one level deep. `u` undoes the last change (an insert and its typing count as one), and `u` again or `Ctrl+R` redoes it.
-- Yanks and deletes reach the Windows clipboard only through `"+` or `"*`. `Ctrl+C`, `Ctrl+V`, `Ctrl+X` and `Ctrl+Z` keep their Windows meaning, and every Notepad shortcut (`Ctrl+F`, `Ctrl+S`, …) still works.
+- Yanks and deletes reach the Windows clipboard only through `"+` or `"*`. In Normal and Insert mode `Ctrl+C`, `Ctrl+X`, `Ctrl+V` and `Ctrl+Z` keep their Windows meaning. In Visual mode the first three copy, cut or paste over the selection as `"+y`, `"+d` and `"+p` do, `Ctrl+Z` undoes, and each returns to Normal mode. Every Notepad shortcut (`Ctrl+F`, `Ctrl+S`, …) still works.
 - Search and `:s` match plain text, not regular expressions.
 - No macros, marks, Replace mode or visual block mode. No read-only registers (`".`, `":`, `"/`, `"%`), `:registers` or `Ctrl+R` in Insert mode.
 
