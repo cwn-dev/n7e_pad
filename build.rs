@@ -2,7 +2,8 @@
 //! per-monitor-v2 DPI awareness) and the app icon without rc.exe or windres.
 //!
 //! We emit a small COFF object containing a `.rsrc` section (RT_MANIFEST 1,
-//! RT_GROUP_ICON 1 and its RT_ICON images, from assets/n7e.ico) and hand it
+//! RT_GROUP_ICON 1 and its RT_ICON images, from assets/n7e.ico, and
+//! RT_VERSION 1, the name and description Explorer and Task Manager show) and hand it
 //! to the linker. Regenerate the .ico with tools/make-icon.ps1.
 
 use std::{env, fs, path::PathBuf};
@@ -37,10 +38,71 @@ fn rd16(b: &[u8], o: usize) -> u16 { u16::from_le_bytes([b[o], b[o + 1]]) }
 fn rd32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }
 
 const RT_ICON: u32 = 3;
+const RT_VERSION: u32 = 16;
 const RT_GROUP_ICON: u32 = 14;
 const RT_MANIFEST: u32 = 24;
 
 struct Res { ty: u32, id: u32, lang: u32, data: Vec<u8> }
+
+/// Shown by Explorer's Properties > Details and by Task Manager, which lists
+/// the process under its FileDescription.
+const PRODUCT_NAME: &str = "n7e_pad";
+const FILE_DESCRIPTION: &str = "n7e_pad text editor";
+
+fn pad4(v: &mut Vec<u8>) { while v.len() % 4 != 0 { v.push(0); } }
+
+/// One VS_VERSIONINFO node: wLength, wValueLength, wType, the key (UTF-16,
+/// null-terminated), the value and the children, each 32-bit aligned.
+/// `value_len` is in bytes for binary values and in characters for text.
+fn ver_node(key: &str, text: bool, value: &[u8], value_len: u16, children: &[Vec<u8>]) -> Vec<u8> {
+    let mut v = vec![0; 6];
+    for c in key.encode_utf16().chain([0]) { u16le(&mut v, c); }
+    pad4(&mut v);
+    v.extend_from_slice(value);
+    for c in children { pad4(&mut v); v.extend_from_slice(c); }
+    let len = v.len() as u16;
+    v[0..2].copy_from_slice(&len.to_le_bytes());
+    v[2..4].copy_from_slice(&value_len.to_le_bytes());
+    v[4..6].copy_from_slice(&(text as u16).to_le_bytes());
+    v
+}
+
+fn ver_string(key: &str, val: &str) -> Vec<u8> {
+    let mut b = Vec::new();
+    for c in val.encode_utf16().chain([0]) { u16le(&mut b, c); }
+    ver_node(key, true, &b, (b.len() / 2) as u16, &[])
+}
+
+/// The RT_VERSION resource: fixed file info plus British English / Unicode strings.
+fn version_resource(version: &str) -> Vec<u8> {
+    // "1.2.3" or "1.2.3-rc1" -> [1, 2, 3, 0]
+    let mut n = [0u16; 4];
+    for (slot, part) in n.iter_mut().zip(version.split('.')) {
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        *slot = digits.parse().unwrap_or(0);
+    }
+    let ms = (n[0] as u32) << 16 | n[1] as u32;
+    let ls = (n[2] as u32) << 16 | n[3] as u32;
+    let mut fixed = Vec::new();
+    for x in [0xFEEF_04BD, 0x0001_0000, ms, ls, ms, ls, // signature, struct version, file and product version
+              0x3F, 0, 0x0004_0004, 1, 0, 0, 0] {     // flags mask, flags, VOS_NT_WINDOWS32, VFT_APP, subtype, date
+        u32le(&mut fixed, x);
+    }
+    let exe = format!("{PRODUCT_NAME}.exe");
+    let table = ver_node("080904B0", true, &[], 0, &[
+        ver_string("FileDescription", FILE_DESCRIPTION),
+        ver_string("FileVersion", version),
+        ver_string("InternalName", PRODUCT_NAME),
+        ver_string("OriginalFilename", &exe),
+        ver_string("ProductName", PRODUCT_NAME),
+        ver_string("ProductVersion", version),
+    ]);
+    let strings = ver_node("StringFileInfo", true, &[], 0, &[table]);
+    let mut lang = Vec::new();
+    u16le(&mut lang, 0x0809); u16le(&mut lang, 0x04B0);
+    let vars = ver_node("VarFileInfo", true, &[], 0, &[ver_node("Translation", false, &lang, 4, &[])]);
+    ver_node("VS_VERSION_INFO", false, &fixed, fixed.len() as u16, &[strings, vars])
+}
 
 /// Splits an .ico file into RT_ICON images (ids 1..=n) plus the RT_GROUP_ICON
 /// directory (id 1) that points at them by id instead of file offset.
@@ -126,6 +188,7 @@ fn main() {
 
     let mut res = vec![Res { ty: RT_MANIFEST, id: 1, lang: 0x0409, data: MANIFEST.as_bytes().to_vec() }];
     icon_resources(&fs::read("assets/n7e.ico").expect("assets/n7e.ico"), &mut res);
+    res.push(Res { ty: RT_VERSION, id: 1, lang: 0x0809, data: version_resource(&version) });
     let (s, relocs) = rsrc_section(&mut res);
 
     // ---- COFF object: one .rsrc section, its relocations, one section symbol ----
