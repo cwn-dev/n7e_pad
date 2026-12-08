@@ -518,6 +518,7 @@ pub const IDC_ARROW: *const u16 = 32512 as *const u16;
 pub const IDI_APPLICATION: *const u16 = 32512 as *const u16;
 pub const VK_SHIFT: i32 = 0x10;
 pub const VK_CONTROL: i32 = 0x11;
+pub const VK_TAB: u16 = 0x09;
 pub const VK_F3: u16 = 0x72;
 pub const VK_F5: u16 = 0x74;
 pub const VK_ADD: u16 = 0x6B;

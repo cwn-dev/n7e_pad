@@ -124,6 +124,96 @@ pub fn prev_word_start(t: &[u16], caret: usize) -> usize {
     i
 }
 
+/// What Tab or Shift+Tab does to the caret's line, or to every line the
+/// selection touches except one it only reaches the start of: Tab puts a tab
+/// before each non-empty line, Shift+Tab takes one tab stop's worth of
+/// indentation off each (Vim keys' `>` and `<` do the same). `shift_text`
+/// gives the new text.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Shift {
+    /// `t[from..to]`, from the first changed line to the end of the last,
+    /// becomes `len` characters.
+    pub from: usize,
+    pub to: usize,
+    pub len: usize,
+    /// The selection afterwards, ends in the order given. A position inside
+    /// removed indentation moves to where it started; one at a line start
+    /// stays in front of an added tab.
+    pub sel: (usize, usize),
+}
+
+/// Plan Tab (`indent`) or Shift+Tab for the selection `anchor`..`caret`;
+/// `None` if no line changes.
+pub fn shift(t: &[u16], anchor: usize, caret: usize, indent: bool) -> Option<Shift> {
+    let (a, b) = (anchor.min(t.len()), caret.min(t.len()));
+    let end = a.max(b);
+    let mut ls = line_start(t, a.min(b));
+    let (mut from, mut to, mut grow, mut da, mut db) = (None, 0, 0isize, 0isize, 0isize);
+    loop {
+        let le = line_end(t, ls);
+        let (cut, add) = line_edit(t, ls, le, indent);
+        if cut + add > 0 {
+            from.get_or_insert(ls);
+            to = le;
+            grow += add as isize - cut as isize;
+            // Only text after the line start moves a position.
+            let moved = |p: usize| if p > ls { add as isize - cut.min(p - ls) as isize } else { 0 };
+            da += moved(a);
+            db += moved(b);
+        }
+        match after(t, le) { Some(nx) if nx < end => ls = nx, _ => break }
+    }
+    let from = from?;
+    let at = |p: usize, d: isize| (p as isize + d) as usize;
+    Some(Shift { from, to, len: at(to - from, grow), sel: (at(a, da), at(b, db)) })
+}
+
+/// The text that replaces `t[o.from..o.to]`, added to `out`.
+pub fn shift_text(t: &[u16], o: &Shift, indent: bool, out: &mut Vec<u16>) {
+    let mut ls = o.from;
+    while ls < o.to {
+        let le = line_end(t, ls);
+        let (cut, add) = line_edit(t, ls, le, indent);
+        let nx = after(t, le).map_or(o.to, |nx| nx.min(o.to));
+        if add > 0 { out.push(TAB); }
+        out.extend_from_slice(&t[ls + cut..nx]);
+        ls = nx;
+    }
+}
+
+/// (characters cut, tabs added) at the start of the line `ls..le`.
+fn line_edit(t: &[u16], ls: usize, le: usize, indent: bool) -> (usize, usize) {
+    if indent { (0, (le > ls) as usize) } else { (indent_step(t, ls), 0) }
+}
+
+/// One tab stop's worth of indentation at the line start `i`: a tab, or up
+/// to 8 spaces and the tab after them if there are fewer.
+fn indent_step(t: &[u16], i: usize) -> usize {
+    let mut n = 0;
+    while n < 8 && t.get(i + n) == Some(&SPACE) { n += 1; }
+    if n < 8 && t.get(i + n) == Some(&TAB) { n += 1; }
+    n
+}
+
+/// Start of the line `p` is on. Between the CR and LF of a CRLF counts as
+/// the end of its line.
+fn line_start(t: &[u16], p: usize) -> usize {
+    let mut p = p.min(t.len());
+    if p > 0 && t[p - 1] == CR && t.get(p) == Some(&LF) { p -= 1; }
+    t[..p].iter().rposition(|&c| c == CR || c == LF).map_or(0, |i| i + 1)
+}
+
+/// Where the line starting at `ls` ends: its line break, or the end of the text.
+fn line_end(t: &[u16], ls: usize) -> usize {
+    t[ls..].iter().position(|&c| c == CR || c == LF).map_or(t.len(), |j| ls + j)
+}
+
+/// Start of the line after the line break at `le`, if there is one.
+fn after(t: &[u16], le: usize) -> Option<usize> {
+    let c = *t.get(le)?;
+    Some(if c == CR && t.get(le + 1) == Some(&LF) { le + 2 } else { le + 1 })
+}
+
 pub const ZOOM_MIN: u32 = 10;
 pub const ZOOM_MAX: u32 = 500;
 

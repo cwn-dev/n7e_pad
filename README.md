@@ -117,6 +117,7 @@ The plugin gets the keystrokes and mouse clicks sent to the text area, and a cal
 ## Differences by design
 
 - Plugins: DLLs in a `plugins` folder next to `n7e_pad.exe` add features, and Vim keys come as one (see [Plugins](#plugins)). Help > About lists them. Without a `plugins` folder, n7e pad behaves like the original.
+- Tab with text selected indents the selected lines instead of replacing the selection. Shift+Tab removes one level of indentation (a tab, or up to 8 spaces) from the current line or every selected line. In the original, both type a tab over the selection.
 - The editor calls itself n7e_pad, not Notepad: in the title bar (`Untitled - n7e_pad`), message boxes, Help > About n7e_pad and the Go To warning.
 - There is no Search with Bing item (Ctrl+E) in the Edit menu.
 - There is no Send Feedback item in the Help menu.
@@ -178,7 +179,7 @@ The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`, with the 
 |---|---|
 | `src/main.rs` | Window, menus, accelerators, commands, find/replace, Go To dialog |
 | `src/plugins.rs` | Loads `plugins\*.dll` and implements the editor's side of the plugin API |
-| `src/logic.rs` | Find/replace, word deletion, command-line parsing and other pure text logic |
+| `src/logic.rs` | Find/replace, word deletion, indenting, command-line parsing and other pure text logic |
 | `plugin_api/` | The plugin ABI: C-compatible structs and constants shared by the editor and plugins |
 | `plugins/vim/` | The Vim keys plugin (`vim.dll`): a key-by-key engine with no Win32 calls, its tests, and the adapter to the plugin API |
 | `plugins/testplug/` | A plugin used only by the end-to-end tests |

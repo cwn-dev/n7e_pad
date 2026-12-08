@@ -411,6 +411,70 @@ fn ctrl_backspace_deletes_the_previous_word() {
     pad.close_discarding();
 }
 
+/// Shift+Tab's command. (The key itself can't be sent: a posted key carries no Shift state.)
+#[test]
+fn shift_tab_outdents_the_line_or_the_selected_lines() {
+    let d = TempDir::new("outdent");
+    let pad = Pad::open(&d.file("o.txt", b"\t\tone\r\n    two\r\nthree\r\n\tfour"));
+    pad.wait_visible();
+    // The caret's line, from anywhere in it.
+    pad.set_sel(4, 4);
+    pad.command(IDM_OUTDENT);
+    assert_eq!(pad.text(), "\tone\r\n    two\r\nthree\r\n\tfour");
+    assert_eq!(pad.sel(), (3, 3));
+    assert!(pad.modified() && pad.title().starts_with('*'));
+    // Every selected line, as one undo step.
+    pad.command(IDM_SELECTALL);
+    pad.command(IDM_OUTDENT);
+    assert_eq!(pad.text(), "one\r\ntwo\r\nthree\r\nfour");
+    assert_eq!(pad.sel(), (0, 21));
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "\tone\r\n    two\r\nthree\r\n\tfour");
+    // A backward selection keeps the caret at its start; the line it doesn't reach stays.
+    pad.set_sel(12, 1);
+    pad.command(IDM_OUTDENT);
+    assert_eq!(pad.text(), "one\r\ntwo\r\nthree\r\n\tfour");
+    assert_eq!((pad.sel(), pad.caret()), ((0, 7), 0));
+    // An unindented line: nothing happens.
+    pad.set_sel(12, 12);
+    pad.command(IDM_OUTDENT);
+    assert_eq!(pad.text(), "one\r\ntwo\r\nthree\r\n\tfour");
+    assert_eq!(pad.sel(), (12, 12));
+    pad.close_discarding();
+}
+
+#[test]
+fn tab_indents_the_selected_lines() {
+    let d = TempDir::new("indent");
+    let pad = Pad::open(&d.file("i.txt", b"one\r\ntwo\r\n\r\nthree"));
+    pad.wait_visible();
+    // With no selection, Tab types a tab.
+    pad.set_sel(1, 1);
+    pad.type_text("\t");
+    assert_eq!(pad.text(), "o\tne\r\ntwo\r\n\r\nthree");
+    pad.command(IDM_UNDO);
+    // A selection within a line indents that line.
+    pad.set_sel(0, 2);
+    pad.type_text("\t");
+    assert_eq!(pad.text(), "\tone\r\ntwo\r\n\r\nthree");
+    assert_eq!(pad.sel(), (0, 3));
+    pad.command(IDM_UNDO);
+    // Across lines it indents each non-empty line, as one undo step.
+    pad.command(IDM_SELECTALL);
+    pad.type_text("\t");
+    assert_eq!(pad.text(), "\tone\r\n\ttwo\r\n\r\n\tthree");
+    assert_eq!(pad.sel(), (0, 20));
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "one\r\ntwo\r\n\r\nthree");
+    // Shift+Tab takes it off again.
+    pad.command(IDM_SELECTALL);
+    pad.type_text("\t");
+    pad.command(IDM_OUTDENT);
+    assert_eq!(pad.text(), "one\r\ntwo\r\n\r\nthree");
+    assert_eq!(pad.sel(), (0, 17));
+    pad.close_discarding();
+}
+
 #[test]
 fn time_date_inserts_text() {
     let pad = Pad::empty();

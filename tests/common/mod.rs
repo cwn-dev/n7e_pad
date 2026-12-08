@@ -135,6 +135,7 @@ pub const EM_GETSEL: u32 = 0x00B0;
 pub const EM_SETSEL: u32 = 0x00B1;
 pub const EM_GETMODIFY: u32 = 0x00B8;
 pub const EM_CANUNDO: u32 = 0x00C6;
+pub const EM_GETCARETINDEX: u32 = 0x1512;
 pub const BM_GETCHECK: u32 = 0x00F0;
 pub const BM_CLICK: u32 = 0x00F5;
 
@@ -164,6 +165,7 @@ pub const IDM_ZOOMOUT: u16 = 35;
 pub const IDM_ZOOMRESET: u16 = 36;
 pub const IDM_ABOUT: u16 = 65;
 pub const IDM_DELETE: u16 = 771;
+pub const IDM_OUTDENT: u16 = 1000;
 
 const SMTO_ABORTIFHUNG: u32 = 2;
 pub const TIMEOUT: Duration = Duration::from_secs(10);
@@ -327,6 +329,8 @@ impl Pad {
         (r & 0xFFFF, (r >> 16) & 0xFFFF)
     }
     pub fn set_sel(&self, s: usize, e: isize) { send(self.edit(), EM_SETSEL, s, e); }
+    /// Which end of the selection the caret is at.
+    pub fn caret(&self) -> usize { send(self.edit(), EM_GETCARETINDEX, 0, 0) }
     pub fn caret_to_end(&self) { let n = self.text().encode_utf16().count(); self.set_sel(n, n as isize); }
 
     /// Type text into the edit control as WM_CHARs.

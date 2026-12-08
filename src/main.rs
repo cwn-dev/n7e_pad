@@ -52,6 +52,8 @@ const IDM_CUT: u16 = 768;
 const IDM_COPY: u16 = 769;
 const IDM_PASTE: u16 = 770;
 const IDM_DELETE: u16 = 771;
+// n7e pad's own commands (v2), numbered clear of the original's.
+const IDM_OUTDENT: u16 = 1000; // Shift+Tab
 
 const ID_EDIT: isize = 15; // same control id as the original (0xf)
 const ID_STATUS: isize = 16;
@@ -241,6 +243,8 @@ unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -
     match m {
         // Ctrl+Backspace arrives as WM_CHAR 0x7F; delete the previous word instead of inserting a box.
         WM_CHAR if w == 0x7F => { delete_prev_word(); return 0; }
+        // Tab indents the selected lines rather than replacing the selection.
+        WM_CHAR if w == 9 && app_has_selection() => { shift_lines(true); return 0; }
         WM_MOUSEWHEEL if GetKeyState(VK_CONTROL) < 0 => {
             let r = edit_call(h, m, w, l);
             update_status(true);
@@ -309,6 +313,22 @@ fn delete_prev_word() {
     let start = with_text(|t| logic::prev_word_start(t, s));
     unsafe { send(app().edit, EM_SETSEL, start, s as isize) };
     replace_sel(Vec::new());
+}
+
+/// Tab (`indent`) or Shift+Tab on the selected lines, as one undo step,
+/// keeping the caret at its end of the selection.
+fn shift_lines(indent: bool) {
+    let (s, e) = get_sel();
+    let caret = unsafe { send(app().edit, EM_GETCARETINDEX, 0, 0) } as usize;
+    let (anchor, caret) = if caret == s && s != e { (e, s) } else { (s, e) };
+    let Some(o) = with_text(|t| logic::shift(t, anchor, caret, indent)) else { return };
+    // Select All makes this a copy of the whole document. +1: room for the NUL.
+    let mut new = Vec::new();
+    if new.try_reserve_exact(o.len + 1).is_err() { out_of_memory(); return; }
+    with_text(|t| logic::shift_text(t, &o, indent, &mut new));
+    unsafe { send(app().edit, EM_SETSEL, o.from, o.to as isize) };
+    replace_sel(new);
+    set_sel(o.sel.0, o.sel.1);
 }
 
 fn create_edit() -> HWND {
@@ -952,6 +972,7 @@ fn command(id: u16) {
         IDM_GOTO => goto_line(),
         IDM_SELECTALL => unsafe { send(a.edit, EM_SETSEL, 0, -1); }
         IDM_TIMEDATE => insert_time_date(),
+        IDM_OUTDENT => shift_lines(false),
         IDM_WRAP => toggle_wrap(),
         IDM_FONT => choose_font(),
         IDM_STATUSBAR => show_status(!a.s.status_bar),
@@ -1052,6 +1073,8 @@ fn build_accel() -> HACCEL {
         ACCEL { fVirt: c, key: VK_SUBTRACT, cmd: IDM_ZOOMOUT },
         ACCEL { fVirt: c, key: b'0' as u16, cmd: IDM_ZOOMRESET },
         ACCEL { fVirt: c, key: VK_NUMPAD0, cmd: IDM_ZOOMRESET },
+        // Not the original's: there Shift+Tab types a tab, like Tab.
+        ACCEL { fVirt: FVIRTKEY | FSHIFT, key: VK_TAB, cmd: IDM_OUTDENT },
     ];
     unsafe { CreateAcceleratorTableW(t.as_ptr(), t.len() as i32) }
 }

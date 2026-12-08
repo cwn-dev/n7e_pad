@@ -114,6 +114,53 @@ fn ref_replace_all(t: &[u16], p: &[u16], r: &[u16], fold: Option<&[u16]>) -> Opt
     if n == 0 { None } else { Some((out, n)) }
 }
 
+/// Tab (`indent`) or Shift+Tab the slow way: split into lines, give each
+/// touched non-empty line a tab or cut its indentation by columns (up to the
+/// first tab stop), and map the selection.
+fn ref_shift(t: &[u16], a: usize, b: usize, indent: bool) -> Option<(Vec<u16>, (usize, usize))> {
+    let (cr, lf, sp, tab) = (b'\r' as u16, b'\n' as u16, b' ' as u16, b'\t' as u16);
+    let (a, b) = (a.min(t.len()), b.min(t.len()));
+    // Lines as (start, start of the next one), CRLF as one break.
+    let mut lines = Vec::new();
+    let (mut start, mut i) = (0, 0);
+    while i < t.len() {
+        if t[i] == cr || t[i] == lf {
+            i += if t[i] == cr && t.get(i + 1) == Some(&lf) { 2 } else { 1 };
+            lines.push((start, i));
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    lines.push((start, t.len()));
+    let line_of = |p: usize| lines.iter().rposition(|&(ls, _)| ls <= p).unwrap();
+    let (s, e) = (a.min(b), a.max(b));
+    let (first, mut last) = (line_of(s), line_of(e));
+    if last > first && lines[last].0 == e { last -= 1; }
+    let (mut out, mut cuts, mut adds) = (Vec::new(), Vec::new(), Vec::new());
+    for (k, &(ls, next)) in lines.iter().enumerate() {
+        let mut j = ls;
+        let touched = (first..=last).contains(&k);
+        if touched && indent && ls < t.len() && t[ls] != cr && t[ls] != lf {
+            out.push(tab);
+            adds.push(ls);
+        }
+        if touched && !indent {
+            let mut col = 0;
+            while j < next && col < 8 && (t[j] == sp || t[j] == tab) {
+                col = if t[j] == tab { 8 } else { col + 1 };
+                j += 1;
+            }
+        }
+        if j > ls { cuts.push((ls, j)); }
+        out.extend_from_slice(&t[j..next]);
+    }
+    if cuts.is_empty() && adds.is_empty() { return None; }
+    let map = |p: usize| p + adds.iter().filter(|&&c| c < p).count()
+        - cuts.iter().map(|&(c, d)| if p >= d { d - c } else if p > c { p - c } else { 0 }).sum::<usize>();
+    Some((out, (map(a), map(b))))
+}
+
 // ---------------------------------------------------------------- properties
 
 #[test]
@@ -181,6 +228,30 @@ fn fuzz_prev_word_start() {
         if breaks > 0 {
             assert!(cut == [b'\r' as u16, b'\n' as u16] || cut.len() == 1, "case {i}: deleted {cut:?}");
         }
+    }
+}
+
+#[test]
+fn fuzz_shift_matches_reference() {
+    let mut r = rng("shift");
+    // Mostly blanks and line breaks, so lines are often indented, sometimes by more than 8.
+    let alpha = [b' ' as u16, b' ' as u16, b' ' as u16, b'\t' as u16, b'\t' as u16, b'\r' as u16, b'\n' as u16,
+                 b'a' as u16, 0xA0, 0xD83D, 0xDE00];
+    for i in 0..iters() {
+        let t: Vec<u16> = (0..r.below(40)).map(|_| r.pick(&alpha)).collect();
+        let (a, b) = (r.below(t.len() + 3), r.below(t.len() + 3));
+        let indent = r.chance(2);
+        let want = ref_shift(&t, a, b, indent);
+        let Some(o) = shift(&t, a, b, indent) else {
+            assert_eq!(want, None, "case {i}: no change to {t:?} with {a}..{b}, indent={indent}");
+            continue;
+        };
+        assert!(o.from < o.to && o.to <= t.len(), "case {i}: {o:?}");
+        let mut new = t[..o.from].to_vec();
+        shift_text(&t, &o, indent, &mut new);
+        assert_eq!(new.len(), o.from + o.len, "case {i}: shift_text's length");
+        new.extend_from_slice(&t[o.to..]);
+        assert_eq!(Some((new, o.sel)), want, "case {i}: {t:?} with {a}..{b}, indent={indent}");
     }
 }
 

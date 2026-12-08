@@ -37,7 +37,7 @@ fn seed() -> u64 {
 const VK_KEYS: &[usize] = &[0x25, 0x26, 0x27, 0x28, 0x24, 0x23, 0x2E, 0x21, 0x22]; // arrows, Home, End, Del, PgUp, PgDn
 const CHARS: &[char] = &['a', 'Z', ' ', '\t', '\r', '\u{7F}', '\u{8}', 'é', 'Σ', '中', '.', '_', '\u{FEFF}'];
 const COMMANDS: &[u16] = &[IDM_UNDO, IDM_SELECTALL, IDM_DELETE, IDM_TIMEDATE, IDM_WRAP, IDM_STATUSBAR,
-                           IDM_ZOOMIN, IDM_ZOOMOUT, IDM_ZOOMRESET];
+                           IDM_ZOOMIN, IDM_ZOOMOUT, IDM_ZOOMRESET, IDM_OUTDENT];
 
 /// Vim commands, motions and operators, plus Esc and Enter. No ':' so the
 /// monkey can't type ":q" and close the window, and no '*', Ctrl+C, Ctrl+X or

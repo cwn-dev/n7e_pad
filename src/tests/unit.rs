@@ -146,6 +146,63 @@ fn prev_word() {
     assert_eq!(pws("über", 4), 0, "non-ASCII counts as a word character");
 }
 
+// ---------------------------------------------------------------- Shift+Tab
+
+/// Tab (`indent`) or Shift+Tab on `s` with the selection `anchor`..`caret`: the new text and selection.
+fn sh(s: &str, anchor: usize, caret: usize, indent: bool) -> Option<(String, (usize, usize))> {
+    let t = w(s);
+    let o = shift(&t, anchor, caret, indent)?;
+    let mut new = t[..o.from].to_vec();
+    shift_text(&t, &o, indent, &mut new);
+    assert_eq!(new.len(), o.from + o.len);
+    new.extend_from_slice(&t[o.to..]);
+    Some((String::from_utf16(&new).unwrap(), o.sel))
+}
+
+fn od(s: &str, anchor: usize, caret: usize) -> Option<(String, (usize, usize))> { sh(s, anchor, caret, false) }
+
+fn some(s: &str, sel: (usize, usize)) -> Option<(String, (usize, usize))> { Some((s.into(), sel)) }
+
+#[test]
+fn shift_tab_outdents_the_caret_line() {
+    assert_eq!(od("\t\tone", 4, 4), some("\tone", (3, 3)), "from anywhere in the line");
+    assert_eq!(od("\tone", 0, 0), some("one", (0, 0)), "from the line start");
+    assert_eq!(od("\t\tx", 1, 1), some("\tx", (0, 0)), "a caret inside the cut goes to its start");
+    assert_eq!(od("    four", 8, 8), some("four", (4, 4)), "fewer than 8 spaces");
+    assert_eq!(od("          ten", 13, 13), some("  ten", (5, 5)), "at most 8 spaces");
+    assert_eq!(od("  \tx", 4, 4), some("x", (1, 1)), "spaces and the tab that ends their tab stop");
+    assert_eq!(od("\t  x", 4, 4), some("  x", (3, 3)), "a tab, and nothing after it");
+    assert_eq!(od("\tx\ty", 3, 3), some("x\ty", (2, 2)), "only indentation, not a tab after text");
+    assert_eq!(od("a\n\tb\nc", 3, 3), some("a\nb\nc", (2, 2)), "only the caret's line");
+    assert_eq!(od("x\ty", 2, 2), None, "nothing to remove");
+    assert_eq!(od("\u{A0}x", 1, 1), None, "a no-break space isn't indentation");
+    assert_eq!(od("", 0, 0), None);
+    assert_eq!(od("one", 99, 99), None, "a caret past the end is clamped");
+    assert_eq!(od("\tone", 99, 99), some("one", (3, 3)));
+}
+
+#[test]
+fn shift_tab_outdents_every_selected_line() {
+    let t = "\ta\r\n\tb\r\n\tc";
+    assert_eq!(od(t, 1, 6), some("a\r\nb\r\n\tc", (0, 4)), "each line the selection touches");
+    assert_eq!(od(t, 6, 1), some("a\r\nb\r\n\tc", (4, 0)), "a backward selection stays backward");
+    assert_eq!(od(t, 0, 4), some("a\r\n\tb\r\n\tc", (0, 3)), "not a line the selection only reaches the start of");
+    assert_eq!(od(t, 0, 5), some("a\r\nb\r\n\tc", (0, 3)), "but one it goes into");
+    assert_eq!(od("\ta\nb\n  c\n", 0, 9), some("a\nb\nc\n", (0, 6)), "an unindented line between stays");
+    assert_eq!(od("\ta\r\tb", 0, 5), some("a\rb", (0, 3)), "a lone CR ends a line");
+    assert_eq!(od("\ta\r\n\tb", 3, 3), some("a\r\n\tb", (2, 2)), "between CR and LF is the end of the line");
+}
+
+#[test]
+fn tab_indents_every_selected_line() {
+    let t = "a\r\nb\r\n\r\nc";
+    assert_eq!(sh(t, 0, 9, true), some("\ta\r\n\tb\r\n\r\n\tc", (0, 12)), "not an empty line");
+    assert_eq!(sh(t, 1, 3, true), some("\ta\r\nb\r\n\r\nc", (2, 4)), "not a line the selection only reaches the start of");
+    assert_eq!(sh(t, 4, 0, true), some("\ta\r\n\tb\r\n\r\nc", (6, 0)), "a line start stays in front of its new tab");
+    assert_eq!(sh("\r\n\r\n", 0, 4, true), None, "only empty lines");
+    assert_eq!(sh("ab", 1, 2, true), some("\tab", (2, 3)), "a selection within a line");
+}
+
 // ---------------------------------------------------------------- zoom, URL, names
 
 #[test]
