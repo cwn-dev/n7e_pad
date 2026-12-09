@@ -102,6 +102,8 @@ pub struct App {
     status_title: bool,
     /// A plugin asked for a block caret.
     caret_block: bool,
+    /// The scroll bars `layout()` last kept in view: (vertical, horizontal).
+    bars: (bool, bool),
 }
 
 struct Global(UnsafeCell<Option<App>>);
@@ -238,8 +240,21 @@ unsafe fn edit_call(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let a = app();
     a.edit_depth += 1;
     let r = CallWindowProcW(a.edit_proc, h, m, w, l);
-    app().edit_depth -= 1;
+    let a = app();
+    a.edit_depth -= 1;
+    // After WM_NCDESTROY the control is gone.
+    if a.edit_depth == 0 && h == a.edit && m != WM_NCDESTROY && scroll_needed() != a.bars { layout(); }
     r
+}
+
+/// Which scroll bars have something to scroll: (vertical, horizontal).
+fn scroll_needed() -> (bool, bool) {
+    let a = app();
+    let needed = |bar| unsafe {
+        let mut si = SCROLLINFO { cbSize: core::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_RANGE | SIF_PAGE, ..Default::default() };
+        GetScrollInfo(a.edit, bar, &mut si) != 0 && si.nMax - si.nMin >= si.nPage as i32
+    };
+    (needed(SB_VERT), !a.s.wrap && needed(SB_HORZ))
 }
 
 unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -350,7 +365,7 @@ fn shift_lines(indent: bool) {
 
 fn create_edit() -> HWND {
     let a = app();
-    let mut style = WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL;
+    let mut style = WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL;
     if !a.s.wrap { style |= WS_HSCROLL | ES_AUTOHSCROLL; }
     unsafe {
         let e = CreateWindowExW(0, wz!("Edit"), wz!(""), style, 0, 0, 0, 0, a.hwnd, ID_EDIT, a.hinst, null_mut());
@@ -490,7 +505,14 @@ fn layout() {
             sb_h = r.bottom - r.top;
             set_status_parts();
         }
-        MoveWindow(a.edit, 0, 0, rc.right, (rc.bottom - sb_h).max(0), 1);
+        // The control can only grey out a scroll bar with nothing to scroll, and
+        // stops updating one that is hidden, so such a bar goes past the edge.
+        a.bars = scroll_needed();
+        let dpi = GetDpiForWindow(a.edit);
+        let w = rc.right + if a.bars.0 { 0 } else { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) };
+        let h = (rc.bottom - sb_h).max(0) + if a.bars.1 || a.s.wrap { 0 } else { GetSystemMetricsForDpi(SM_CYHSCROLL, dpi) };
+        // Under the status bar, which then covers the horizontal one.
+        SetWindowPos(a.edit, HWND_BOTTOM, 0, 0, w, h, SWP_NOACTIVATE);
     }
 }
 
@@ -1209,7 +1231,7 @@ fn main() {
             title_dirty: false, last_status: (-1, -1, 0), edit_proc: 0, caret_hook: 0, dev_mode: 0, dev_names: 0,
             edit_depth: 0, plugins: Vec::new(), plugin_files: Vec::new(), in_plugin: false,
             text_lock: 0, text_ptr: null(), text_len: 0, plugin_status: String::new(), status_title: false,
-            caret_block: false,
+            caret_block: false, bars: (true, true),
         });
         let a = app();
 

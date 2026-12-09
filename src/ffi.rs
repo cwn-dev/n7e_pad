@@ -70,6 +70,8 @@ pub fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
 
 #[repr(C)] #[derive(Clone, Copy, Default)] pub struct POINT { pub x: i32, pub y: i32 }
 #[repr(C)] #[derive(Clone, Copy, Default)] pub struct RECT { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
+#[repr(C)] #[derive(Default)]
+pub struct SCROLLINFO { pub cbSize: u32, pub fMask: u32, pub nMin: i32, pub nMax: i32, pub nPage: u32, pub nPos: i32, pub nTrackPos: i32 }
 
 #[repr(C)]
 pub struct MSG { pub hwnd: HWND, pub message: u32, pub wParam: WPARAM, pub lParam: LPARAM, pub time: u32, pub pt: POINT, pub lPrivate: u32 }
@@ -228,6 +230,8 @@ extern "system" {
     pub fn EnableMenuItem(m: HMENU, id: u32, f: u32) -> BOOL;
     pub fn SetWindowLongPtrW(h: HWND, i: i32, v: isize) -> isize;
     pub fn GetWindowLongPtrW(h: HWND, i: i32) -> isize;
+    pub fn GetScrollInfo(h: HWND, bar: i32, si: *mut SCROLLINFO) -> BOOL;
+    pub fn GetSystemMetricsForDpi(i: i32, dpi: u32) -> i32;
     pub fn RegisterWindowMessageW(s: *const u16) -> u32;
     pub fn IsClipboardFormatAvailable(f: u32) -> BOOL;
     pub fn GetDlgItem(h: HWND, id: i32) -> HWND;
@@ -325,6 +329,7 @@ pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 pub const WS_CHILD: u32 = 0x4000_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
 pub const WS_VSCROLL: u32 = 0x0020_0000;
+pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
 pub const WS_HSCROLL: u32 = 0x0010_0000;
 pub const WS_TABSTOP: u32 = 0x0001_0000;
 pub const WS_BORDER: u32 = 0x0080_0000;
@@ -348,6 +353,7 @@ pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_SIZE: u32 = 0x0005;
 pub const WM_SETFOCUS: u32 = 0x0007;
+pub const WM_NCDESTROY: u32 = 0x0082;
 pub const WM_SETTEXT: u32 = 0x000C;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUERYENDSESSION: u32 = 0x0011;
@@ -515,6 +521,13 @@ pub const SW_SHOW: i32 = 5;
 pub const SWP_NOZORDER: u32 = 4;
 pub const SWP_NOACTIVATE: u32 = 0x10;
 pub const GWLP_WNDPROC: i32 = -4;
+pub const HWND_BOTTOM: HWND = 1;
+pub const SB_HORZ: i32 = 0;
+pub const SB_VERT: i32 = 1;
+pub const SIF_RANGE: u32 = 1;
+pub const SIF_PAGE: u32 = 2;
+pub const SM_CXVSCROLL: i32 = 2;
+pub const SM_CYHSCROLL: i32 = 3;
 pub const IDC_IBEAM: *const u16 = 32513 as *const u16;
 pub const IDC_ARROW: *const u16 = 32512 as *const u16;
 pub const IDI_APPLICATION: *const u16 = 32512 as *const u16;

@@ -503,6 +503,39 @@ fn tabs_are_four_characters_wide() {
 }
 
 #[test]
+fn scroll_bars_show_only_when_there_is_something_to_scroll() {
+    let pad = Pad::empty();
+    pad.wait_visible();
+    // (vertical, horizontal): whether each bar is in view, taking room from the text.
+    let bars = || {
+        let (w, mut h) = client_size(pad.hwnd);
+        if let Some(sb) = child_of_class(pad.hwnd, "msctls_statusbar32") { h -= window_size(sb).1; }
+        let (ew, eh) = window_size(pad.edit());
+        let (tw, th) = client_size(pad.edit());
+        // The text fills the area, or a bar inside it takes some; one out of view is just past its edge.
+        assert!((tw == w && ew > w || ew == w && tw < w) && (th == h || eh == h && th < h),
+                "area {w}x{h}, control {ew}x{eh}, text {tw}x{th}");
+        (tw < w, th < h)
+    };
+    assert_eq!(bars(), (false, false), "empty");
+    set_text(pad.edit(), &"x\r\n".repeat(500));
+    assert_eq!(bars(), (true, false), "many lines");
+    set_text(pad.edit(), &"x".repeat(5000));
+    assert_eq!(bars(), (false, true), "one long line");
+    set_text(pad.edit(), "");
+    assert_eq!(bars(), (false, false), "emptied");
+    pad.command(IDM_WRAP);
+    assert_eq!(bars(), (false, false), "word wrap, empty");
+    set_text(pad.edit(), &"x ".repeat(5000));
+    assert_eq!(bars(), (true, false), "word wrap, one long line");
+    // Typing goes through WM_CHAR rather than WM_SETTEXT.
+    pad.set_sel(0, -1);
+    pad.type_text("\x08");
+    assert_eq!(bars(), (false, false), "word wrap, deleted by typing");
+    pad.close_discarding();
+}
+
+#[test]
 fn time_date_inserts_text() {
     let pad = Pad::empty();
     pad.wait_visible();

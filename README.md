@@ -118,6 +118,7 @@ The plugin gets the keystrokes and mouse clicks sent to the text area, and a cal
 
 - Plugins: DLLs in a `plugins` folder next to `n7e_pad.exe` add features, and Vim keys come as one (see [Plugins](#plugins)). Help > About lists them. Without a `plugins` folder, n7e pad behaves like the original.
 - Tabs are 4 characters wide, on screen and in print. The original's are 8.
+- A scroll bar appears only when there is something to scroll. The original always shows both, greyed out when they aren't needed (only the vertical one with Word Wrap on).
 - Tab with text selected indents the selected lines instead of replacing the selection. Shift+Tab removes one level of indentation (a tab, or up to 4 spaces) from the current line or every selected line. In the original, both type a tab over the selection.
 - The editor calls itself n7e_pad, not Notepad: in the title bar (`Untitled - n7e_pad`), message boxes, Help > About n7e_pad and the Go To warning.
 - There is no Search with Bing item (Ctrl+E) in the Edit menu.

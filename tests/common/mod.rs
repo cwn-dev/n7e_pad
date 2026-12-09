@@ -31,6 +31,7 @@ extern "system" {
     fn GetMenu(h: HWND) -> isize;
     fn GetMenuState(m: isize, id: u32, flags: u32) -> u32;
     fn GetWindowRect(h: HWND, r: *mut [i32; 4]) -> i32;
+    fn GetClientRect(h: HWND, r: *mut [i32; 4]) -> i32;
     fn GetWindowLongPtrW(h: HWND, i: i32) -> isize;
     fn EnumChildWindows(parent: HWND, cb: unsafe extern "system" fn(HWND, isize) -> i32, l: isize) -> i32;
     fn GetParent(h: HWND) -> HWND;
@@ -110,6 +111,8 @@ pub fn submit_file_dialog(dlg: HWND, path: &Path) {
 /// GWL_STYLE of any window (readable across processes).
 pub fn style(h: HWND) -> u32 { unsafe { GetWindowLongPtrW(h, -16) as u32 } }
 pub const WS_HSCROLL: u32 = 0x0010_0000;
+pub fn window_size(h: HWND) -> (i32, i32) { let mut r = [0; 4]; unsafe { GetWindowRect(h, &mut r) }; (r[2] - r[0], r[3] - r[1]) }
+pub fn client_size(h: HWND) -> (i32, i32) { let mut r = [0; 4]; unsafe { GetClientRect(h, &mut r) }; (r[2], r[3]) }
 
 /// A visible child window of `parent` with this class, if any.
 pub fn child_of_class(parent: HWND, class: &str) -> Option<HWND> {
