@@ -114,6 +114,18 @@ pub fn submit_file_dialog(dlg: HWND, path: &Path) {
     post(dlg, WM_COMMAND, IDOK as usize, 0);
 }
 
+/// Type `name` into the file name box, over what is there, and press Save.
+/// Typed, not set: a dialog given a name by `SetFileName` keeps that one
+/// unless the box is typed into.
+pub fn type_file_name(dlg: HWND, name: &str) {
+    let name_box = wait_for("file name box", || {
+        descendants(dlg).into_iter().find(|&h| unsafe { IsWindowVisible(h) != 0 } && class_of(h) == "Edit")
+    });
+    send(name_box, 0x00B1 /* EM_SETSEL */, 0, -1);
+    for u in name.encode_utf16() { send(name_box, WM_CHAR, u as usize, 1); }
+    post(dlg, WM_COMMAND, IDOK as usize, 0);
+}
+
 /// GWL_STYLE of any window (readable across processes).
 pub fn style(h: HWND) -> u32 { unsafe { GetWindowLongPtrW(h, -16) as u32 } }
 pub const WS_HSCROLL: u32 = 0x0010_0000;
@@ -141,6 +153,7 @@ pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_ACTIVATE: u32 = 0x0006;
 pub const WM_ACTIVATEAPP: u32 = 0x001C;
 pub const WM_ENDSESSION: u32 = 0x0016;
+pub const WM_QUERYENDSESSION: u32 = 0x0011;
 pub const WM_NULL: u32 = 0x0000;
 pub const WM_KEYDOWN: u32 = 0x0100;
 pub const WM_KEYUP: u32 = 0x0101;
@@ -197,6 +210,12 @@ pub const IDM_LASTDOC: u16 = 1004;
 pub const FILES_FIRST: u16 = 0x8000;
 /// The menu bar with files.dll: File, Edit, Format, View, Files, Help.
 pub const FILES_MENU: i32 = 4;
+/// The Files menu's Sessions submenu: its place, and its commands.
+pub const SESSIONS_ITEM: i32 = 1;
+pub const SESSION_SAVE_AS: u16 = FILES_FIRST + 200;
+pub const SESSION_CLOSE: u16 = FILES_FIRST + 201;
+/// The k-th session listed is `SESSION_LIST + k`.
+pub const SESSION_LIST: u16 = FILES_FIRST + 208;
 
 const SMTO_ABORTIFHUNG: u32 = 2;
 pub const TIMEOUT: Duration = Duration::from_secs(10);
@@ -487,11 +506,18 @@ impl Pad {
         unsafe {
             let m = GetSubMenu(GetMenu(self.hwnd), pos);
             send(self.hwnd, 0x0117 /* WM_INITMENUPOPUP */, m as usize, pos as isize);
-            (0..GetMenuItemCount(m).max(0) as u32).map(|i| {
-                let mut buf = [0u16; 512];
-                let n = GetMenuStringW(m, i, buf.as_mut_ptr(), 512, 0x400 /* MF_BYPOSITION */).max(0) as usize;
-                (String::from_utf16_lossy(&buf[..n]), GetMenuState(m, i, 0x400) & 8 != 0)
-            }).collect()
+            items_of(m)
+        }
+    }
+
+    /// The items of the submenu at `item` in the menu bar's `pos`-th menu,
+    /// as the window fills in that menu and then the submenu.
+    pub fn submenu_items(&self, pos: i32, item: i32) -> Vec<(String, bool)> {
+        self.menu_items(pos);
+        unsafe {
+            let m = GetSubMenu(GetSubMenu(GetMenu(self.hwnd), pos), item);
+            send(self.hwnd, 0x0117 /* WM_INITMENUPOPUP */, m as usize, item as isize);
+            items_of(m)
         }
     }
 
@@ -530,6 +556,17 @@ impl Drop for Pad {
             let _ = self.child.wait();
         }
         if self.owns_key { reg_delete(&self.key); }
+    }
+}
+
+/// A menu's items (text, checked); a separator is "".
+fn items_of(m: isize) -> Vec<(String, bool)> {
+    unsafe {
+        (0..GetMenuItemCount(m).max(0) as u32).map(|i| {
+            let mut buf = [0u16; 512];
+            let n = GetMenuStringW(m, i, buf.as_mut_ptr(), 512, 0x400 /* MF_BYPOSITION */).max(0) as usize;
+            (String::from_utf16_lossy(&buf[..n]), GetMenuState(m, i, 0x400) & 8 != 0)
+        }).collect()
     }
 }
 

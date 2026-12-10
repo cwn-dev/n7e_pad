@@ -227,6 +227,7 @@ extern "system" {
     pub fn CheckMenuItem(m: HMENU, id: u32, f: u32) -> u32;
     pub fn InsertMenuW(m: HMENU, pos: u32, flags: u32, id: usize, s: *const u16) -> BOOL;
     pub fn GetMenuItemCount(m: HMENU) -> i32;
+    pub fn GetSubMenu(m: HMENU, pos: i32) -> HMENU;
     pub fn DrawMenuBar(h: HWND) -> BOOL;
     pub fn EnableMenuItem(m: HMENU, id: u32, f: u32) -> BOOL;
     pub fn SetWindowLongPtrW(h: HWND, i: i32, v: isize) -> isize;

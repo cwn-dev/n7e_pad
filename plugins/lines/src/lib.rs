@@ -156,6 +156,7 @@ static PLUGIN: PluginApi = PluginApi {
     shutdown,
     on_command: None,
     on_menu: None,
+    on_closing: None,
 };
 
 /// # Safety

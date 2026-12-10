@@ -108,6 +108,8 @@ pub struct App {
     text_lock: HANDLE,
     text_ptr: *const u16,
     text_len: usize,
+    /// Background documents' buffers a plugin has borrowed (`HostApi::doc_text`).
+    doc_locks: Vec<HANDLE>,
     /// What plugins last put in status-bar part 0.
     plugin_status: String,
     /// The title bar is showing a plugin's prompt (status bar hidden).
@@ -847,25 +849,8 @@ fn load_file(path: Vec<u16>) -> bool { load_file_as(path, None) }
 
 /// `forced`: the encoding picked in the Open dialog; `None` detects it.
 fn load_file_as(path: Vec<u16>, forced: Option<Encoding>) -> bool {
-    let mut z = path.clone();
-    z.push(0);
     let name = String::from_utf16_lossy(&path);
-    // Before reading, so a change made while reading still counts.
-    let disk = text::stamp(&z);
-    let err = match text::read_file(&z) {
-        Ok(bytes) => {
-            let enc = forced.unwrap_or_else(|| text::detect(&bytes));
-            let wide_text = text::decode(&bytes, enc);
-            drop(bytes);
-            if set_document(&wide_text, enc, path, disk) { return true; }
-            // The edit control has dropped the old text. Don't leave the file's
-            // name on an empty document: Save would then empty the file.
-            drop(wide_text);
-            new_document();
-            text::LoadError::TooLarge
-        }
-        Err(e) => e,
-    };
+    let Err(err) = read_document(path, forced) else { return true };
     let msg = match err {
         text::LoadError::NotFound => fmt_name("Cannot find the %% file.", &name),
         text::LoadError::AccessDenied => fmt_name("%%\nYou do not have permission to open this file.  See the owner of the file or an administrator to obtain permission.", &name),
@@ -874,6 +859,24 @@ fn load_file_as(path: Vec<u16>, forced: Option<Encoding>) -> bool {
     };
     msgbox(app().hwnd, &msg, MB_OK | MB_ICONERROR);
     false
+}
+
+/// Load `path` into the current document, showing no message.
+fn read_document(path: Vec<u16>, forced: Option<Encoding>) -> Result<(), text::LoadError> {
+    let mut z = path.clone();
+    z.push(0);
+    // Before reading, so a change made while reading still counts.
+    let disk = text::stamp(&z);
+    let bytes = text::read_file(&z)?;
+    let enc = forced.unwrap_or_else(|| text::detect(&bytes));
+    let wide_text = text::decode(&bytes, enc);
+    drop(bytes);
+    if set_document(&wide_text, enc, path, disk) { return Ok(()); }
+    // The edit control has dropped the old text. Don't leave the file's
+    // name on an empty document: Save would then empty the file.
+    drop(wide_text);
+    new_document();
+    Err(text::LoadError::TooLarge)
 }
 
 /// Ask to save unsaved changes. Returns false if the user cancelled.
@@ -948,6 +951,13 @@ fn check_file() {
 
 fn write_to(path: &[u16], mut enc: Encoding) -> bool {
     let same = path == app().path.as_slice();
+    // Another document here holds that file: two documents for one file
+    // would overwrite each other (and a session would keep only one).
+    if find_doc(path).is_some_and(|i| i != app().cur) {
+        msgbox(app().hwnd, &fmt_name("%% is open in another document in this window.\n\nClose it first, or choose another name.",
+                                     &String::from_utf16_lossy(path)), MB_OK | MB_ICONWARNING);
+        return false;
+    }
     // Over a change another program made: ask first, as Yes reloads instead.
     if same && !ask_reload(true) { return false; }
     let a = app();
@@ -1191,6 +1201,71 @@ fn check_save_all() -> bool {
             if !check_save() { return false; }
         }
     }
+    true
+}
+
+/// `HostApi::open_doc`: a document beside the others, made current. `text`
+/// (NUL-terminated) is its text; None loads `path` from disk, in `enc` if the
+/// file is still as stamped `disk`, else detected. Its selection (anchor,
+/// caret) and top line are set too. None, with nothing new shown, if it
+/// couldn't be opened; no message is shown. A path to load that is already
+/// open is shown as it is; text given always gets a document of its own, so
+/// none is ever dropped.
+fn open_doc(path: Vec<u16>, text: Option<Vec<u16>>, enc: Option<Encoding>, disk: Option<text::Stamp>, modified: bool,
+            sel: (usize, usize), top: usize) -> Option<usize> {
+    if text.is_none() {
+        if let Some(i) = find_doc(&path) { switch_doc(i); return Some(i); }
+    }
+    let fresh = !reusable();
+    if fresh { add_doc(); }
+    let ok = match text {
+        None => {
+            let mut z = path.clone();
+            z.push(0);
+            let enc = if disk.is_some() && text::stamp(&z) == disk { enc } else { None };
+            read_document(path, enc).is_ok()
+        }
+        Some(t) => set_document(&t, enc.unwrap_or(Encoding::Utf8), path, disk),
+    };
+    if !ok {
+        if fresh && reusable() { close_doc(false); }
+        return None;
+    }
+    let a = app();
+    unsafe {
+        if modified {
+            send(a.edit, EM_SETMODIFY, 1, 0);
+            // No step of the history holds the saved text.
+            a.undo.clear(false);
+            update_title();
+        }
+        let n = GetWindowTextLengthW(a.edit).max(0) as usize;
+        // The caret goes to the second end, as stored.
+        send(a.edit, EM_SETSEL, sel.0.min(n), sel.1.min(n) as isize);
+        // The control reads the count as an int.
+        send(a.edit, EM_LINESCROLL, 0, top.min(i32::MAX as usize) as isize);
+    }
+    update_status(true);
+    Some(app().cur)
+}
+
+/// `HostApi::close_all`: close every document, leaving one empty Untitled.
+/// Unless `discard`, ask about unsaved changes first; false if cancelled.
+fn close_all(discard: bool) -> bool {
+    if !discard && !check_save_all() { return false; }
+    plugins::unlock_text();
+    let a = app();
+    let cur = a.cur;
+    // One document (the shown one, its slot empty) before any control goes,
+    // so nothing run meanwhile sees a list that names destroyed controls.
+    let old = core::mem::replace(&mut a.docs, vec![Doc::empty()]);
+    a.cur = 0;
+    a.last_doc = usize::MAX;
+    for (i, d) in old.into_iter().enumerate() {
+        if i != cur { unsafe { DestroyWindow(d.edit) }; }
+    }
+    // The shown control stays, emptied.
+    new_document();
     true
 }
 
@@ -1701,11 +1776,12 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             layout();
             0
         }
-        WM_QUERYENDSESSION => check_save_all() as isize,
+        // A plugin that has kept every unsaved change (in a session) spares the questions.
+        WM_QUERYENDSESSION => (plugins::closing() || check_save_all()) as isize,
         // Logoff or shutdown ends the process without a WM_CLOSE.
         WM_ENDSESSION => { if w != 0 { save_settings(); plugins::shutdown(); } 0 }
         WM_CLOSE => {
-            if check_save_all() {
+            if plugins::closing() || check_save_all() {
                 save_settings();
                 DestroyWindow(h);
             }
@@ -1754,7 +1830,7 @@ fn main() {
             s: settings::load(), path: Vec::new(), encoding: Encoding::Utf8, eol: EC_ENDOFLINE_CRLF,
             title_dirty: false, last_status: (-1, -1, 0), edit_proc: 0, caret_hook: 0,
             edit_depth: 0, plugins: Vec::new(), plugin_files: Vec::new(), in_plugin: false,
-            text_lock: 0, text_ptr: null(), text_len: 0, plugin_status: String::new(), status_title: false,
+            text_lock: 0, text_ptr: null(), text_len: 0, doc_locks: Vec::new(), plugin_status: String::new(), status_title: false,
             caret_block: false, bars: (true, true), disk: None, watcher: None, active: false,
             minimized: false, recheck: false, loaded_in_plugin: false,
             undo: undo::History::default(), undo_busy: false,

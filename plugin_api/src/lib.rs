@@ -181,9 +181,82 @@ pub struct HostApi {
     /// giving items ids from `*first_id` to `*first_id + 255`: choosing one
     /// calls `on_command` with the id less `*first_id`. Other ids may be the
     /// host's own commands, such as `CMD_LAST_DOC`. The host calls `on_menu`
-    /// before showing it. Call it from a callback, not from `n7e_plugin_init`.
+    /// before showing it, and before showing a submenu put in it. Call it from a
+/// callback, not from `n7e_plugin_init`.
     pub add_menu: extern "C" fn(ctx: *mut c_void, title: Utf16, first_id: *mut u32) -> *mut c_void,
+
+    // ---- a document's state, and opening and closing documents (added
+    // later: check `size`), for keeping sessions.
+    /// Document `i`'s whole text. Valid until the plugin changes any text or
+    /// its callback returns, whichever comes first. A null `ptr` means it
+    /// couldn't be read (an empty document has a non-null `ptr`).
+    pub doc_text: extern "C" fn(ctx: *mut c_void, i: usize) -> Utf16,
+    /// Document `i`'s encoding, an `ENCODING_*` value (what Save would write).
+    pub doc_encoding: extern "C" fn(ctx: *mut c_void, i: usize) -> u32,
+    /// Document `i`'s file as last loaded, saved or asked about (see `Stamp`).
+    /// False, leaving `*stamp` alone, for Untitled or a file that couldn't be read.
+    pub doc_stamp: extern "C" fn(ctx: *mut c_void, i: usize, stamp: *mut Stamp) -> bool,
+    /// Document `i`'s selection as (anchor, caret), the caret being the end
+    /// that moves, and the first line in view. Null pointers are skipped.
+    pub doc_selection_top: extern "C" fn(ctx: *mut c_void, i: usize, anchor: *mut usize, caret: *mut usize, top: *mut usize),
+    /// Open a document beside the others (or in place of an empty, unchanged
+    /// Untitled one) and show it; see `OpenDoc`. Returns its index, or
+    /// `usize::MAX` if it couldn't be opened, quietly: no message is shown.
+    /// A file to load that is already open is shown, and its index returned,
+    /// as it is; a document given its text always gets an index of its own.
+    pub open_doc: extern "C" fn(ctx: *mut c_void, doc: *const OpenDoc) -> usize,
+    /// Close every document, leaving one empty Untitled. `discard` false asks
+    /// about each with unsaved changes first, as closing the window does, and
+    /// returns false, closing nothing, if the user cancels. `discard` true
+    /// drops unsaved changes without asking.
+    pub close_all: extern "C" fn(ctx: *mut c_void, discard: bool) -> bool,
 }
+
+/// A file's last-write time (a `FILETIME` as one number) and size in bytes,
+/// as the host compares them to notice another program's change.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Stamp {
+    pub time: u64,
+    pub size: u64,
+}
+
+/// What `HostApi::open_doc` opens.
+#[repr(C)]
+pub struct OpenDoc {
+    /// `size_of::<OpenDoc>()` as the plugin was built.
+    pub size: u32,
+    /// The full path; empty for Untitled.
+    pub path: Utf16,
+    /// The text to show. With `modified` false and a path, an empty `text`
+    /// means load the file: then `encoding` is used if the file's stamp is
+    /// still `stamp`, and otherwise detected afresh, and a file that can't be
+    /// read fails the call.
+    pub text: Utf16,
+    /// An `ENCODING_*` value; `ENCODING_DETECT` (or an unknown one) means UTF-8
+    /// for text given here.
+    pub encoding: u32,
+    /// The file's stamp when `text` was last in step with it. Once shown, the
+    /// document asks about the file if it has changed since, as for any
+    /// change another program makes. Ignored unless `has_stamp`.
+    pub has_stamp: bool,
+    pub stamp: Stamp,
+    /// The text has unsaved changes (the title shows `*`).
+    pub modified: bool,
+    /// The selection to restore, from `anchor` to `caret` (the end that
+    /// moves), and the first line to scroll into view.
+    pub anchor: usize,
+    pub caret: usize,
+    pub top: usize,
+}
+
+/// Encodings, numbered as in the Open and Save As dialogs' Encoding box.
+pub const ENCODING_DETECT: u32 = 0;
+pub const ENCODING_ANSI: u32 = 1;
+pub const ENCODING_UTF16LE: u32 = 2;
+pub const ENCODING_UTF16BE: u32 = 3;
+pub const ENCODING_UTF8_BOM: u32 = 4;
+pub const ENCODING_UTF8: u32 = 5;
 
 /// A host command a plugin's menu item can carry: show the last document
 /// shown (Ctrl+Tab).
@@ -211,8 +284,15 @@ pub struct PluginApi {
     // ---- added later: the host checks `size` before using these
     /// An item of a menu from `HostApi::add_menu` was chosen: its id less `first_id`.
     pub on_command: Option<extern "C" fn(id: u32)>,
-    /// A menu from `HostApi::add_menu` (an `HMENU`) is about to be shown.
+    /// A menu from `HostApi::add_menu` (an `HMENU`), or a submenu directly in
+    /// one, is about to be shown.
     pub on_menu: Option<extern "C" fn(menu: *mut c_void)>,
+    /// The user is closing the window, or the Windows session is ending.
+    /// Return true to have the host close without asking to save unsaved
+    /// changes, which a plugin may do only once it has put every unsaved
+    /// change somewhere safe (a session file written to disk). The first
+    /// plugin to return true ends the round; with none, the host asks as usual.
+    pub on_closing: Option<extern "C" fn() -> bool>,
 }
 
 // The host and plugins keep these in statics; they only hold pointers to

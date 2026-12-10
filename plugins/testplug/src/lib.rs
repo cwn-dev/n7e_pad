@@ -22,6 +22,7 @@ const API: PluginApi = PluginApi {
     shutdown,
     on_command: None,
     on_menu: None,
+    on_closing: None,
 };
 static GOOD: PluginApi = API;
 static OLD: PluginApi = PluginApi { version: API_VERSION + 1000, ..API };

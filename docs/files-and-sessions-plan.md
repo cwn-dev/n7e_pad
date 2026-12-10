@@ -1,6 +1,6 @@
 # Plan: several files in one window, a Files menu, and sessions (v2, `main` only)
 
-> **Status: approved on 2026-12-10. Part 1 is built** (several documents, the plugin API for them and for menus, `files.dll`, Ctrl+Tab and File > Close; see CLAUDE.md §4). **Part 2, sessions, is next.** Handover for a new Claude session: read the repo's `CLAUDE.md` first.
+> **Status: approved on 2026-12-10. Both parts are built**: Part 1 (several documents, the plugin API for them and for menus, `files.dll`, Ctrl+Tab and File > Close) and Part 2 (sessions in `files.dll`); see CLAUDE.md §4. Where Part 2 departs from the text below: `open_doc` takes an `OpenDoc` struct that also carries the selection and top line, and the Sessions submenu is the Files menu's second item.
 
 ## Context
 

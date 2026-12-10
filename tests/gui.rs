@@ -5,6 +5,7 @@
 
 mod common;
 use common::*;
+use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------- opening
 
@@ -1366,7 +1367,7 @@ fn open_adds_documents_that_keep_their_state() {
     assert_eq!(pad.text(), "beta");
     assert!(!pad.modified());
     assert_eq!(pad.menu_items(FILES_MENU), [
-        ("&Last Document\tCtrl+Tab".to_string(), false), (String::new(), false),
+        ("&Last Document\tCtrl+Tab".to_string(), false), ("&Sessions".to_string(), false), (String::new(), false),
         ("&1 a.txt *".to_string(), false), ("&2 b.txt".to_string(), true),
     ]);
     pad.command(FILES_FIRST);
@@ -1381,7 +1382,7 @@ fn open_adds_documents_that_keep_their_state() {
     // Already open: shown, not opened twice.
     pad.open_file(&a);
     assert_eq!(pad.text(), "alpha");
-    assert_eq!(pad.menu_items(FILES_MENU).len(), 4);
+    assert_eq!(pad.menu_items(FILES_MENU).len(), 5);
     pad.close_discarding();
 }
 
@@ -1414,7 +1415,7 @@ fn close_shows_the_last_document() {
     pad.command(IDM_CLOSE);
     assert_eq!(pad.text(), "");
     assert_eq!(pad.title(), "Untitled - n7e_pad");
-    assert_eq!(pad.menu_items(FILES_MENU)[2..], [("&1 Untitled".to_string(), true)]);
+    assert_eq!(pad.menu_items(FILES_MENU)[3..], [("&1 Untitled".to_string(), true)]);
     assert_eq!(std::fs::read(&a).unwrap(), b"a", "not saved");
     pad.close_discarding();
 }
@@ -1496,6 +1497,305 @@ fn plugins_follow_the_document_shown() {
     pad.close_discarding();
 }
 
+// ---------------------------------------------------------------- sessions (files.dll)
+
+/// `~\.n7e_pad` for an install: the tests set HOME to the exe's folder.
+fn sessions_dir(inst: &Install) -> PathBuf { inst.dir.0.join(".n7e_pad") }
+
+/// Files > Sessions > Save Session As, typing just `name` in the dialog, as a
+/// user would: the dialog must start in the sessions folder.
+fn save_session_as(pad: &Pad, inst: &Install, name: &str) -> PathBuf {
+    let file = sessions_dir(inst).join(format!("{name}.n7es"));
+    let before = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+    pad.command_async(SESSION_SAVE_AS);
+    let dlg = pad.dialog("Save Session As");
+    type_file_name(dlg, name);
+    wait_for("session saved", || {
+        let now = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+        (now.is_some() && now != before && pad.find_dialog("Save Session As").is_none()).then_some(())
+    });
+    file
+}
+
+/// The Sessions submenu's items after its separator: the saved sessions.
+fn sessions_listed(pad: &Pad) -> Vec<(String, bool)> { pad.submenu_items(FILES_MENU, SESSIONS_ITEM)[3..].to_vec() }
+
+/// The session file holds this text, as UTF-16LE code units (every field
+/// before a text is a whole number of them, so they line up).
+fn holds(file: &Path, text: &str) -> bool {
+    let units: Vec<u16> = std::fs::read(file).unwrap().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let t: Vec<u16> = text.encode_utf16().collect();
+    units.windows(t.len()).any(|w| w == t)
+}
+
+/// A session keeps every document, unsaved text and Untitled ones included,
+/// with the one shown and its selection; with a session, closing the window
+/// asks nothing and saves no file; opening the session brings it all back.
+#[test]
+fn a_session_keeps_unsaved_text_and_closing_asks_nothing() {
+    let d = TempDir::new("sess");
+    let (a, b) = (d.file("a.txt", b"alpha"), d.file("b.txt", b"beta"));
+    let inst = files_install("sess", &[]);
+    let mut pad = inst.launch(&format!("\"{}\"", a.display()), None);
+    pad.wait_visible();
+    assert_eq!(pad.submenu_items(FILES_MENU, SESSIONS_ITEM), [
+        ("Save Session &As...".to_string(), false), ("&Close Session".to_string(), false), (String::new(), false),
+        ("No saved sessions".to_string(), false),
+    ]);
+    pad.caret_to_end();
+    pad.type_text("!");
+    pad.set_sel(4, 1); // backwards: the caret at 1
+    pad.command(IDM_NEW);
+    pad.type_text("draft \u{1F600}");
+    // The Open dialog, in another folder: Save Session As must still start in the sessions folder.
+    pad.open_file(&b);
+    pad.set_sel(1, 3);
+    let file = save_session_as(&pad, &inst, "work");
+    assert_eq!(sessions_listed(&pad), [("&1 work".to_string(), true)]);
+    pad.type_text("x"); // after saving: closing saves again
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    assert_eq!(pad.wait_exit(), 0, "closed without asking");
+    assert_eq!(std::fs::read(&a).unwrap(), b"alpha", "no document file saved");
+    assert_eq!(std::fs::read(&b).unwrap(), b"beta");
+    assert!(holds(&file, "alpha!") && holds(&file, "draft \u{1F600}") && holds(&file, "bxa"));
+    assert!(!sessions_dir(&inst).join("work.tmp").exists());
+
+    let pad = inst.launch("", None);
+    pad.wait_visible();
+    assert_eq!(sessions_listed(&pad), [("&1 work".to_string(), false)], "not open here yet");
+    pad.command(SESSION_LIST);
+    assert_eq!(pad.menu_items(FILES_MENU)[3..], [
+        ("&1 a.txt *".to_string(), false), ("&2 Untitled *".to_string(), false), ("&3 b.txt *".to_string(), true),
+    ]);
+    assert_eq!(pad.text(), "bxa");
+    assert_eq!(pad.sel(), (2, 2));
+    assert_eq!(pad.title(), "*b.txt - n7e_pad");
+    pad.command(FILES_FIRST);
+    assert_eq!(pad.text(), "alpha!");
+    assert!(pad.modified());
+    assert_eq!((pad.sel(), pad.caret()), ((1, 4), 1), "the selection, caret at its start");
+    pad.command(FILES_FIRST + 1);
+    assert_eq!(pad.text(), "draft \u{1F600}");
+    assert_eq!(sessions_listed(&pad), [("&1 work".to_string(), true)]);
+    // Undo can't go back past the restored text.
+    assert!(!pad.can_undo());
+    let mut pad = pad;
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    assert_eq!(pad.wait_exit(), 0, "closed without asking");
+}
+
+/// A restored document whose file another program changed meanwhile is
+/// asked about, through the stamp the session kept. One whose file has gone,
+/// with no unsaved text, is left out; one whose file is there but can't be
+/// read stays in the session. The status bar says which.
+#[test]
+fn a_session_notices_changed_missing_and_unreadable_files() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = TempDir::new("sesschg");
+    let (a, b, c) = (d.file("a.txt", b"a"), d.file("b.txt", b"b"), d.file("c.txt", b"c"));
+    let inst = files_install("sesschg", &[]);
+    let mut pad = inst.launch(&format!("\"{}\"", b.display()), None);
+    pad.wait_visible();
+    pad.open_file(&c);
+    pad.open_file(&a);
+    pad.caret_to_end();
+    pad.type_text("x");
+    let file = save_session_as(&pad, &inst, "chg");
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    assert_eq!(pad.wait_exit(), 0);
+    std::thread::sleep(std::time::Duration::from_millis(20)); // a new write time
+    std::fs::write(&a, b"changed elsewhere").unwrap();
+    std::fs::remove_file(&b).unwrap();
+    // Open with no sharing: n7e pad can't read it, though it is there.
+    let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&c).unwrap();
+
+    let pad = inst.launch("", None);
+    pad.wait_visible();
+    sessions_listed(&pad); // as a user opens the menu first
+    pad.command(SESSION_LIST);
+    assert_eq!(pad.menu_items(FILES_MENU)[3..], [("&1 a.txt *".to_string(), true)]);
+    let status = child_of_class(pad.hwnd, "msctls_statusbar32").expect("status bar");
+    // SB_GETTEXTLENGTHW: low word is the length of part 0.
+    assert_eq!(send(status, 0x40C, 0, 0) & 0xFFFF,
+               " Not found, so not opened: b.txt; Couldn't be read, kept in the session: c.txt".len());
+    pad.activate();
+    let (h, msg) = pad.message_box();
+    assert!(msg.contains("a.txt") && msg.contains("changed by another program") && msg.contains("lose your changes"), "{msg}");
+    pad.press(h, IDNO);
+    wait_for("kept", || (!pad.has_message_box()).then_some(()));
+    assert_eq!(pad.text(), "ax");
+    assert!(pad.modified());
+    let mut pad = pad;
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    assert_eq!(pad.wait_exit(), 0, "closed without asking");
+    assert!(holds(&file, &c.display().to_string()), "c.txt kept in the session");
+    assert!(!holds(&file, &b.display().to_string()), "b.txt left out");
+
+    // Readable again: it comes back.
+    drop(lock);
+    let pad = inst.launch("", None);
+    pad.wait_visible();
+    sessions_listed(&pad);
+    pad.command(SESSION_LIST);
+    assert_eq!(pad.menu_items(FILES_MENU)[3..], [("&1 a.txt *".to_string(), true), ("&2 c.txt".to_string(), false)]);
+    // The host shows an empty plugin status as " ".
+    assert!(send(status_of(&pad), 0x40C, 0, 0) & 0xFFFF <= 1, "nothing to report");
+    pad.close_discarding();
+}
+
+fn status_of(pad: &Pad) -> HWND { child_of_class(pad.hwnd, "msctls_statusbar32").expect("status bar") }
+
+/// A session file with records (path, text, current), each modified if it
+/// has text and stamped with its file's stamp, as files.dll's `session.rs` lays them out.
+fn session_bytes(recs: &[(&str, Option<&str>, bool)]) -> Vec<u8> {
+    let mut b = b"N7ES".to_vec();
+    b.extend(1u32.to_le_bytes());
+    b.extend((recs.len() as u32).to_le_bytes());
+    let units = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    for &(path, text, current) in recs {
+        let flags = current as u32 | if text.is_some() { 2 | 8 } else { 0 } | 4;
+        let m = std::fs::metadata(path).unwrap();
+        b.extend(flags.to_le_bytes());
+        b.extend(5u32.to_le_bytes()); // UTF-8
+        b.extend(std::os::windows::fs::MetadataExt::last_write_time(&m).to_le_bytes());
+        b.extend(m.len().to_le_bytes());
+        b.extend([0u8; 24]); // selection, top line
+        b.extend((path.encode_utf16().count() as u32).to_le_bytes());
+        b.extend(units(path));
+        if let Some(t) = text {
+            b.extend((t.encode_utf16().count() as u64).to_le_bytes());
+            b.extend(units(t));
+        }
+    }
+    b
+}
+
+/// Two stored texts for one path each get a document: neither is dropped.
+#[test]
+fn a_session_keeps_two_texts_for_one_path() {
+    let d = TempDir::new("sessdup");
+    let a = d.file("a.txt", b"disk");
+    let inst = files_install("sessdup", &[]);
+    std::fs::create_dir_all(sessions_dir(&inst)).unwrap();
+    let p = a.display().to_string();
+    std::fs::write(sessions_dir(&inst).join("dup.n7es"), session_bytes(&[(&p, Some("one"), true), (&p, Some("two"), false)])).unwrap();
+    let pad = inst.launch("", None);
+    pad.wait_visible();
+    sessions_listed(&pad);
+    pad.command(SESSION_LIST);
+    assert_eq!(pad.menu_items(FILES_MENU).len(), 5, "two documents");
+    assert_eq!(pad.text(), "one");
+    pad.command(FILES_FIRST + 1);
+    assert_eq!(pad.text(), "two");
+    assert_eq!(sessions_listed(&pad), [("&1 dup".to_string(), true)], "the window keeps the session");
+    pad.close_discarding();
+}
+
+/// Save As onto a file another document in the window has open is refused:
+/// two documents for one file would overwrite each other.
+#[test]
+fn save_as_refuses_a_file_open_in_another_document() {
+    let d = TempDir::new("saveasdup");
+    let a = d.file("a.txt", b"a");
+    let pad = Pad::open(&a);
+    pad.wait_visible();
+    pad.command(IDM_NEW);
+    pad.type_text("x");
+    // Gone from disk, so the dialog doesn't ask to replace it first.
+    std::fs::remove_file(&a).unwrap();
+    pad.command_async(IDM_SAVEAS);
+    let dlg = pad.dialog("Save As");
+    submit_file_dialog(dlg, &a);
+    let (h, msg) = pad.message_box();
+    assert!(msg.contains("open in another document"), "{msg}");
+    pad.press(h, IDCANCEL);
+    wait_for("refused", || (!pad.has_message_box()).then_some(()));
+    assert!(!a.exists(), "nothing written");
+    assert_eq!(pad.title(), "*Untitled - n7e_pad");
+    pad.close_discarding();
+}
+
+/// A session is open in one window at a time. Close Session saves it and
+/// empties the window, so another window can then open it; with a session,
+/// the end of the Windows session asks nothing and saves it.
+#[test]
+fn a_session_is_open_in_one_window_at_a_time() {
+    let inst = files_install("sessone", &[]);
+    let one = inst.launch("", None);
+    one.wait_visible();
+    one.type_text("first");
+    let file = save_session_as(&one, &inst, "shared");
+    let two = inst.launch("", None);
+    two.wait_visible();
+    two.type_text("other");
+    assert_eq!(sessions_listed(&two), [("&1 shared".to_string(), false)]);
+    two.command_async(SESSION_LIST);
+    let (h, msg) = two.message_box();
+    assert!(msg.contains("open in another n7e_pad window"), "{msg}");
+    two.press(h, IDCANCEL);
+    wait_for("refused", || (!two.has_message_box()).then_some(()));
+    assert_eq!(two.text(), "other", "nothing closed");
+
+    // Logging off with a session: no questions, and the session is saved.
+    one.type_text(" more");
+    assert_eq!(send(one.hwnd, WM_QUERYENDSESSION, 0, 0), 1);
+    assert!(!one.has_message_box());
+    assert!(holds(&file, "first more"));
+
+    one.command(SESSION_CLOSE);
+    assert!(!one.has_message_box(), "Close Session asks nothing");
+    assert_eq!(one.text(), "");
+    assert_eq!(one.title(), "Untitled - n7e_pad");
+    assert_eq!(sessions_listed(&one), [("&1 shared".to_string(), false)]);
+
+    // `two` has unsaved text and no session: asked first, and Cancel keeps it.
+    two.command_async(SESSION_LIST);
+    let (h, msg) = two.message_box();
+    assert!(msg.contains("Untitled"), "{msg}");
+    two.press(h, IDCANCEL);
+    wait_for("cancelled", || (!two.has_message_box()).then_some(()));
+    assert_eq!(two.text(), "other");
+    two.command_async(SESSION_LIST);
+    let (h, _) = two.message_box();
+    two.press(h, IDNO);
+    wait_for("session opened", || (two.text() == "first more").then_some(()));
+    assert_eq!(sessions_listed(&two), [("&1 shared".to_string(), true)]);
+    one.close_discarding();
+    two.close_discarding();
+}
+
+/// Closing asks nothing only once the session is written: when it can't be,
+/// that is said, and the usual questions follow. The old session file is
+/// left whole.
+#[test]
+fn a_session_that_cant_be_saved_leaves_the_questions() {
+    let inst = files_install("sessfail", &[]);
+    let mut pad = inst.launch("", None);
+    pad.wait_visible();
+    pad.type_text("kept");
+    let file = save_session_as(&pad, &inst, "fail");
+    let before = std::fs::read(&file).unwrap();
+    // A folder where the temporary file goes: it can't be written.
+    let tmp = sessions_dir(&inst).join("fail.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    pad.type_text(" more");
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    let (h, msg) = pad.message_box();
+    assert!(msg.contains("couldn't be saved") && msg.contains("ask about each unsaved document"), "{msg}");
+    pad.press(h, IDCANCEL);
+    wait_for("the usual question", || pad.find_dialog("n7e_pad").and_then(|h| try_get_text(dlg_item(h, 0xFFFF)))
+        .filter(|m| m.contains("save changes to Untitled")).map(|_| ()));
+    let (h, _) = pad.message_box();
+    pad.press(h, IDCANCEL);
+    wait_for("prompt gone", || (!pad.has_message_box()).then_some(()));
+    assert!(pad.responsive() && pad.alive(), "still open");
+    assert_eq!(std::fs::read(&file).unwrap(), before, "the last good session file is untouched");
+    std::fs::remove_dir(&tmp).unwrap();
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    assert_eq!(pad.wait_exit(), 0, "saved, so closed without asking");
+    assert!(holds(&file, "kept more"));
+}
+
 /// A plugin gets typed keys, and only from outside the edit control.
 #[test]
 fn plugin_sees_keystrokes() {
@@ -1544,3 +1844,4 @@ fn bad_plugins_are_skipped() {
         pad.close_discarding();
     }
 }
+

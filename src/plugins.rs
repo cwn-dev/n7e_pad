@@ -48,6 +48,12 @@ static HOST: HostApi = HostApi {
     doc_modified: h_doc_modified,
     switch_doc: h_switch_doc,
     add_menu: h_add_menu,
+    doc_text: h_doc_text,
+    doc_encoding: h_doc_encoding,
+    doc_stamp: h_doc_stamp,
+    doc_selection_top: h_doc_selection_top,
+    open_doc: h_open_doc,
+    close_all: h_close_all,
 };
 
 /// The first command id of plugin menus; the k-th menu added gets 256 from
@@ -157,9 +163,11 @@ pub fn command(id: u16) {
     one(owner, |p| if has(p, core::mem::offset_of!(PluginApi, on_command)) { if let Some(f) = p.on_command { f(rel) } });
 }
 
-/// WM_INITMENUPOPUP: if the menu is a plugin's, let it fill it in.
+/// WM_INITMENUPOPUP: if the menu is a plugin's, or a submenu in one, let the
+/// plugin fill it in.
 pub fn menu_opening(m: HMENU) {
-    let Some(&(_, owner)) = app().plugin_menus.iter().find(|x| x.0 == m) else { return };
+    let within = |p: HMENU| (0..unsafe { GetMenuItemCount(p) }.max(0)).any(|i| unsafe { GetSubMenu(p, i) } == m);
+    let Some(&(_, owner)) = app().plugin_menus.iter().find(|x| x.0 == m || within(x.0)) else { return };
     one(owner, |p| if has(p, core::mem::offset_of!(PluginApi, on_menu)) { if let Some(f) = p.on_menu { f(m as *mut c_void) } });
 }
 
@@ -187,6 +195,14 @@ pub fn document_loaded() {
     each(|p| { (p.on_document_loaded)(); None::<()> });
 }
 
+/// The user is closing the window, or the Windows session is ending: true if
+/// a plugin has kept every unsaved change (in a session file) and so spares
+/// the save questions. Nobody is asked during a callback: then the host asks.
+pub fn closing() -> bool {
+    each(|p| (has(p, core::mem::offset_of!(PluginApi, on_closing)) && p.on_closing.is_some_and(|f| f())).then_some(()))
+        .is_some()
+}
+
 /// Tell the plugins the editor is closing (`WM_DESTROY`, or `WM_ENDSESSION`
 /// at logoff). Once only: they hear nothing more after it.
 pub fn shutdown() {
@@ -204,6 +220,7 @@ pub fn unlock_text() {
         unsafe { LocalUnlock(a.text_lock) };
         a.text_lock = 0;
     }
+    for h in a.doc_locks.drain(..) { unsafe { LocalUnlock(h) }; }
 }
 
 extern "C" fn h_text(_: *mut c_void) -> Utf16 {
@@ -351,6 +368,82 @@ extern "C" fn h_doc_modified(_: *mut c_void, i: usize) -> bool {
 extern "C" fn h_switch_doc(_: *mut c_void, i: usize) {
     unlock_text();
     switch_doc(i);
+}
+
+/// A non-null pointer for an empty text: null means it couldn't be read.
+static NO_TEXT: [u16; 1] = [0];
+
+extern "C" fn h_doc_text(ctx: *mut c_void, i: usize) -> Utf16 {
+    if i >= app().docs.len() { return Utf16::EMPTY; }
+    let e = doc_edit(i);
+    let len = unsafe { GetWindowTextLengthW(e) }.max(0) as usize;
+    if len == 0 { return Utf16 { ptr: NO_TEXT.as_ptr(), len: 0 }; }
+    if i == app().cur { return h_text(ctx); }
+    let h = unsafe { send(e, EM_GETHANDLE, 0, 0) };
+    let p = unsafe { LocalLock(h) };
+    if p.is_null() { return Utf16::EMPTY; }
+    app().doc_locks.push(h);
+    Utf16 { ptr: p, len }
+}
+
+/// Document `i`'s encoding and stamp, wherever it is kept.
+fn doc_state(i: usize) -> (Encoding, Option<text::Stamp>) {
+    let a = app();
+    if i == a.cur { (a.encoding, a.disk) } else { (a.docs[i].encoding, a.docs[i].disk) }
+}
+
+extern "C" fn h_doc_encoding(_: *mut c_void, i: usize) -> u32 {
+    if i < app().docs.len() { filedlg::picker_id(doc_state(i).0) } else { ENCODING_DETECT }
+}
+
+extern "C" fn h_doc_stamp(_: *mut c_void, i: usize, out: *mut Stamp) -> bool {
+    if i >= app().docs.len() || out.is_null() { return false; }
+    let Some((time, size)) = doc_state(i).1 else { return false };
+    unsafe { *out = Stamp { time, size } };
+    true
+}
+
+extern "C" fn h_doc_selection_top(_: *mut c_void, i: usize, anchor: *mut usize, caret: *mut usize, top: *mut usize) {
+    if i >= app().docs.len() { return; }
+    let h = doc_edit(i);
+    let (mut a, mut b) = (0u32, 0u32);
+    unsafe { send(h, EM_GETSEL, &mut a as *mut u32 as usize, &mut b as *mut u32 as isize) };
+    let at = unsafe { send(h, EM_GETCARETINDEX, 0, 0) } as usize;
+    let t = unsafe { send(h, EM_GETFIRSTVISIBLELINE, 0, 0) }.max(0) as usize;
+    // The caret is at one end; the anchor is the other.
+    let (s, e) = (a as usize, b as usize);
+    let (an, ca) = if at == s && s != e { (e, s) } else { (s, e) };
+    unsafe {
+        if !anchor.is_null() { *anchor = an; }
+        if !caret.is_null() { *caret = ca; }
+        if !top.is_null() { *top = t; }
+    }
+}
+
+extern "C" fn h_open_doc(_: *mut c_void, d: *const OpenDoc) -> usize {
+    if d.is_null() || unsafe { (*d).size as usize } < core::mem::size_of::<OpenDoc>() { return usize::MAX; }
+    let d = unsafe { &*d };
+    // Copied before anything changes: the text may be another document's
+    // borrowed buffer, and running out of memory must change nothing.
+    let path = unsafe { d.path.as_slice() }.to_vec();
+    let src = unsafe { d.text.as_slice() };
+    let text = if src.is_empty() && !d.modified && !path.is_empty() { None } else {
+        let mut v = Vec::new();
+        if v.try_reserve_exact(src.len() + 1).is_err() { return usize::MAX; }
+        // The edit control would stop at a NUL, as for a file (text::decode).
+        v.extend(src.iter().map(|&c| if c == 0 { b' ' as u16 } else { c }));
+        v.push(0);
+        Some(v)
+    };
+    unlock_text();
+    let disk = d.has_stamp.then_some((d.stamp.time, d.stamp.size));
+    open_doc(path, text, filedlg::from_picker_id(d.encoding), disk, d.modified, (d.anchor, d.caret), d.top)
+        .unwrap_or(usize::MAX)
+}
+
+extern "C" fn h_close_all(_: *mut c_void, discard: bool) -> bool {
+    unlock_text();
+    close_all(discard)
 }
 
 extern "C" fn h_add_menu(_: *mut c_void, title: Utf16, first_id: *mut u32) -> *mut c_void {
