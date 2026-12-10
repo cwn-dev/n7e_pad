@@ -279,6 +279,26 @@ fn saving_over_a_change_made_elsewhere_asks_first() {
     pad.close_discarding();
 }
 
+#[test]
+fn a_save_that_fails_partway_is_not_another_programs_change() {
+    let d = TempDir::new("failed_save");
+    let p = d.file("f.txt", b"a longer text than the one saved");
+    let pad = Pad::open(&p);
+    pad.wait_visible();
+    let mapped = Mapped::new(&p); // so the save writes, then can't shorten the file
+    pad.set_sel(0, -1);
+    pad.type_text("x");
+    pad.command_async(IDM_SAVE);
+    let (h, msg) = pad.message_box();
+    assert!(msg.starts_with("Cannot create"), "{msg}");
+    pad.press(h, IDCANCEL);
+    wait_for("the error closed", || (!pad.has_message_box()).then_some(()));
+    assert_eq!(std::fs::read(&p).unwrap(), b"x longer text than the one saved", "written partway");
+    assert!(no_message_box_after_activating(&pad), "its own failed save isn't asked about");
+    drop(mapped);
+    pad.close_discarding();
+}
+
 // ---------------------------------------------------------------- saving
 
 /// Open `bytes`, put the caret at the end, type `typed`, save; return the file.
@@ -1025,6 +1045,31 @@ fn vim_saving_over_a_change_made_elsewhere_asks_first() {
     assert_eq!(pad.text(), "heirs\r\n", "Vim keys still work");
     pad.type_text(":q!\r");
     assert_eq!(pad.wait_exit(), 0);
+}
+
+/// A plugin is told about a document loaded during its own callback (here
+/// `:w` reloading instead), once the callback returns. Vim then resets, which
+/// forgets the column `j` and `k` aim for.
+#[test]
+fn vim_hears_of_a_reload_during_its_own_save() {
+    let vim = Install::with_vim("vimreload");
+    let d = TempDir::new("vimreload");
+    let p = d.file("v.txt", b"abcdefgh\r\nab\r\nabcdefgh\r\n");
+    let pad = vim.launch(&format!("\"{}\"", p.display()), None);
+    pad.wait_visible();
+    pad.deactivate(); // no watcher: only the save can notice
+    pad.type_text("5lj"); // column 5, down to "ab": on its last character, still aiming for column 5
+    assert_eq!(pad.caret(), 11);
+    std::fs::write(&p, b"ABCDEFGH\r\nAB\r\nABCDEFGH\r\nmore\r\n").unwrap();
+    pad.type_text(":w");
+    post(pad.edit(), WM_CHAR, '\r' as usize, 1); // the box would block a sent key
+    let (h, _) = pad.message_box();
+    pad.press(h, IDYES);
+    wait_for("the reloaded text", || pad.text().starts_with("ABC").then_some(()));
+    assert_eq!(pad.caret(), 11, "the caret kept");
+    pad.type_text("j");
+    assert_eq!(pad.caret(), 15, "column 1 of the next line: the reset forgot column 5");
+    pad.close_discarding();
 }
 
 /// The edit control has one level of undo and undoes typing by sending itself

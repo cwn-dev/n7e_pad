@@ -123,6 +123,10 @@ pub fn child_of_class(parent: HWND, class: &str) -> Option<HWND> {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetACP() -> u32;
+    fn CreateFileMappingW(file: isize, sa: *mut std::ffi::c_void, protect: u32, hi: u32, lo: u32, name: *const u16) -> isize;
+    fn MapViewOfFile(map: isize, access: u32, hi: u32, lo: u32, n: usize) -> *mut std::ffi::c_void;
+    fn UnmapViewOfFile(view: *const std::ffi::c_void) -> i32;
+    fn CloseHandle(h: isize) -> i32;
 }
 
 pub const WM_SETTEXT: u32 = 0x000C;
@@ -272,6 +276,46 @@ impl TempDir {
 }
 impl Drop for TempDir {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+/// A file mapped into this process's memory while it lives. Windows then
+/// lets other programs write to the file but not make it shorter: a save of
+/// less text writes its bytes and then fails, at `SetEndOfFile`.
+pub struct Mapped { _file: std::fs::File, map: isize, view: *mut std::ffi::c_void }
+impl Mapped {
+    pub fn new(p: &Path) -> Mapped {
+        use std::os::windows::io::AsRawHandle;
+        // std opens with every sharing mode, so n7e_pad can still open it to write.
+        let file = std::fs::File::open(p).unwrap();
+        // PAGE_READONLY, FILE_MAP_READ, the whole file.
+        let map = unsafe { CreateFileMappingW(file.as_raw_handle() as isize, std::ptr::null_mut(), 2, 0, 0, std::ptr::null()) };
+        assert!(map != 0, "CreateFileMappingW failed");
+        let view = unsafe { MapViewOfFile(map, 4, 0, 0, 0) };
+        assert!(!view.is_null(), "MapViewOfFile failed");
+        Mapped { _file: file, map, view }
+    }
+}
+impl Drop for Mapped {
+    fn drop(&mut self) { unsafe { UnmapViewOfFile(self.view); CloseHandle(self.map); } }
+}
+
+/// Denies everyone the right to list `dir` (only the folder itself, not
+/// what's in it) while it lives, with `icacls`. Change notifications for the
+/// folder are then refused, but its files can still be read and written.
+pub struct DenyListing(PathBuf);
+impl DenyListing {
+    pub fn new(dir: &Path) -> DenyListing {
+        icacls(dir, &["/deny", "*S-1-1-0:(RD)"]); // S-1-1-0: Everyone; RD: list folder
+        DenyListing(dir.to_path_buf())
+    }
+}
+impl Drop for DenyListing {
+    // Before TempDir's drop, which has to list the folder to empty it.
+    fn drop(&mut self) { icacls(&self.0, &["/remove:d", "*S-1-1-0"]); }
+}
+fn icacls(dir: &Path, args: &[&str]) {
+    let out = Command::new("icacls").arg(dir).args(args).output().expect("icacls");
+    assert!(out.status.success(), "icacls {args:?}: {}", String::from_utf8_lossy(&out.stdout));
 }
 
 /// A running n7e_pad.exe.
