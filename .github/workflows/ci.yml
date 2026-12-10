@@ -59,7 +59,7 @@ jobs:
         run: cargo test --locked -p n7e_vim
 
       - name: End-to-end tests (debug build of the exe)
-        run: cargo test --locked --test gui --test monkey
+        run: cargo test --locked --test gui --test monkey --test watch
 
       - name: All tests (release build)
         # The seed is random here so every run explores new inputs; it is

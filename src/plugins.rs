@@ -118,6 +118,7 @@ fn guarded<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     app().in_plugin = false;
     unlock_text();
+    if core::mem::take(&mut app().loaded_in_plugin) { document_loaded(); }
     r
 }
 
@@ -139,6 +140,9 @@ pub fn dispatch(m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
 }
 
 pub fn document_loaded() {
+    // Loaded during a callback (a plugin's save reloading the file instead):
+    // `guarded` tells them once it returns.
+    if app().in_plugin { app().loaded_in_plugin = true; return; }
     each(|p| { (p.on_document_loaded)(); None::<()> });
 }
 

@@ -14,6 +14,7 @@ mod logic;
 mod settings;
 mod text;
 mod plugins;
+mod watch;
 #[cfg(test)]
 mod tests;
 
@@ -55,7 +56,8 @@ const IDM_OUTDENT: u16 = 1000; // Shift+Tab
 const ID_EDIT: isize = 15; // same control id as the original (0xf)
 const ID_STATUS: isize = 16;
 
-/// Posted on activation: has another program changed the file?
+/// Posted by the watcher, or once what put a check off is over: has another
+/// program changed the file?
 const WM_CHECK_FILE: u32 = WM_APP + 1;
 
 const APP_NAME: &str = "n7e_pad";
@@ -102,10 +104,18 @@ pub struct App {
     caret_block: bool,
     /// The scroll bars `layout()` last kept in view: (vertical, horizontal).
     bars: (bool, bool),
-    /// The file's `text::stamp` as last loaded, saved or seen changed.
-    disk: Option<(u64, u64)>,
+    /// The file's `text::stamp` as last loaded, saved or asked about.
+    disk: Option<text::Stamp>,
+    /// Watches the file for other programs' changes while n7e pad is in front.
+    watcher: Option<watch::Watcher>,
+    /// n7e pad is the active app (WM_ACTIVATEAPP).
+    active: bool,
     /// The window is minimized (last WM_SIZE).
     minimized: bool,
+    /// A check was put off (modal dialog, minimized): do it when that ends.
+    recheck: bool,
+    /// A document was loaded during a plugin callback: tell the plugins after it.
+    loaded_in_plugin: bool,
 }
 
 struct Global(UnsafeCell<Option<App>>);
@@ -518,8 +528,9 @@ fn layout() {
 
 // ---------------------------------------------------------------- files
 
-/// Show `text` (NUL-terminated). False if the edit control ran out of memory.
-fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>) -> bool {
+/// Show `text` (NUL-terminated), loaded from `path` (empty: Untitled), stamped
+/// `disk`. False if the edit control ran out of memory.
+fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>, disk: Option<text::Stamp>) -> bool {
     let a = app();
     unsafe {
         send(a.edit, EM_SETENDOFLINE, EC_ENDOFLINE_DETECTFROMCONTENT, 0);
@@ -534,7 +545,7 @@ fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>) -> bool {
         send(a.edit, EM_SCROLLCARET, 0, 0);
     }
     a.encoding = enc;
-    a.path = path;
+    set_file(path, disk);
     update_title();
     update_status(true);
     plugins::document_loaded();
@@ -542,7 +553,27 @@ fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>) -> bool {
 }
 
 fn new_document() {
-    set_document(&[0], Encoding::Utf8, Vec::new());
+    set_document(&[0], Encoding::Utf8, Vec::new(), None);
+}
+
+/// The document is now `path`'s (empty: Untitled), whose file was stamped
+/// `disk` when loaded or saved. Another path gets its own watcher.
+fn set_file(path: Vec<u16>, disk: Option<text::Stamp>) {
+    let a = app();
+    a.disk = disk;
+    if a.path != path {
+        a.path = path;
+        watch();
+    }
+}
+
+/// Watch the open file while n7e pad is in front (watch.rs); stop otherwise.
+fn watch() {
+    let a = app();
+    a.watcher = None; // stops the old one
+    if a.active && !a.path.is_empty() {
+        a.watcher = watch::Watcher::start(a.hwnd, WM_CHECK_FILE, &a.path, a.disk);
+    }
 }
 
 use logic::fmt_name;
@@ -562,7 +593,7 @@ fn load_file_as(path: Vec<u16>, forced: Option<Encoding>) -> bool {
             let enc = forced.unwrap_or_else(|| text::detect(&bytes));
             let wide_text = text::decode(&bytes, enc);
             drop(bytes);
-            if set_document(&wide_text, enc, path) { app().disk = disk; return true; }
+            if set_document(&wide_text, enc, path, disk) { return true; }
             // The edit control has dropped the old text. Don't leave the file's
             // name on an empty document: Save would then empty the file.
             drop(wide_text);
@@ -597,40 +628,62 @@ fn check_save() -> bool {
     }
 }
 
-/// Another program has changed the open file: ask once per change whether to
-/// reload it. No keeps this text, marked unsaved, so Save writes it back.
-fn check_file() {
+/// If another program has changed the open file since it was loaded, saved
+/// or last asked about, ask whether to reload it. Yes reloads it, keeping the
+/// selection and top line; No keeps this text, marked unsaved. `saving`: a
+/// save waits on the answer, and goes ahead on No. False if the user chose
+/// to reload, even if that failed.
+fn ask_reload(saving: bool) -> bool {
     let a = app();
-    // Not over a modal dialog: closing it activates the window, which checks again.
-    if a.path.is_empty() || a.minimized || a.in_plugin || unsafe { IsWindowEnabled(a.hwnd) } == 0 { return; }
+    if a.path.is_empty() { return true; }
     let mut z = a.path.clone();
     z.push(0);
     let now = text::stamp(&z);
     // A file that can't be read now (deleted, or mid-save by another editor) hasn't changed yet.
-    if now.is_none() || now == a.disk { return; }
+    if now.is_none() || now == a.disk { return true; }
     a.disk = now;
     let modified = unsafe { send(a.edit, EM_GETMODIFY, 0, 0) } != 0;
-    let msg = format!("{}\n\nThis file has been changed by another program.\nDo you want to reload it{}?",
-                      String::from_utf16_lossy(&a.path), if modified { " and lose your changes" } else { "" });
+    let msg = format!("{}\n\nThis file has been changed by another program.\nDo you want to reload it{}?{}",
+                      String::from_utf16_lossy(&a.path),
+                      if modified { " and lose your changes" } else { "" },
+                      if saving { "\n\nNo saves your version over it." } else { "" });
     let default_no = if modified { MB_DEFBUTTON2 } else { 0 };
-    if msgbox(a.hwnd, &msg, MB_YESNO | MB_ICONWARNING | default_no) == IDYES {
+    let reload = msgbox(a.hwnd, &msg, MB_YESNO | MB_ICONWARNING | default_no) == IDYES;
+    if reload {
         let (s, e) = get_sel();
         let top = unsafe { send(app().edit, EM_GETFIRSTVISIBLELINE, 0, 0) };
         if load_file(app().path.clone()) {
             // The same selection and top line as before (the load scrolled to the start).
             unsafe { send(app().edit, EM_SETSEL, s, e as isize); send(app().edit, EM_LINESCROLL, 0, top); }
-            return;
+            return false;
         }
+        // An error has been shown. One too big for the edit control leaves an
+        // empty Untitled, with nothing to mark.
+        if app().path.is_empty() { return false; }
     }
-    // Kept, or the reload failed: this text isn't what's on disk. (A reload
-    // too big for the edit control leaves an empty Untitled, nothing to mark.)
-    if !app().path.is_empty() {
-        unsafe { send(app().edit, EM_SETMODIFY, 1, 0) };
-        update_title();
+    // Kept, or the reload failed: this text isn't what's on disk.
+    unsafe { send(app().edit, EM_SETMODIFY, 1, 0) };
+    update_title();
+    !reload
+}
+
+/// The watcher saw the file change, or what put a check off is over.
+fn check_file() {
+    let a = app();
+    // Not over another program: coming back starts a watcher, whose first look finds it.
+    if !a.active { return; }
+    // Not over a modal dialog or a minimized window: WM_ACTIVATE or WM_SIZE asks again once it's gone.
+    if a.minimized || a.in_plugin || unsafe { IsWindowEnabled(a.hwnd) } == 0 {
+        a.recheck = true;
+        return;
     }
+    ask_reload(false);
 }
 
 fn write_to(path: &[u16], mut enc: Encoding) -> bool {
+    let same = path == app().path.as_slice();
+    // Over a change another program made: ask first, as Yes reloads instead.
+    if same && !ask_reload(true) { return false; }
     let a = app();
     let encode_failed = || { out_of_memory(); false };
     let Some((mut data, lost)) = with_text(|t| text::encode(t, enc)) else { return encode_failed() };
@@ -649,19 +702,19 @@ fn write_to(path: &[u16], mut enc: Encoding) -> bool {
     }
     let mut z = path.to_vec();
     z.push(0);
-    let written = text::write_file(&z, &data);
-    // Our own write, even one that failed partway, isn't another program's change.
-    if written.is_ok() || path == a.path.as_slice() { a.disk = text::stamp(&z); }
-    match written {
+    match text::write_file(&z, &data) {
         Ok(()) => {
+            set_file(path.to_vec(), text::stamp(&z));
+            let a = app();
             a.encoding = enc;
-            a.path = path.to_vec();
             unsafe { send(a.edit, EM_SETMODIFY, 0, 0) };
             update_title();
             update_status(true);
             true
         }
         Err(_) => {
+            // One that failed partway has still changed the file: not another program's change.
+            if same { a.disk = text::stamp(&z); }
             msgbox(a.hwnd, &fmt_name("Cannot create the %% file.\n\nMake sure that the path and file name are correct.", &String::from_utf16_lossy(path)), MB_OK | MB_ICONERROR);
             false
         }
@@ -1173,14 +1226,19 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
     match m {
         WM_SIZE => {
             if a.edit != 0 { layout(); }
-            // Restored: the check WM_ACTIVATE put off while minimized.
-            if a.minimized && w != SIZE_MINIMIZED { PostMessageW(h, WM_CHECK_FILE, 0, 0); }
             a.minimized = w == SIZE_MINIMIZED;
+            // Restored: a check put off while minimized (posted, as below).
+            if !a.minimized && core::mem::take(&mut a.recheck) { PostMessageW(h, WM_CHECK_FILE, 0, 0); }
             0
         }
+        // In front: watch the file, starting with a look for changes made while away.
+        WM_ACTIVATEAPP => { a.active = w != 0; watch(); 0 }
         WM_ACTIVATE => {
+            // A check a modal dialog put off: closing it activates the window.
             // Posted: no message box in the middle of activation.
-            if loword(w) != WA_INACTIVE && hiword(w) == 0 { PostMessageW(h, WM_CHECK_FILE, 0, 0); }
+            if loword(w) != WA_INACTIVE && hiword(w) == 0 && core::mem::take(&mut a.recheck) {
+                PostMessageW(h, WM_CHECK_FILE, 0, 0);
+            }
             DefWindowProcW(h, m, w, l)
         }
         WM_CHECK_FILE => { check_file(); 0 }
@@ -1273,7 +1331,8 @@ fn main() {
             title_dirty: false, last_status: (-1, -1, 0), edit_proc: 0, caret_hook: 0,
             edit_depth: 0, plugins: Vec::new(), plugin_files: Vec::new(), in_plugin: false,
             text_lock: 0, text_ptr: null(), text_len: 0, plugin_status: String::new(), status_title: false,
-            caret_block: false, bars: (true, true), disk: None, minimized: false,
+            caret_block: false, bars: (true, true), disk: None, watcher: None, active: false,
+            minimized: false, recheck: false, loaded_in_plugin: false,
         });
         let a = app();
 
@@ -1332,7 +1391,7 @@ fn main() {
                 match msgbox(a.hwnd, &fmt_name("Cannot find the %% file.\n\nDo you want to create a new file?", &name), MB_YESNOCANCEL | MB_ICONWARNING) {
                     IDYES => {
                         let mut z = p.clone(); z.push(0);
-                        if text::write_file(&z, &[]).is_ok() { a.disk = text::stamp(&z); a.path = p; update_title(); }
+                        if text::write_file(&z, &[]).is_ok() { set_file(p, text::stamp(&z)); update_title(); }
                         else { msgbox(a.hwnd, &fmt_name("Cannot create the %% file.\n\nMake sure that the path and file name are correct.", &name), MB_OK | MB_ICONERROR); }
                     }
                     IDNO => {}

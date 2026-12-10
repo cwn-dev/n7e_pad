@@ -239,13 +239,43 @@ fn file_changed_while_minimized_asks_once_restored() {
     pad.show(SW_MINIMIZE);
     std::fs::write(&p, b"theirs!").unwrap();
     // A taskbar click activates the window while it is still minimized, then restores it.
-    post(pad.hwnd, WM_ACTIVATE, 1 | 1 << 16, 0);
+    send(pad.hwnd, WM_ACTIVATEAPP, 1, 0);
+    send(pad.hwnd, WM_ACTIVATE, 1 | 1 << 16, 0);
     std::thread::sleep(std::time::Duration::from_millis(400));
     assert!(!pad.has_message_box(), "not while minimized");
     pad.show(SW_SHOWNOACTIVATE); // the restore alone, without another activation
     let (h, _) = pad.message_box();
     pad.press(h, IDNO);
     wait_for("* in the title", || (pad.title() == "*c.txt - n7e_pad").then_some(()));
+    pad.close_discarding();
+}
+
+#[test]
+fn saving_over_a_change_made_elsewhere_asks_first() {
+    let d = TempDir::new("changed_save");
+    let p = d.file("c.txt", b"mine");
+    let pad = Pad::open(&p);
+    pad.wait_visible();
+    pad.deactivate(); // no watcher: only the save can notice
+    pad.caret_to_end();
+    pad.type_text("!");
+    std::fs::write(&p, b"theirs").unwrap();
+    pad.command_async(IDM_SAVE);
+    let (h, msg) = pad.message_box();
+    assert!(msg.ends_with("reload it and lose your changes?\n\nNo saves your version over it."), "{msg}");
+    assert_eq!(default_button(h), IDNO, "the save asked for");
+    pad.press(h, IDNO);
+    wait_for("the save", || (pad.title() == "c.txt - n7e_pad").then_some(()));
+    assert_eq!(std::fs::read(&p).unwrap(), b"mine!");
+    // Yes reloads instead of saving.
+    pad.type_text("?");
+    std::fs::write(&p, b"theirs again").unwrap();
+    pad.command_async(IDM_SAVE);
+    let (h, _) = pad.message_box();
+    pad.press(h, IDYES);
+    wait_for("the reloaded text", || (pad.text() == "theirs again").then_some(()));
+    assert!(!pad.modified());
+    assert_eq!(std::fs::read(&p).unwrap(), b"theirs again", "not saved over");
     pad.close_discarding();
 }
 
@@ -971,6 +1001,30 @@ fn vim_commands_edit_and_save() {
     assert!(!pad.modified());
     pad.type_text("x:q!\r");
     assert_eq!(pad.wait_exit(), 0, ":q! closes without asking");
+}
+
+/// `:w` saves from inside a plugin callback: the check before saving still
+/// asks, and a reload instead of `:wq` keeps the window open.
+#[test]
+fn vim_saving_over_a_change_made_elsewhere_asks_first() {
+    let vim = Install::with_vim("vimchanged");
+    let d = TempDir::new("vimchanged");
+    let p = d.file("v.txt", b"mine\r\n");
+    let mut pad = vim.launch(&format!("\"{}\"", p.display()), None);
+    pad.wait_visible();
+    pad.deactivate(); // no watcher: only the save can notice
+    std::fs::write(&p, b"theirs\r\n").unwrap();
+    pad.type_text(":wq");
+    post(pad.edit(), WM_CHAR, '\r' as usize, 1); // the box would block a sent key
+    let (h, msg) = pad.message_box();
+    assert!(msg.ends_with("No saves your version over it."), "{msg}");
+    pad.press(h, IDYES);
+    wait_for("the reloaded text", || (pad.text() == "theirs\r\n").then_some(()));
+    assert!(pad.alive(), "reloaded instead of saving, so :wq didn't quit");
+    pad.type_text("x");
+    assert_eq!(pad.text(), "heirs\r\n", "Vim keys still work");
+    pad.type_text(":q!\r");
+    assert_eq!(pad.wait_exit(), 0);
 }
 
 /// The edit control has one level of undo and undoes typing by sending itself

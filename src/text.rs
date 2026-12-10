@@ -196,10 +196,12 @@ pub fn write_file(path: &[u16], data: &[u8]) -> Result<(), u32> {
     }
 }
 
-/// The file's (last-write time, size), to notice another program changing it.
-/// `None` if it can't be read (missing, say). Opens no handle, so it never
-/// gets in a writer's way.
-pub fn stamp(path: &[u16]) -> Option<(u64, u64)> {
+/// A file's (last-write time, size), to notice another program changing it.
+pub type Stamp = (u64, u64);
+
+/// The file's `Stamp` (`path` NUL-terminated). `None` if it can't be read
+/// (missing, say). Opens no handle, so it never gets in a writer's way.
+pub fn stamp(path: &[u16]) -> Option<Stamp> {
     let mut d = WIN32_FILE_ATTRIBUTE_DATA::default();
     // 0: GetFileExInfoStandard.
     if unsafe { GetFileAttributesExW(path.as_ptr(), 0, &mut d) } == 0 { return None; }

@@ -230,6 +230,20 @@ fn file_names() {
     assert_eq!(fmt_name("no placeholder", "a.txt"), "no placeholder");
 }
 
+#[test]
+fn parent_dirs() {
+    let p = |s: &str| String::from_utf16(parent_dir(&w(s))).unwrap();
+    assert_eq!(p(r"C:\dir\sub\file.txt"), r"C:\dir\sub");
+    assert_eq!(p("C:/dir/file.txt"), "C:/dir");
+    // "C:" alone would be the drive's current folder, not its root.
+    assert_eq!(p(r"C:\file.txt"), r"C:\");
+    assert_eq!(p(r"\\?\C:\file.txt"), r"\\?\C:\");
+    assert_eq!(p(r"\\server\share\file.txt"), r"\\server\share");
+    assert_eq!(p(r"\\?\UNC\server\share\file.txt"), r"\\?\UNC\server\share");
+    assert_eq!(p(r"\file.txt"), r"\");
+    assert_eq!(p("file.txt"), "");
+}
+
 // ---------------------------------------------------------------- command line
 
 fn cmd(s: &str) -> Option<String> {

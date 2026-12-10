@@ -234,6 +234,14 @@ pub fn file_name(path: &[u16]) -> &[u16] {
     &path[start..]
 }
 
+/// The folder holding a file: the path up to its last `\` or `/`. The
+/// separator stays after a drive (`C:\`) or at the start, where cutting it
+/// off would name something else. Empty without a separator.
+pub fn parent_dir(path: &[u16]) -> &[u16] {
+    let Some(i) = path.iter().rposition(|&c| c == b'\\' as u16 || c == b'/' as u16) else { return &[] };
+    if i == 0 || path[i - 1] == b':' as u16 { &path[..=i] } else { &path[..i] }
+}
+
 /// Fill a message template's `%%` with a file name.
 pub fn fmt_name(template: &str, name: &str) -> String { template.replace("%%", name) }
 

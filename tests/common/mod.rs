@@ -130,6 +130,7 @@ pub const WM_GETTEXT: u32 = 0x000D;
 pub const WM_GETTEXTLENGTH: u32 = 0x000E;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_ACTIVATE: u32 = 0x0006;
+pub const WM_ACTIVATEAPP: u32 = 0x001C;
 pub const WM_ENDSESSION: u32 = 0x0016;
 pub const WM_NULL: u32 = 0x0000;
 pub const WM_KEYDOWN: u32 = 0x0100;
@@ -384,9 +385,14 @@ impl Pad {
 
     pub fn has_message_box(&self) -> bool { self.find_dialog("n7e_pad").is_some() }
 
-    /// What the window does when the user switches back to it (WA_ACTIVE).
-    /// Posted: which window has the real foreground varies between desktops.
-    pub fn activate(&self) { post(self.hwnd, WM_ACTIVATE, 1, 0); }
+    /// What the window gets when the user switches back to it from another
+    /// program, and when they switch away. Simulated: which window has the
+    /// real foreground varies between desktops.
+    pub fn activate(&self) {
+        send(self.hwnd, WM_ACTIVATEAPP, 1, 0);
+        send(self.hwnd, WM_ACTIVATE, 1, 0); // WA_ACTIVE
+    }
+    pub fn deactivate(&self) { send(self.hwnd, WM_ACTIVATEAPP, 0, 0); }
 
     pub fn show(&self, cmd: i32) { unsafe { ShowWindow(self.hwnd, cmd) }; }
 
