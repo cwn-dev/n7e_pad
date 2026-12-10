@@ -39,6 +39,7 @@ static HOST: HostApi = HostApi {
     set_status: h_set_status,
     set_caret: h_set_caret,
     call_edit: h_call_edit,
+    edit_window: h_edit_window,
 };
 
 /// Load `<exe dir>\plugins\*.dll`. With no plugins folder this costs one
@@ -282,3 +283,5 @@ extern "C" fn h_call_edit(_: *mut c_void, m: u32, w: usize, l: isize) -> isize {
     // n7e pad's own handling: a replayed Ctrl+Backspace deletes a word.
     unsafe { send(app().edit, m, w, l) }
 }
+
+extern "C" fn h_edit_window(_: *mut c_void) -> *mut c_void { app().edit as *mut c_void }

@@ -51,7 +51,7 @@ If you clone the repository and build the `main` branch, you get the latest v2 f
 
 ## Install
 
-Download `n7e_pad-<version>-x86_64-windows.zip` from the Releases page, unzip it anywhere and run `n7e_pad.exe`. There is no installer. The zip also holds `plugins\vim.dll`, which turns on Vim keys; delete it (or download the bare `n7e_pad-<version>-x86_64-windows.exe` instead) for a plain Notepad. Preferences are stored in `HKCU\Software\n7e_pad`.
+Download `n7e_pad-<version>-x86_64-windows.zip` from the Releases page, unzip it anywhere and run `n7e_pad.exe`. There is no installer. The zip also holds `plugins\vim.dll` (Vim keys) and `plugins\lines.dll` (line numbers); delete either to turn it off, or download the bare `n7e_pad-<version>-x86_64-windows.exe` instead for a plain Notepad. Preferences are stored in `HKCU\Software\n7e_pad`.
 
 ```powershell
 n7e_pad.exe "C:\path\to\file.txt"
@@ -104,12 +104,15 @@ At startup n7e pad loads every `*.dll` in the `plugins` folder next to `n7e_pad.
 
 Plugins are ordinary native code running inside the editor, with no sandbox, so only install ones you trust. If a plugin crashes, the editor closes with it.
 
+Line numbers are a plugin too, `lines.dll`: with `plugins\lines.dll` in place, each line's number is shown in a strip left of the text. With Word Wrap on, only the first row of each line gets one.
+
 Writing one: a plugin exports a single C function, `n7e_plugin_init`, and talks to the editor through two tables of function pointers, so it can be written in Rust, C, Zig or anything else that builds a DLL. The editor gives the plugin:
 
 - read access to the text, caret, selection, line ending and visible line count;
 - undoable edits, selection, undo, save, close, scrolling and word wrap;
 - the first status-bar part (or the title bar for a prompt) and the caret shape;
-- a way to pass a message on to the edit control, for example to type a key.
+- a way to pass a message on to the edit control, for example to type a key;
+- the edit control's window, for drawing in it.
 
 The plugin gets the keystrokes and mouse clicks sent to the text area, and a call when a document is opened. The ABI and its rules on versions and memory are documented in [`plugin_api/src/lib.rs`](plugin_api/src/lib.rs); [`plugins/vim`](plugins/vim) is a complete example. Menu items, settings pages and unloading are not part of the API yet.
 
@@ -171,7 +174,7 @@ $env:CARGO_TARGET_DIR = "$env:TEMP\n7e_pad-target"   # keeps paths under MAX_PAT
 cargo build --release
 ```
 
-The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`, with the Vim plugin, `vim.dll`, beside it. To use the plugin, make a `plugins` folder next to the exe and copy `vim.dll` into it.
+The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`, with the plugins, `vim.dll` and `lines.dll`, beside it. To use a plugin, make a `plugins` folder next to the exe and copy its DLL into it.
 
 `cargo test` runs the unit tests, randomised property ("fuzz") tests, and end-to-end tests that launch the app and drive it like a user would. The end-to-end tests need a normal desktop session and use their own registry key, so your settings aren't touched. See `CLAUDE.md` §6 for the details and for running longer fuzz campaigns.
 
@@ -184,6 +187,7 @@ The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`, with the 
 | `src/logic.rs` | Find/replace, word deletion, indenting, command-line parsing and other pure text logic |
 | `plugin_api/` | The plugin ABI: C-compatible structs and constants shared by the editor and plugins |
 | `plugins/vim/` | The Vim keys plugin (`vim.dll`): a key-by-key engine with no Win32 calls, its tests, and the adapter to the plugin API |
+| `plugins/lines/` | The line numbers plugin (`lines.dll`) |
 | `plugins/testplug/` | A plugin used only by the end-to-end tests |
 | `src/text.rs` | File I/O, encoding detection and conversion |
 | `src/filedlg.rs` | Open and Save As dialogs with the Encoding box (COM, loaded on first use) |

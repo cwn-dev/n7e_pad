@@ -508,7 +508,7 @@ pub fn new_key() -> String {
 
 // ---------------------------------------------------------------- plugins
 
-/// Build the plugin DLLs (vim.dll, testplug.dll) once per test binary and
+/// Build the plugin DLLs (vim.dll, lines.dll, testplug.dll) once per test binary and
 /// return the folder holding them. Cargo doesn't build another workspace
 /// member's cdylib for an integration test, so this runs cargo itself, with
 /// its own target folder so it never waits on the outer cargo's lock.
@@ -520,7 +520,7 @@ pub fn plugin_build_dir() -> &'static Path {
         let release = !cfg!(debug_assertions);
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
         let mut cmd = Command::new(cargo);
-        cmd.args(["build", "--locked", "-p", "n7e_vim", "-p", "n7e_testplug", "--manifest-path"])
+        cmd.args(["build", "--locked", "-p", "n7e_vim", "-p", "n7e_lines", "-p", "n7e_testplug", "--manifest-path"])
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
             .arg("--target-dir").arg(&target);
         if release { cmd.arg("--release"); }

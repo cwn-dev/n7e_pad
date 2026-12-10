@@ -6,6 +6,7 @@
 # Test layers (CLAUDE.md §6):
 #   unit + fuzz  src/tests/   pure logic, encodings, settings; randomised properties
 #   vim engine   plugins/vim/src/engine.rs   key sequences against a plain buffer
+#   line numbers plugins/lines/src/lib.rs    pure helpers (digits, line starts)
 #   end-to-end   tests/gui.rs drives the real exe with window messages; it builds
 #                the plugin DLLs itself (tests/common/mod.rs, plugin_build_dir)
 #   monkey       tests/monkey.rs random keystrokes and commands against the exe
@@ -55,8 +56,8 @@ jobs:
       - name: Unit and fuzz tests (debug, overflow checks)
         run: cargo test --locked --bin n7e_pad
 
-      - name: Vim engine tests and fuzz (debug, overflow checks)
-        run: cargo test --locked -p n7e_vim
+      - name: Plugin tests and Vim fuzz (debug, overflow checks)
+        run: cargo test --locked -p n7e_vim -p n7e_lines
 
       - name: End-to-end tests (debug build of the exe)
         run: cargo test --locked --test gui --test monkey --test watch
@@ -70,7 +71,7 @@ jobs:
         run: cargo test --release --locked
 
       - name: Release build
-        # Default workspace members: n7e_pad.exe and plugins/vim -> vim.dll.
+        # Default workspace members: n7e_pad.exe, plugins/vim -> vim.dll and plugins/lines -> lines.dll.
         run: cargo build --release --locked
 
       - name: Check startup imports
@@ -95,4 +96,5 @@ jobs:
           path: |
             target/release/n7e_pad.exe
             target/release/vim.dll
+            target/release/lines.dll
           retention-days: 14

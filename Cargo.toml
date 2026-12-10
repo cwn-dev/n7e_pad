@@ -14,8 +14,8 @@ n7e_plugin_api = { path = "plugin_api" }
 # `cargo test` cover the default members; plugins/testplug is built only by
 # the end-to-end tests (plugin_build_dir in tests/common/mod.rs).
 [workspace]
-members = [".", "plugin_api", "plugins/vim", "plugins/testplug"]
-default-members = [".", "plugin_api", "plugins/vim"]
+members = [".", "plugin_api", "plugins/vim", "plugins/lines", "plugins/testplug"]
+default-members = [".", "plugin_api", "plugins/vim", "plugins/lines"]
 
 # Profiles are workspace-wide (Cargo ignores them in member crates), so the
 # plugins are built the same way, panic = "abort" included.

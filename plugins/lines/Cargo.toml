@@ -1,0 +1,12 @@
+[package]
+name = "n7e_lines"
+version = "1.0.0"
+edition = "2021"
+description = "Line numbers for n7e pad, as a plugin DLL (plugins\\lines.dll)"
+
+[lib]
+name = "lines"
+crate-type = ["cdylib"]
+
+[dependencies]
+n7e_plugin_api = { path = "../../plugin_api" }

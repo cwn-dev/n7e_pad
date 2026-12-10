@@ -143,6 +143,12 @@ pub struct HostApi {
     /// to type a key (`WM_CHAR`) or to act after the control has handled a
     /// message.
     pub call_edit: extern "C" fn(ctx: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize,
+
+    // ---- added later: check `size` before using these
+    /// The edit control's window (an `HWND`), for drawing in it. Word Wrap
+    /// replaces the control, so ask again in each callback. Messages sent to
+    /// it reach n7e pad and the plugins, unless sent from inside a callback.
+    pub edit_window: extern "C" fn(ctx: *mut c_void) -> *mut c_void,
 }
 
 /// What a plugin offers the host.

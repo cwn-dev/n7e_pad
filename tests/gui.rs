@@ -1107,6 +1107,41 @@ fn vim_dot_replays_ctrl_backspace() {
     pad.close_discarding();
 }
 
+/// plugins\lines.dll keeps a strip left of the text for the line numbers, as
+/// wide as the line count and zoom need, on the control Word Wrap makes too;
+/// keys still reach Vim.
+#[test]
+fn line_numbers_plugin_makes_room() {
+    // Window width less client width: the vertical scroll bar, plus the strip.
+    let side = |pad: &Pad| { let e = pad.edit(); window_size(e).0 - client_size(e).0 };
+    let plain = Install::new("nolines", &[]);
+    let pad = plain.launch("", None);
+    pad.wait_visible();
+    let bar = side(&pad);
+    pad.close_discarding();
+
+    let inst = Install::new("lines", &[
+        ("lines.dll", std::fs::read(plugin_dll("lines")).unwrap()),
+        ("vim.dll", std::fs::read(plugin_dll("vim")).unwrap()),
+    ]);
+    let pad = inst.launch("", None);
+    pad.wait_visible();
+    let two = side(&pad) - bar;
+    assert!(two > 0, "room for two digits");
+    set_text(pad.edit(), &"x\r\n".repeat(99));
+    // Digits plus two digits' space: 5 widths for 100 lines, 4 for fewer.
+    assert_eq!((side(&pad) - bar) * 4, two * 5, "room for three digits");
+    pad.type_text("x");
+    assert!(pad.text().starts_with("\r\nx\r\n"), "Vim's x deleted a character");
+    pad.command(IDM_ZOOMIN);
+    let zoomed = side(&pad);
+    assert!(zoomed - bar > two * 5 / 4, "wider digits when zoomed");
+    pad.command(IDM_WRAP);
+    assert_eq!(side(&pad), zoomed, "the same strip after Word Wrap");
+    assert_eq!(about_plugins(&pad), "Plugins:\n    Line numbers (lines.dll)\n    Vim keys (vim.dll)");
+    pad.close_discarding();
+}
+
 /// A plugin gets typed keys, and only from outside the edit control.
 #[test]
 fn plugin_sees_keystrokes() {
