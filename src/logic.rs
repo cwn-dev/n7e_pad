@@ -124,7 +124,7 @@ pub fn prev_word_start(t: &[u16], caret: usize) -> usize {
     i
 }
 
-/// Columns per tab stop: on screen, in print and for Shift+Tab. The original's are 8.
+/// Columns per tab stop: on screen and for Shift+Tab. The original's are 8.
 pub const TAB_WIDTH: usize = 4;
 
 /// What Tab or Shift+Tab does to the caret's line, or to every line the
@@ -238,10 +238,10 @@ pub fn file_name(path: &[u16]) -> &[u16] {
 pub fn fmt_name(template: &str, name: &str) -> String { template.replace("%%", name) }
 
 /// Split a raw command line the way the original does: skip the program name
-/// (quote-aware), then blanks; a leading `/p` or `/P` means print; the rest
-/// is one path with its double quotes removed. Runs of spaces inside an
-/// unquoted path are kept, which re-joining `argv` would lose.
-pub fn split_cmdline(raw: &[u16]) -> (bool, Option<Vec<u16>>) {
+/// (quote-aware), then blanks; the rest is one path with its double quotes
+/// removed. Runs of spaces inside an unquoted path are kept, which re-joining
+/// `argv` would lose. The original's `/p` (print) isn't supported.
+pub fn split_cmdline(raw: &[u16]) -> Option<Vec<u16>> {
     let raw = until_nul(raw);
     let mut i = 0;
     let mut quoted = false;
@@ -249,18 +249,10 @@ pub fn split_cmdline(raw: &[u16]) -> (bool, Option<Vec<u16>>) {
         if raw[i] == QUOTE { quoted = !quoted; }
         i += 1;
     }
-    let skip_blanks = |mut i: usize| { while i < raw.len() && (raw[i] == SPACE || raw[i] == TAB) { i += 1; } i };
-    i = skip_blanks(i);
-    let mut print = false;
-    let is_p = raw.len() >= i + 2 && raw[i] == b'/' as u16 && (raw[i + 1] | 0x20) == b'p' as u16
-        && (i + 2 == raw.len() || raw[i + 2] == SPACE || raw[i + 2] == TAB);
-    if is_p {
-        print = true;
-        i = skip_blanks(i + 2);
-    }
+    while i < raw.len() && (raw[i] == SPACE || raw[i] == TAB) { i += 1; }
     let path: Vec<u16> = raw[i..].iter().copied().filter(|&c| c != QUOTE).collect();
     let end = path.iter().rposition(|&c| c != SPACE && c != TAB).map(|e| e + 1).unwrap_or(0);
-    if end == 0 { (print, None) } else { (print, Some(path[..end].to_vec())) }
+    if end == 0 { None } else { Some(path[..end].to_vec()) }
 }
 
 // ---------------------------------------------------------------- loading
@@ -269,41 +261,6 @@ pub fn split_cmdline(raw: &[u16]) -> (bool, Option<Vec<u16>>) {
 /// document (and the file, on save). The original turns NULs into spaces.
 pub fn nul_to_space(t: &mut [u16]) {
     for c in t.iter_mut() { if *c == 0 { *c = SPACE; } }
-}
-
-// ---------------------------------------------------------------- printing
-
-/// Split into physical lines (CRLF, LF or CR) and expand tabs to `TAB_WIDTH` columns.
-pub fn print_lines(text: &[u16]) -> Vec<Vec<u16>> {
-    let mut out = Vec::new();
-    let mut cur: Vec<u16> = Vec::new();
-    let mut i = 0;
-    while i < text.len() {
-        let c = text[i];
-        if c == CR || c == LF {
-            out.push(core::mem::take(&mut cur));
-            if c == CR && i + 1 < text.len() && text[i + 1] == LF { i += 1; }
-        } else if c == TAB {
-            let n = TAB_WIDTH - cur.len() % TAB_WIDTH;
-            cur.extend(core::iter::repeat(SPACE).take(n));
-        } else {
-            cur.push(c);
-        }
-        i += 1;
-    }
-    out.push(cur);
-    out
-}
-
-/// How many characters of `rest` to print on this line, given that `fit`
-/// fit in the width: at least one (so printing always progresses), breaking
-/// after the last space when the line has to wrap.
-pub fn wrap_len(rest: &[u16], fit: usize) -> usize {
-    let mut n = fit.max(1).min(rest.len());
-    if n < rest.len() {
-        if let Some(sp) = rest[..n].iter().rposition(|&c| c == SPACE) { if sp > 0 { n = sp + 1; } }
-    }
-    n
 }
 
 /// The plugin list in Help > About, from (file, name if loaded) pairs.

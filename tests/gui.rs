@@ -792,8 +792,7 @@ fn junk_settings_are_survivable() {
     let key = new_key();
     // A window position on a monitor that doesn't exist, and nonsense values.
     for (name, v) in [("iWindowPosX", 30000), ("iWindowPosY", 30000), ("iWindowPosDX", 800), ("iWindowPosDY", 600),
-                      ("iPointSize", u32::MAX), ("lfWeight", 123_456), ("iMarginLeft", i32::MAX as u32),
-                      ("iMarginTop", u32::MAX), ("fWrap", 7)] {
+                      ("iPointSize", u32::MAX), ("lfWeight", 123_456), ("fWrap", 7)] {
         reg_set_dword(&key, name, v);
     }
     let pad = Pad::launch_with_key("", Some(&key));

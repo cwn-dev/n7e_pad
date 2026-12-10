@@ -260,7 +260,7 @@ fn fuzz_split_cmdline() {
     let mut r = rng("cmdline");
     for i in 0..iters() {
         let raw = units(&mut r, 40);
-        let (_, path) = split_cmdline(&raw);
+        let path = split_cmdline(&raw);
         if let Some(p) = &path {
             assert!(!p.is_empty(), "case {i}");
             assert!(!p.contains(&(b'"' as u16)), "case {i}: quotes left in {p:?}");
@@ -278,14 +278,10 @@ fn fuzz_split_cmdline() {
             name[start..end].to_vec()
         };
         let mut line: Vec<u16> = "\"C:\\Program Files\\n7e_pad.exe\" ".encode_utf16().collect();
-        let print = r.chance(3);
-        if print { line.extend("/p ".encode_utf16()); }
         line.push(b'"' as u16);
         line.extend(&trimmed);
         line.push(b'"' as u16);
-        let (p, path) = split_cmdline(&line);
-        assert_eq!(p, print, "case {i}");
-        assert_eq!(path, if trimmed.is_empty() { None } else { Some(trimmed.clone()) }, "case {i}: {line:?}");
+        assert_eq!(split_cmdline(&line), if trimmed.is_empty() { None } else { Some(trimmed.clone()) }, "case {i}: {line:?}");
     }
 }
 
@@ -353,38 +349,6 @@ fn fuzz_unicode_round_trips() {
 }
 
 #[test]
-fn fuzz_print_helpers() {
-    let mut r = rng("print");
-    for i in 0..iters() {
-        let t = units(&mut r, 60);
-        let lines = print_lines(&t);
-        let mut breaks = 0;
-        let mut k = 0;
-        while k < t.len() {
-            if t[k] == b'\r' as u16 && t.get(k + 1) == Some(&(b'\n' as u16)) { breaks += 1; k += 2; continue; }
-            if t[k] == b'\r' as u16 || t[k] == b'\n' as u16 { breaks += 1; }
-            k += 1;
-        }
-        assert_eq!(lines.len(), breaks + 1, "case {i}");
-        for l in &lines {
-            assert!(!l.iter().any(|&c| c == b'\r' as u16 || c == b'\n' as u16 || c == b'\t' as u16), "case {i}");
-        }
-        // Wrapping always consumes the whole line in at least one step per call.
-        for l in &lines {
-            let mut rest: &[u16] = l;
-            let mut steps = 0;
-            while !rest.is_empty() {
-                let n = wrap_len(rest, r.below(12));
-                assert!((1..=rest.len()).contains(&n), "case {i}");
-                rest = &rest[n..];
-                steps += 1;
-                assert!(steps <= l.len());
-            }
-        }
-    }
-}
-
-#[test]
 fn fuzz_zoom() {
     let mut r = rng("zoom");
     for i in 0..iters() {
@@ -405,17 +369,12 @@ fn fuzz_settings_sanitize() {
         let mut any = || if r.chance(3) { r.next() as i32 } else { r.below(3000) as i32 - 1000 };
         s.point10 = any(); s.weight = any();
         s.x = any(); s.y = any(); s.w = any(); s.h = any();
-        s.margins.left = any(); s.margins.top = any(); s.margins.right = any(); s.margins.bottom = any();
         s.italic = r.next() as u8;
         for c in s.face.iter_mut() { *c = if r.chance(5) { 0 } else { r.next() as u16 }; }
         s.sanitize();
         assert!((10..=7200).contains(&s.point10), "case {i}");
         assert!((0..=1000).contains(&s.weight), "case {i}");
         assert!(s.italic <= 1 && s.face[31] == 0 && s.face[0] != 0, "case {i}");
-        let m = s.margins;
-        for v in [m.left, m.top, m.right, m.bottom] { assert!((0..=20_000).contains(&v), "case {i}"); }
-        // The print maths (margin * dpi / 1000) can't overflow at any real DPI.
-        assert!(m.left.checked_mul(9600).is_some());
         if s.x != crate::ffi::CW_USEDEFAULT {
             assert!(s.w > 0 && s.h > 0 && s.x.checked_add(s.w).is_some() && s.y.checked_add(s.h).is_some(), "case {i}");
         }

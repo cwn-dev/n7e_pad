@@ -132,23 +132,6 @@ pub struct FINDREPLACEW {
     pub lCustData: isize, pub lpfnHook: usize, pub lpTemplateName: *const u16,
 }
 
-#[repr(C)]
-pub struct PRINTDLGW {
-    pub lStructSize: u32, pub hwndOwner: HWND, pub hDevMode: HANDLE, pub hDevNames: HANDLE, pub hDC: HDC,
-    pub Flags: u32, pub nFromPage: u16, pub nToPage: u16, pub nMinPage: u16, pub nMaxPage: u16, pub nCopies: u16,
-    pub hInstance: HINSTANCE, pub lCustData: isize, pub lpfnPrintHook: usize, pub lpfnSetupHook: usize,
-    pub lpPrintTemplateName: *const u16, pub lpSetupTemplateName: *const u16, pub hPrintTemplate: HANDLE, pub hSetupTemplate: HANDLE,
-}
-
-#[repr(C)]
-pub struct PAGESETUPDLGW {
-    pub lStructSize: u32, pub hwndOwner: HWND, pub hDevMode: HANDLE, pub hDevNames: HANDLE, pub Flags: u32,
-    pub ptPaperSize: POINT, pub rtMinMargin: RECT, pub rtMargin: RECT, pub hInstance: HINSTANCE, pub lCustData: isize,
-    pub lpfnPageSetupHook: usize, pub lpfnPagePaintHook: usize, pub lpPageSetupTemplateName: *const u16, pub hPageSetupTemplate: HANDLE,
-}
-
-#[repr(C)]
-pub struct DOCINFOW { pub cbSize: i32, pub lpszDocName: *const u16, pub lpszOutput: *const u16, pub lpszDatatype: *const u16, pub fwType: u32 }
 
 #[repr(C)]
 pub struct WIN32_FIND_DATAW {
@@ -264,17 +247,7 @@ extern "system" {
     pub fn DeleteObject(h: HANDLE) -> BOOL;
     pub fn SelectObject(dc: HDC, h: HANDLE) -> HANDLE;
     pub fn GetDeviceCaps(dc: HDC, i: i32) -> i32;
-    pub fn StartDocW(dc: HDC, di: *const DOCINFOW) -> i32;
-    pub fn StartPage(dc: HDC) -> i32;
-    pub fn EndPage(dc: HDC) -> i32;
-    pub fn EndDoc(dc: HDC) -> i32;
-    pub fn AbortDoc(dc: HDC) -> i32;
-    pub fn DeleteDC(dc: HDC) -> BOOL;
-    pub fn TextOutW(dc: HDC, x: i32, y: i32, s: *const u16, n: i32) -> BOOL;
     pub fn GetTextMetricsW(dc: HDC, tm: *mut TEXTMETRICW) -> BOOL;
-    pub fn GetTextExtentPoint32W(dc: HDC, s: *const u16, n: i32, sz: *mut POINT) -> BOOL;
-    pub fn GetTextExtentExPointW(dc: HDC, s: *const u16, n: i32, max: i32, fit: *mut i32, dx: *mut i32, sz: *mut POINT) -> BOOL;
-    pub fn SetBkMode(dc: HDC, m: i32) -> i32;
 }
 
 #[link(name = "comctl32")]
@@ -316,9 +289,6 @@ lazy_fn!("comdlg32.dll", GetSaveFileNameW(o: *mut OPENFILENAMEW) -> BOOL);
 lazy_fn!("comdlg32.dll", ChooseFontW(c: *mut CHOOSEFONTW) -> BOOL);
 lazy_fn!("comdlg32.dll", FindTextW(f: *mut FINDREPLACEW) -> HWND);
 lazy_fn!("comdlg32.dll", ReplaceTextW(f: *mut FINDREPLACEW) -> HWND);
-lazy_fn!("comdlg32.dll", PrintDlgW(p: *mut PRINTDLGW) -> BOOL);
-lazy_fn!("comdlg32.dll", PageSetupDlgW(p: *mut PAGESETUPDLGW) -> BOOL);
-lazy_fn!("comdlg32.dll", CommDlgExtendedError() -> u32);
 lazy_fn!("shell32.dll", DragQueryFileW(h: HANDLE, i: u32, buf: *mut u16, n: u32) -> u32);
 lazy_fn!("shell32.dll", DragFinish(h: HANDLE) -> ());
 lazy_fn!("shell32.dll", ShellExecuteW(h: HWND, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> HINSTANCE);
@@ -496,22 +466,7 @@ pub const FR_SHOWWRAPAROUND: u32 = 0x40000;
 /// The "Wrap around" check box state (in and out).
 pub const FR_WRAPAROUND: u32 = 0x100000;
 
-pub const PD_RETURNDC: u32 = 0x100;
-pub const PD_NOPAGENUMS: u32 = 0x8;
-pub const PD_NOSELECTION: u32 = 0x4;
-pub const PD_SELECTION: u32 = 0x1;
-pub const PD_USEDEVMODECOPIESANDCOLLATE: u32 = 0x40000;
-pub const PSD_INHUNDREDTHSOFMILLIMETERS: u32 = 0x8;
-pub const PSD_INTHOUSANDTHSOFINCHES: u32 = 0x4;
-pub const PSD_MARGINS: u32 = 0x2;
-
-pub const LOGPIXELSX: i32 = 88;
 pub const LOGPIXELSY: i32 = 90;
-pub const PHYSICALOFFSETX: i32 = 112;
-pub const PHYSICALOFFSETY: i32 = 113;
-pub const PHYSICALWIDTH: i32 = 110;
-pub const PHYSICALHEIGHT: i32 = 111;
-pub const TRANSPARENT: i32 = 1;
 
 pub const ICC_BAR_CLASSES: u32 = 4;
 pub const SW_SHOWNORMAL: i32 = 1;

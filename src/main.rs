@@ -11,7 +11,6 @@
 mod ffi;
 mod filedlg;
 mod logic;
-mod print;
 mod settings;
 mod text;
 mod plugins;
@@ -28,8 +27,6 @@ const IDM_NEW: u16 = 1;
 const IDM_OPEN: u16 = 2;
 const IDM_SAVE: u16 = 3;
 const IDM_SAVEAS: u16 = 4;
-const IDM_PAGESETUP: u16 = 5;
-const IDM_PRINT: u16 = 6;
 const IDM_EXIT: u16 = 7;
 const IDM_NEWWINDOW: u16 = 8;
 const IDM_UNDO: u16 = 16;
@@ -82,8 +79,6 @@ pub struct App {
     last_status: (isize, isize, u32),
     edit_proc: usize,
     caret_hook: isize,
-    dev_mode: HANDLE,
-    dev_names: HANDLE,
     /// Nesting of calls into the stock edit control's window procedure.
     edit_depth: u32,
     /// Loaded plugins, in load order (plugins.rs).
@@ -186,7 +181,7 @@ fn out_of_memory() {
 
 fn dpi() -> u32 { unsafe { GetDpiForWindow(app().hwnd).max(96) } }
 
-pub fn logfont(height: i32) -> LOGFONTW {
+fn logfont(height: i32) -> LOGFONTW {
     let s = &app().s;
     LOGFONTW {
         lfHeight: height, lfWidth: 0, lfEscapement: 0, lfOrientation: 0, lfWeight: s.weight,
@@ -194,8 +189,6 @@ pub fn logfont(height: i32) -> LOGFONTW {
         lfClipPrecision: 0, lfQuality: 0, lfPitchAndFamily: s.pitch, lfFaceName: s.face,
     }
 }
-
-pub fn point10() -> i32 { app().s.point10 }
 
 fn apply_font() {
     let a = app();
@@ -1000,8 +993,6 @@ fn command(id: u16) {
         IDM_OPEN => open_dialog(),
         IDM_SAVE => { save(false); }
         IDM_SAVEAS => { save(true); }
-        IDM_PAGESETUP => print::page_setup(),
-        IDM_PRINT => print::print(true),
         IDM_EXIT => unsafe { PostMessageW(a.hwnd, WM_CLOSE, 0, 0); }
         IDM_UNDO => unsafe { send(a.edit, WM_UNDO, 0, 0); }
         IDM_CUT => unsafe { send(a.edit, WM_CUT, 0, 0); }
@@ -1044,9 +1035,6 @@ fn build_menu() -> HMENU {
         add(f, IDM_OPEN, "&Open...\tCtrl+O");
         add(f, IDM_SAVE, "&Save\tCtrl+S");
         add(f, IDM_SAVEAS, "Save &As...\tCtrl+Shift+S");
-        sep(f);
-        add(f, IDM_PAGESETUP, "Page Set&up...");
-        add(f, IDM_PRINT, "&Print...\tCtrl+P");
         sep(f);
         add(f, IDM_EXIT, "E&xit");
         pop(bar, f, "&File");
@@ -1102,7 +1090,6 @@ fn build_accel() -> HACCEL {
         ACCEL { fVirt: c, key: b'O' as u16, cmd: IDM_OPEN },
         ACCEL { fVirt: c, key: b'S' as u16, cmd: IDM_SAVE },
         ACCEL { fVirt: cs, key: b'S' as u16, cmd: IDM_SAVEAS },
-        ACCEL { fVirt: c, key: b'P' as u16, cmd: IDM_PRINT },
         ACCEL { fVirt: c, key: b'F' as u16, cmd: IDM_FIND },
         ACCEL { fVirt: v, key: VK_F3, cmd: IDM_FINDNEXT },
         ACCEL { fVirt: FVIRTKEY | FSHIFT, key: VK_F3, cmd: IDM_FINDPREV },
@@ -1196,23 +1183,21 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
 }
 
 /// Mimic the original's command line: everything after the exe is one path
-/// (quotes stripped); a leading /p or /P prints it to the default printer.
-fn parse_cmdline() -> (bool, Option<Vec<u16>>) {
+/// (quotes stripped).
+fn parse_cmdline() -> Option<Vec<u16>> {
     let raw = unsafe {
         let p = GetCommandLineW();
-        if p.is_null() { return (false, None); }
+        if p.is_null() { return None; }
         let mut n = 0;
         while *p.add(n) != 0 { n += 1; }
         core::slice::from_raw_parts(p, n)
     };
-    let (print, path) = logic::split_cmdline(raw);
     // OsString keeps unpaired surrogates, which are legal in NTFS names.
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    let path = path.map(|p| match std::path::absolute(std::ffi::OsString::from_wide(&p)) {
+    logic::split_cmdline(raw).map(|p| match std::path::absolute(std::ffi::OsString::from_wide(&p)) {
         Ok(abs) => abs.as_os_str().encode_wide().collect(),
         Err(_) => p,
-    });
-    (print, path)
+    })
 }
 
 fn exists(p: &[u16]) -> bool {
@@ -1228,7 +1213,7 @@ fn main() {
             hinst, hwnd: 0, edit: 0, status: 0, menu: 0, accel: 0, find_dlg: 0, find_is_replace: false,
             fr_msg: 0, fr: core::mem::zeroed(), find_buf: [0; 256], repl_buf: [0; 256], font: 0,
             s: settings::load(), path: Vec::new(), encoding: Encoding::Utf8, eol: EC_ENDOFLINE_CRLF,
-            title_dirty: false, last_status: (-1, -1, 0), edit_proc: 0, caret_hook: 0, dev_mode: 0, dev_names: 0,
+            title_dirty: false, last_status: (-1, -1, 0), edit_proc: 0, caret_hook: 0,
             edit_depth: 0, plugins: Vec::new(), plugin_files: Vec::new(), in_plugin: false,
             text_lock: 0, text_ptr: null(), text_len: 0, plugin_status: String::new(), status_title: false,
             caret_block: false, bars: (true, true),
@@ -1273,7 +1258,7 @@ fn main() {
         plugins::load();
         a.fr_msg = RegisterWindowMessageW(wz!("commdlg_FindReplace"));
 
-        let (print_mode, file) = parse_cmdline();
+        let file = parse_cmdline();
         new_document();
         if let Some(mut p) = file {
             if !exists(&p) {
@@ -1282,12 +1267,6 @@ fn main() {
                 with_txt.extend(".txt".encode_utf16());
                 let has_ext = { let s = String::from_utf16_lossy(&p); std::path::Path::new(&s).extension().is_some() };
                 if !has_ext && exists(&with_txt) { p = with_txt; }
-            }
-            if print_mode {
-                // Like the original: a file that can't be opened is reported, not
-                // printed as an empty page.
-                if load_file(p) { print::print(false); }
-                return;
             }
             if exists(&p) {
                 load_file(p);
@@ -1321,14 +1300,4 @@ fn main() {
     }
 }
 
-// Used by print.rs
-pub fn app_hwnd() -> HWND { app().hwnd }
-pub fn app_title() -> String { display_name() }
-pub fn app_margins() -> &'static mut RECT { &mut app().s.margins }
-pub fn app_devices() -> (&'static mut HANDLE, &'static mut HANDLE) { let a = app(); (&mut a.dev_mode, &mut a.dev_names) }
-pub fn app_text_for_print(selection_only: bool) -> Vec<u16> {
-    let (s, e) = get_sel();
-    with_text(|t| if selection_only { t[s.min(t.len())..e.min(t.len())].to_vec() } else { t.to_vec() })
-}
-pub fn app_has_selection() -> bool { let (s, e) = get_sel(); s != e }
-pub fn app_msgbox(t: &str) { msgbox(app().hwnd, t, MB_OK | MB_ICONERROR); }
+fn app_has_selection() -> bool { let (s, e) = get_sel(); s != e }

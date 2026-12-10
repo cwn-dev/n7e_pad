@@ -232,54 +232,24 @@ fn file_names() {
 
 // ---------------------------------------------------------------- command line
 
-fn cmd(s: &str) -> (bool, Option<String>) {
-    let (p, path) = split_cmdline(&w(s));
-    (p, path.map(|v| String::from_utf16(&v).unwrap()))
+fn cmd(s: &str) -> Option<String> {
+    split_cmdline(&w(s)).map(|v| String::from_utf16(&v).unwrap())
 }
 
 #[test]
 fn command_line() {
-    assert_eq!(cmd("n7e_pad.exe"), (false, None));
-    assert_eq!(cmd("n7e_pad.exe   "), (false, None));
-    assert_eq!(cmd(r#""C:\Program Files\n7e_pad.exe""#), (false, None));
-    assert_eq!(cmd("n7e_pad.exe a.txt"), (false, Some("a.txt".into())));
-    assert_eq!(cmd(r#""C:\Program Files\n7e_pad.exe" "C:\My Docs\a.txt""#), (false, Some(r"C:\My Docs\a.txt".into())));
-    assert_eq!(cmd("n7e_pad.exe two  spaces.txt"), (false, Some("two  spaces.txt".into())), "runs of spaces kept");
-    assert_eq!(cmd("n7e_pad.exe\tunder tab.txt  "), (false, Some("under tab.txt".into())), "trailing blanks dropped");
-    assert_eq!(cmd("n7e_pad.exe /p a.txt"), (true, Some("a.txt".into())));
-    assert_eq!(cmd("n7e_pad.exe /P   \"a b.txt\""), (true, Some("a b.txt".into())));
-    assert_eq!(cmd("n7e_pad.exe /p"), (true, None));
-    assert_eq!(cmd("n7e_pad.exe /pfile.txt"), (false, Some("/pfile.txt".into())), "/p must stand alone");
-    assert_eq!(cmd(r#"n7e_pad.exe """#), (false, None));
-    assert_eq!(cmd(r#""unterminated.exe a.txt"#), (false, None), "unterminated quote swallows everything");
-    assert_eq!(cmd(""), (false, None));
-    assert_eq!(split_cmdline(&[b'x' as u16, 0, b' ' as u16, b'y' as u16]), (false, None), "stops at NUL");
-}
-
-// ---------------------------------------------------------------- printing helpers
-
-fn pl(s: &str) -> Vec<String> { print_lines(&w(s)).iter().map(|l| String::from_utf16(l).unwrap()).collect() }
-
-#[test]
-fn print_line_splitting() {
-    assert_eq!(pl(""), vec![""]);
-    assert_eq!(pl("a\r\nb\nc\rd"), vec!["a", "b", "c", "d"]);
-    assert_eq!(pl("a\n"), vec!["a", ""]);
-    assert_eq!(pl("\r\n\r\n"), vec!["", "", ""]);
-    assert_eq!(pl("\n\r"), vec!["", "", ""], "LF CR is two breaks");
-    assert_eq!(pl("\tx"), vec!["    x"]);
-    assert_eq!(pl("abc\tx"), vec!["abc x"]);
-    assert_eq!(pl("1234\tx"), vec!["1234    x"]);
-}
-
-#[test]
-fn print_wrap_points() {
-    let t = w("hello world again");
-    assert_eq!(wrap_len(&t, 100), t.len(), "everything fits");
-    assert_eq!(wrap_len(&t, 8), 6, "break after the last space");
-    assert_eq!(wrap_len(&t, 3), 3, "no space: hard break");
-    assert_eq!(wrap_len(&t, 0), 1, "always progresses");
-    assert_eq!(wrap_len(&w(" abc"), 2), 2, "a leading space isn't a break point");
+    assert_eq!(cmd("n7e_pad.exe"), None);
+    assert_eq!(cmd("n7e_pad.exe   "), None);
+    assert_eq!(cmd(r#""C:\Program Files\n7e_pad.exe""#), None);
+    assert_eq!(cmd("n7e_pad.exe a.txt"), Some("a.txt".into()));
+    assert_eq!(cmd(r#""C:\Program Files\n7e_pad.exe" "C:\My Docs\a.txt""#), Some(r"C:\My Docs\a.txt".into()));
+    assert_eq!(cmd("n7e_pad.exe two  spaces.txt"), Some("two  spaces.txt".into()), "runs of spaces kept");
+    assert_eq!(cmd("n7e_pad.exe\tunder tab.txt  "), Some("under tab.txt".into()), "trailing blanks dropped");
+    assert_eq!(cmd("n7e_pad.exe /p a.txt"), Some("/p a.txt".into()), "no /p (print) switch");
+    assert_eq!(cmd(r#"n7e_pad.exe """#), None);
+    assert_eq!(cmd(r#""unterminated.exe a.txt"#), None, "unterminated quote swallows everything");
+    assert_eq!(cmd(""), None);
+    assert_eq!(split_cmdline(&[b'x' as u16, 0, b' ' as u16, b'y' as u16]), None, "stops at NUL");
 }
 
 // ---------------------------------------------------------------- loading: NULs
@@ -437,9 +407,9 @@ fn write_keeps_hard_links() {
 #[test]
 fn settings_defaults_are_sane() {
     let mut s = Settings::default();
-    let before = (s.point10, s.weight, s.face, s.x, s.margins.left, s.margins.bottom);
+    let before = (s.point10, s.weight, s.face, s.x);
     s.sanitize();
-    assert_eq!(before, (s.point10, s.weight, s.face, s.x, s.margins.left, s.margins.bottom), "defaults survive sanitize");
+    assert_eq!(before, (s.point10, s.weight, s.face, s.x), "defaults survive sanitize");
 }
 
 #[test]
@@ -450,14 +420,12 @@ fn settings_sanitize_clamps_registry_junk() {
     s.italic = 7;
     s.face = [b'X' as u16; 32];
     s.x = 100; s.y = 100; s.w = i32::MAX; s.h = 400;
-    s.margins = RECT { left: -1, top: i32::MAX, right: 500, bottom: i32::MIN };
     s.sanitize();
     assert_eq!(s.point10, 110);
     assert_eq!(s.weight, 400);
     assert_eq!(s.italic, 1);
     assert_eq!(s.face[31], 0, "face name is NUL-terminated");
     assert_eq!((s.x, s.y, s.w, s.h), (CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT));
-    assert_eq!((s.margins.left, s.margins.top, s.margins.right, s.margins.bottom), (0, 20_000, 500, 0));
 
     let mut s = Settings::default();
     s.face = [0; 32];

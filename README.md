@@ -26,7 +26,6 @@ A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as
 - Files are saved in place, so permissions, attributes and hard links are kept.
 - Find with wrap-around, Replace (Replace All is a single undo step) and Go To.
 - Zoom, word wrap, font selection and a status bar.
-- Printing and Page Setup.
 - Plugins: DLLs dropped into a `plugins` folder next to the exe. Vim keys come as one (see [Vim keys](#vim-keys) and [Plugins](#plugins)).
 
 <p align="center">
@@ -117,14 +116,14 @@ The plugin gets the keystrokes and mouse clicks sent to the text area, and a cal
 ## Differences by design
 
 - Plugins: DLLs in a `plugins` folder next to `n7e_pad.exe` add features, and Vim keys come as one (see [Plugins](#plugins)). Help > About lists them. Without a `plugins` folder, n7e pad behaves like the original.
-- Tabs are 4 characters wide, on screen and in print. The original's are 8.
+- Tabs are 4 characters wide. The original's are 8.
 - A scroll bar appears only when there is something to scroll. The original always shows both, greyed out when they aren't needed (only the vertical one with Word Wrap on).
 - Tab with text selected indents the selected lines instead of replacing the selection. Shift+Tab removes one level of indentation (a tab, or up to 4 spaces) from the current line or every selected line. In the original, both type a tab over the selection.
 - The editor calls itself n7e_pad, not Notepad: in the title bar (`Untitled - n7e_pad`), message boxes, Help > About n7e_pad and the Go To warning.
 - There is no Search with Bing item (Ctrl+E) in the Edit menu.
 - There is no Send Feedback item in the Help menu.
 - The title bar always shows the file's extension (`file.txt`), even when Explorer hides known extensions.
-- Page Setup has no custom header and footer fields. Printing uses the file name as the header and "Page N" as the footer.
+- There is no printing: the File menu has no Page Setup or Print (Ctrl+P) items, and the command line has no `/p` switch.
 
 ---
 
@@ -142,7 +141,7 @@ The Rust code is a new implementation. It was written from what a Ghidra 12.2 de
 - Open and Save As are the Vista-style `IFileDialog` with an "Encoding:" combo added through `IFileDialogCustomize`, laid out as the original's. Open defaults to Auto-Detect; Save As starts on the file's current encoding (UTF-8 for a new file).
 - The status bar's Ln/Col is driven by a `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE)` on the caret, like the original.
 - Same menu layout, command ids and keyboard shortcuts.
-- Command line: a single path, an extension-less name falling back to `name.txt`, an offer to create a missing file, and `/p` to print.
+- Command line: a single path, an extension-less name falling back to `name.txt`, and an offer to create a missing file.
 - Files are saved in place, so their permissions, attributes and hard links are kept.
 
 ### Why it starts fast
@@ -188,7 +187,6 @@ The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`, with the 
 | `src/text.rs` | File I/O, encoding detection and conversion |
 | `src/filedlg.rs` | Open and Save As dialogs with the Encoding box (COM, loaded on first use) |
 | `src/tests/`, `tests/` | Unit and fuzz tests; end-to-end and monkey tests of the built app |
-| `src/print.rs` | Page Setup and printing |
 | `src/settings.rs` | Saved preferences (`HKCU\Software\n7e_pad`) |
 | `src/ffi.rs` | Hand-written Win32 bindings |
 | `build.rs` | Embeds the app manifest (visual styles, Per-Monitor v2 DPI) and icon without `rc.exe` |

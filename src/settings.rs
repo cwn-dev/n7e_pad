@@ -14,8 +14,6 @@ pub struct Settings {
     pub status_bar: bool,
     pub x: i32, pub y: i32, pub w: i32, pub h: i32,
     pub maximized: bool,
-    /// Page margins in thousandths of an inch.
-    pub margins: RECT,
     /// Find options: search up, wrap around, match case.
     pub reverse: bool,
     pub wrap_around: bool,
@@ -33,7 +31,6 @@ impl Default for Settings {
             face, point10: 110, weight: 400, italic: 0, charset: 1, pitch: 0x31,
             wrap: false, status_bar: true,
             x: CW_USEDEFAULT, y: CW_USEDEFAULT, w: CW_USEDEFAULT, h: CW_USEDEFAULT, maximized: false,
-            margins: RECT { left: 750, top: 1000, right: 750, bottom: 1000 },
             reverse: false, wrap_around: false, match_case: false, find_used: false,
         }
     }
@@ -59,7 +56,7 @@ impl Settings {
     }
 
     /// Clamp values read from the registry, which anyone can edit, to ranges
-    /// the rest of the program can rely on (no overflow in the print maths,
+    /// the rest of the program can rely on (no overflow in the font size maths,
     /// no zero-sized or absurdly large window, a NUL-terminated face name).
     pub fn sanitize(&mut self) {
         if !(10..=7200).contains(&self.point10) { self.point10 = 110; }
@@ -71,9 +68,6 @@ impl Settings {
             && (1..=32767).contains(&self.w) && (1..=32767).contains(&self.h)
             && (-32768..=32767).contains(&self.x) && (-32768..=32767).contains(&self.y);
         if !pos_ok { self.forget_position(); }
-        // Margins: 0 to 20 inches, in thousandths.
-        let m = &mut self.margins;
-        for v in [&mut m.left, &mut m.top, &mut m.right, &mut m.bottom] { *v = (*v).clamp(0, 20_000); }
     }
 }
 
@@ -111,10 +105,6 @@ pub fn load() -> Settings {
         rd!("iWindowPosDX", |v: i32| s.w = v);
         rd!("iWindowPosDY", |v: i32| s.h = v);
         rd!("fMaximized", |v: i32| s.maximized = v != 0);
-        rd!("iMarginLeft", |v: i32| s.margins.left = v);
-        rd!("iMarginTop", |v: i32| s.margins.top = v);
-        rd!("iMarginRight", |v: i32| s.margins.right = v);
-        rd!("iMarginBottom", |v: i32| s.margins.bottom = v);
         rd!("fReverse", |v: i32| s.reverse = v != 0);
         rd!("fWrapAround", |v: i32| s.wrap_around = v != 0);
         rd!("fMatchCase", |v: i32| s.match_case = v != 0);
@@ -142,10 +132,6 @@ pub fn save(s: &Settings) {
         set_dword(k, wz!("iWindowPosDX"), s.w);
         set_dword(k, wz!("iWindowPosDY"), s.h);
         set_dword(k, wz!("fMaximized"), s.maximized as i32);
-        set_dword(k, wz!("iMarginLeft"), s.margins.left);
-        set_dword(k, wz!("iMarginTop"), s.margins.top);
-        set_dword(k, wz!("iMarginRight"), s.margins.right);
-        set_dword(k, wz!("iMarginBottom"), s.margins.bottom);
         if s.find_used {
             set_dword(k, wz!("fReverse"), s.reverse as i32);
             set_dword(k, wz!("fWrapAround"), s.wrap_around as i32);
