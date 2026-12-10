@@ -89,13 +89,19 @@ Vim keys are a plugin, `vim.dll`. They are on when `plugins\vim.dll` sits next t
 | Registers | `"x` before a yank, delete, change or put: `"a`–`"z` (`"A`–`"Z` append), `"0` (last yank), `"1`–`"9` (deletes of a line or more), `"-` (smaller deletes), `"_` (discard), `"+` and `"*` (the Windows clipboard) |
 | Search | `/ ? n N * #` (plain text, wraps around) |
 | Scrolling | `Ctrl+D Ctrl+U Ctrl+B`, `zz zt zb` |
-| Ex commands | `:w :q :q! :wq :x`, `:N` (go to line), `:s/a/b/g` with `%`, `N,M` or `'<,'>` ranges, `:d`, `:y`, `:set wrap` / `nowrap` |
+| Ex commands | `:w :q :q! :wq :x`, `:N` (go to line), `:s/a/b/g` with `%`, `N,M` or `'<,'>` ranges, `:d`, `:y`, `:set` |
+| Options | `:set` with `wrap`, `number` (`nu`), `relativenumber` (`rnu`), `ignorecase` (`ic`), `smartcase` (`scs`), each turned off with `no` in front (`:set nornu`); several at once (`:set ic scs`) |
+
+**vimrc.** At startup Vim keys read the `set` lines of your vimrc, the first of `_vimrc`, `vimfiles\vimrc` and `.vimrc` found in `%HOME%` (or `%USERPROFILE%` when `HOME` isn't set), so an existing Vim setup carries over. Everything else in it (mappings, `syntax`, plugins, options n7e pad doesn't have) is skipped without a message.
+
+`number` and `relativenumber` need `plugins\lines.dll`, which shows the numbers. As in Vim, both start off, so with Vim keys on there are no line numbers until your vimrc or a `:set` asks for them. `set number` numbers each line; `set relativenumber` numbers lines by their distance from the caret's, with 0 on its own line; both together show the caret's line's own number instead of the 0.
 
 Limits, mostly set by the Windows edit control underneath:
 
 - Undo is one level deep. `u` undoes the last change (an insert and its typing count as one), and `u` again or `Ctrl+R` redoes it.
 - Yanks and deletes reach the Windows clipboard only through `"+` or `"*`. In Normal and Insert mode `Ctrl+C`, `Ctrl+X`, `Ctrl+V` and `Ctrl+Z` keep their Windows meaning. In Visual mode the first three copy, cut or paste over the selection as `"+y`, `"+d` and `"+p` do, `Ctrl+Z` undoes, and each returns to Normal mode. Every Notepad shortcut (`Ctrl+F`, `Ctrl+S`, …) still works.
 - Search and `:s` match plain text, not regular expressions.
+- `:set` has only the on/off options above: no `:set nu!` toggles, `:set nu?` or values such as `tabstop=4`. In a vimrc, a `set` inside an `if` block always runs.
 - No macros, marks, Replace mode or visual block mode. No read-only registers (`".`, `":`, `"/`, `"%`), `:registers` or `Ctrl+R` in Insert mode.
 
 ## Plugins
@@ -104,7 +110,7 @@ At startup n7e pad loads every `*.dll` in the `plugins` folder next to `n7e_pad.
 
 Plugins are ordinary native code running inside the editor, with no sandbox, so only install ones you trust. If a plugin crashes, the editor closes with it.
 
-Line numbers are a plugin too, `lines.dll`: with `plugins\lines.dll` in place, each line's number is shown in a strip left of the text. With Word Wrap on, only the first row of each line gets one.
+Line numbers are a plugin too, `lines.dll`: with `plugins\lines.dll` in place, each line's number is shown in a strip left of the text. With Word Wrap on, only the first row of each line gets one. With Vim keys on, the numbers follow Vim's `number` and `relativenumber` options, which start off (see [Vim keys](#vim-keys)): put `set number` in your vimrc to keep them.
 
 Writing one: a plugin exports a single C function, `n7e_plugin_init`, and talks to the editor through two tables of function pointers, so it can be written in Rust, C, Zig or anything else that builds a DLL. The editor gives the plugin:
 

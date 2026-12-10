@@ -9,10 +9,14 @@
 //! After each one it redraws the numbers if what they show has changed
 //! (`Key`). Questions go straight to the Edit class's own window procedure
 //! (`q`), skipping the host and the other plugins.
+//!
+//! Another plugin (Vim keys' `:set number`, `:set relativenumber`) chooses
+//! the numbering with the `msg::LINE_NUMBERS_MSG` window message.
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ptr::null;
+use n7e_plugin_api::msg::{LINE_NUMBERS_MSG, NUMBERS_ON, NUMBERS_RELATIVE};
 use n7e_plugin_api::*;
 
 /// HWND, HDC, HFONT and other handles.
@@ -40,6 +44,7 @@ extern "system" {
     fn FillRect(dc: H, r: *const Rect, brush: H) -> i32;
     fn GetSysColorBrush(i: i32) -> H;
     fn GetSysColor(i: i32) -> u32;
+    fn RegisterWindowMessageA(name: *const u8) -> u32;
 }
 #[link(name = "gdi32")]
 extern "system" {
@@ -76,9 +81,11 @@ const EM_GETRECT: u32 = 0x00B2;
 const EM_GETLINECOUNT: u32 = 0x00BA;
 const EM_LINEINDEX: u32 = 0x00BB;
 const EM_GETHANDLE: u32 = 0x00BD;
+const EM_LINEFROMCHAR: u32 = 0x00C9;
 const EM_GETFIRSTVISIBLELINE: u32 = 0x00CE;
 const EM_POSFROMCHAR: u32 = 0x00D6;
 const EM_GETZOOM: u32 = 0x04E0;
+const EM_GETCARETINDEX: u32 = 0x1512;
 const EM_FILELINEFROMCHAR: u32 = 0x1513;
 const EM_GETFILELINECOUNT: u32 = 0x1517;
 const GWLP_WNDPROC: i32 = -4;
@@ -93,16 +100,18 @@ const SWP_FRAMECHANGED: u32 = 0x20;
 const COLOR_WINDOW: i32 = 5;
 const COLOR_GRAYTEXT: i32 = 17;
 const TRANSPARENT: i32 = 1;
+const TA_LEFT: u32 = 0;
 const TA_RIGHT: u32 = 2;
 const SRCCOPY: u32 = 0x00CC_0020;
 
 /// What the numbers on screen depend on: the first line in view, the number
-/// of lines (with Word Wrap, lines on screen), the zoom and the font.
+/// of lines (with Word Wrap, lines on screen), the zoom and the font; with
+/// relative numbers also the caret's line (of the file), else -1.
 #[derive(Clone, Copy, PartialEq)]
-struct Key { top: isize, lines: isize, zoom: (i32, i32), font: H }
+struct Key { top: isize, lines: isize, zoom: (i32, i32), font: H, caret: isize }
 
 /// Matches no real state, so the next `sync` redraws.
-const STALE: Key = Key { top: -1, lines: -1, zoom: (-1, -1), font: -1 };
+const STALE: Key = Key { top: -1, lines: -1, zoom: (-1, -1), font: -1, caret: -2 };
 
 struct State {
     host: &'static HostApi,
@@ -124,6 +133,9 @@ struct State {
     depth: u32,
     /// In `sync`: what it sends the control comes back through the subclass.
     busy: bool,
+    /// `NUMBERS_*` flags, and the registered message that sets them.
+    mode: usize,
+    mode_msg: u32,
 }
 
 struct Global(UnsafeCell<Option<State>>);
@@ -153,6 +165,7 @@ pub unsafe extern "C" fn n7e_plugin_init(host: *const HostApi, api_version: u32)
     *STATE.0.get() = Some(State {
         host, edit: 0, prev: 0, stock: 0, wrap: false, width: 0, key: STALE,
         font: 0, font_for: (0, (0, 0)), digit_w: 1, line_h: 1, depth: 0, busy: false,
+        mode: NUMBERS_ON, mode_msg: RegisterWindowMessageA(LINE_NUMBERS_MSG.as_ptr()),
     });
     &PLUGIN
 }
@@ -202,6 +215,12 @@ unsafe extern "system" fn subclass(h: H, m: u32, w: usize, l: isize) -> isize {
             s.edit = 0;
             CallWindowProcW(prev, h, m, w, l)
         }
+        _ if m == s.mode_msg && m != 0 => {
+            s.mode = w;
+            s.key = STALE;
+            sync();
+            1
+        }
         _ => {
             if m == WM_SETTEXT && s.wrap && l != 0 { make_room(l as *const u16); }
             st().depth += 1;
@@ -222,7 +241,10 @@ fn q(m: u32, w: usize, l: isize) -> isize {
 fn key() -> Key {
     let (mut n, mut d) = (0i32, 0i32);
     q(EM_GETZOOM, &mut n as *mut i32 as usize, &mut d as *mut i32 as isize);
-    Key { top: q(EM_GETFIRSTVISIBLELINE, 0, 0), lines: q(EM_GETLINECOUNT, 0, 0), zoom: (n, d), font: q(WM_GETFONT, 0, 0) }
+    let caret = if st().mode & NUMBERS_RELATIVE == 0 { -1 } else {
+        q(if st().wrap { EM_FILELINEFROMCHAR } else { EM_LINEFROMCHAR }, q(EM_GETCARETINDEX, 0, 0) as usize, 0)
+    };
+    Key { top: q(EM_GETFIRSTVISIBLELINE, 0, 0), lines: q(EM_GETLINECOUNT, 0, 0), zoom: (n, d), font: q(WM_GETFONT, 0, 0), caret }
 }
 
 /// After a message: widen or narrow the strip and redraw, if the numbers changed.
@@ -260,8 +282,10 @@ fn make_room(text: *const u16) {
     if w > st().width { set_width(w); }
 }
 
-/// The strip for `lines` lines: their digits, one digit's space before them and one after.
+/// The strip for `lines` lines: their digits, one digit's space before them
+/// and one after; none with numbering off.
 fn width(lines: usize, zoom: (i32, i32)) -> i32 {
+    if st().mode & (NUMBERS_ON | NUMBERS_RELATIVE) == 0 { return 0; }
     font(zoom);
     (number_digits(lines) as i32 + 2).saturating_mul(st().digit_w)
 }
@@ -327,7 +351,6 @@ fn paint(k: Key) {
         let old_font = SelectObject(mem, font);
         SetBkMode(mem, TRANSPARENT);
         SetTextColor(mem, GetSysColor(COLOR_GRAYTEXT));
-        SetTextAlign(mem, TA_RIGHT);
         draw_numbers(mem, k, gw - digit_w, client.bottom);
         SelectObject(mem, old_font);
         BitBlt(dc, 0, 0, gw, h, mem, 0, 0, SRCCOPY);
@@ -365,12 +388,16 @@ unsafe fn draw_numbers(dc: H, k: Key, x: i32, h: i32) {
     let rows = ((h - y0).max(0) + lh - 1) / lh;
     let rows = (rows as isize).min(k.lines - k.top);
     let mut buf = [0u16; 20];
-    let mut draw = |row: isize, n: usize| {
+    let (number, left_x) = (st().mode & NUMBERS_ON != 0, st().digit_w);
+    // `line` counts from 0.
+    let mut draw = |row: isize, line: usize| {
+        let (n, left) = label(line, k.caret, number);
         let s = number_text(n, &mut buf);
-        TextOutW(dc, x, y0 + row as i32 * lh, s.as_ptr(), s.len() as i32);
+        SetTextAlign(dc, if left { TA_LEFT } else { TA_RIGHT });
+        TextOutW(dc, if left { left_x } else { x }, y0 + row as i32 * lh, s.as_ptr(), s.len() as i32);
     };
     if !st().wrap {
-        for row in 0..rows { draw(row, (k.top + row) as usize + 1); }
+        for row in 0..rows { draw(row, (k.top + row) as usize); }
         return;
     }
     // The file line the top row belongs to (0-based); it may carry on from above.
@@ -383,7 +410,7 @@ unsafe fn draw_numbers(dc: H, k: Key, x: i32, h: i32) {
         if i < 0 { break; }
         if starts_line(t, i as usize) {
             if row > 0 { line += 1; }
-            draw(row, line + 1);
+            draw(row, line);
         }
     }
     LocalUnlock(hbuf);
@@ -426,6 +453,15 @@ fn starts_line(t: &[u16], i: usize) -> bool {
     i == 0 || !matches!(t.get(i - 1), Some(&c) if c != LF && c != CR)
 }
 
+/// What line `line` (from 0) shows when the caret is on line `caret` (-1: not
+/// relative): (number, left-aligned). Relative numbers count from the caret's
+/// line, which shows 0, or its own number, left-aligned, with 'number' on too.
+fn label(line: usize, caret: isize, number: bool) -> (usize, bool) {
+    if caret < 0 { return (line + 1, false); }
+    let d = (line as isize - caret).unsigned_abs();
+    if d == 0 && number { (line + 1, true) } else { (d, false) }
+}
+
 /// `n` in decimal, without allocating: every visible number is drawn on each repaint.
 fn number_text(mut n: usize, buf: &mut [u16; 20]) -> &[u16] {
     let mut i = buf.len();
@@ -463,6 +499,15 @@ mod tests {
         let t = w("ab\r\ncd\re\nf");
         let starts: Vec<usize> = (0..=t.len()).filter(|&i| starts_line(&t, i)).collect();
         assert_eq!(starts, [0, 3, 4, 7, 9]);
+    }
+
+    /// Vim's table under `:help number_relativenumber`, caret on the third line.
+    #[test]
+    fn labels() {
+        let col = |caret, number| (0..4).map(|l| label(l, caret, number)).collect::<Vec<_>>();
+        assert_eq!(col(-1, true), [(1, false), (2, false), (3, false), (4, false)]);
+        assert_eq!(col(2, false), [(2, false), (1, false), (0, false), (1, false)]);
+        assert_eq!(col(2, true), [(2, false), (1, false), (3, true), (1, false)]);
     }
 
     #[test]

@@ -1109,7 +1109,7 @@ fn vim_dot_replays_ctrl_backspace() {
 
 /// plugins\lines.dll keeps a strip left of the text for the line numbers, as
 /// wide as the line count and zoom need, on the control Word Wrap makes too;
-/// keys still reach Vim.
+/// keys still reach Vim, whose vimrc asks for numbers (Vim's default is none).
 #[test]
 fn line_numbers_plugin_makes_room() {
     // Window width less client width: the vertical scroll bar, plus the strip.
@@ -1124,6 +1124,7 @@ fn line_numbers_plugin_makes_room() {
         ("lines.dll", std::fs::read(plugin_dll("lines")).unwrap()),
         ("vim.dll", std::fs::read(plugin_dll("vim")).unwrap()),
     ]);
+    std::fs::write(inst.dir.0.join("_vimrc"), "set number\n").unwrap();
     let pad = inst.launch("", None);
     pad.wait_visible();
     let two = side(&pad) - bar;
@@ -1139,6 +1140,44 @@ fn line_numbers_plugin_makes_room() {
     pad.command(IDM_WRAP);
     assert_eq!(side(&pad), zoomed, "the same strip after Word Wrap");
     assert_eq!(about_plugins(&pad), "Plugins:\n    Line numbers (lines.dll)\n    Vim keys (vim.dll)");
+    pad.close_discarding();
+}
+
+/// Vim keys run the `set` lines of %HOME%\_vimrc and skip the rest. Here it
+/// sets the search options. Line numbers start off, as in Vim, which takes
+/// lines.dll's strip away (it numbers lines without Vim keys);
+/// `:set relativenumber` brings it back. (Not `:set wrap rnu`:
+/// Word Wrap from inside a Vim key made other tests, running alongside, time
+/// out waiting for their message boxes. `set_options` checks the order.)
+#[test]
+fn vim_reads_the_vimrc() {
+    let side = |pad: &Pad| { let e = pad.edit(); window_size(e).0 - client_size(e).0 };
+    let plain = Install::new("vimrcplain", &[]);
+    let pad = plain.launch("", None);
+    pad.wait_visible();
+    let bar = side(&pad);
+    pad.close_discarding();
+    let lines = || ("lines.dll", std::fs::read(plugin_dll("lines")).unwrap());
+    let alone = Install::new("vimrclines", &[lines()]);
+    let pad = alone.launch("", None);
+    pad.wait_visible();
+    assert!(side(&pad) > bar, "numbers without Vim keys");
+    pad.close_discarding();
+
+    let inst = Install::new("vimrc", &[lines(), ("vim.dll", std::fs::read(plugin_dll("vim")).unwrap())]);
+    std::fs::write(inst.dir.0.join("_vimrc"), "\" mine\r\nset nocompatible\r\nsyntax on\r\nset ignorecase smartcase\r\n").unwrap();
+    let pad = inst.launch("", None);
+    pad.wait_visible();
+    assert_eq!(side(&pad), bar, "no numbers with Vim keys, as in Vim");
+    set_text(pad.edit(), "x FOO Foo foo");
+    pad.type_text("/foo\r");
+    assert_eq!(pad.caret(), 2, "ignorecase");
+    pad.type_text("0/Foo\r");
+    assert_eq!(pad.caret(), 6, "smartcase");
+    pad.type_text(":set rnu\r");
+    assert!(side(&pad) > bar, "a strip for relative numbers");
+    pad.type_text(":set nornu\r");
+    assert_eq!(side(&pad), bar, "gone again");
     pad.close_discarding();
 }
 

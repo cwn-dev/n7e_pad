@@ -62,6 +62,8 @@ pub enum Effect {
     /// Feed these keys again (the `.` command).
     Replay(Vec<u16>),
     Wrap(bool),
+    /// Line numbers: 'number', 'relativenumber'.
+    Numbers(bool, bool),
     /// Put this text on the Windows clipboard (`"+y`, `"+d`; Ctrl+C and Ctrl+X in Visual mode).
     Clip(Vec<u16>),
 }
@@ -159,6 +161,11 @@ pub struct Vim {
     last_change: Vec<u16>,
     pub replaying: bool,
     last_visual: (usize, usize),
+    /// `:set` options, all off to begin with, as in Vim.
+    number: bool,
+    relative: bool,
+    ignorecase: bool,
+    smartcase: bool,
 }
 
 // ---------------------------------------------------------------- text helpers
@@ -364,11 +371,18 @@ fn word_end(t: &[u16], i: usize, big: bool) -> usize {
     j
 }
 
-fn find_lit(t: &[u16], p: &[u16], from: usize, fwd: bool, whole: bool) -> Option<usize> {
+fn find_lit(t: &[u16], p: &[u16], from: usize, fwd: bool, whole: bool, icase: bool) -> Option<usize> {
     if p.is_empty() || p.len() > t.len() { return None; }
     let last = t.len() - p.len();
-    let hit = |i: usize| {
+    let folded: Vec<u16>;
+    let p = if icase { folded = p.iter().map(|&c| fold(c)).collect(); &folded } else { p };
+    let same = |i: usize| if icase {
+        fold(t[i]) == p[0] && t[i..i + p.len()].iter().zip(p).all(|(&a, &b)| fold(a) == b)
+    } else {
         t[i] == p[0] && &t[i..i + p.len()] == p
+    };
+    let hit = |i: usize| {
+        same(i)
             && (!whole || ((i == 0 || !is_word(t[i - 1])) && (i + p.len() >= t.len() || !is_word(t[i + p.len()]))))
     };
     if fwd {
@@ -378,7 +392,23 @@ fn find_lit(t: &[u16], p: &[u16], from: usize, fwd: bool, whole: bool) -> Option
     }
 }
 
+/// `c` lowercased, for 'ignorecase'; left as it is where that would take more
+/// or fewer code units, so a match is as long as the pattern.
+/// shortcut: letters outside the BMP (Deseret, Osage, ...) match only their own case.
+fn fold(c: u16) -> u16 {
+    if c < 128 { return (c as u8).to_ascii_lowercase() as u16; }
+    let Some(ch) = char::from_u32(c as u32) else { return c };
+    let mut l = ch.to_lowercase();
+    match (l.next(), l.next()) {
+        (Some(x), None) if (x as u32) < 0x10000 => x as u16,
+        _ => c,
+    }
+}
+
 fn to_s(v: &[u16]) -> String { String::from_utf16_lossy(v) }
+
+/// `:set`'s arguments without a `"` comment.
+fn comment_off(arg: &str) -> &str { arg.split('"').next().unwrap_or("") }
 
 fn map_case(v: &[u16], op: Op) -> Vec<u16> {
     let s = to_s(v);
@@ -499,7 +529,56 @@ impl Vim {
             regs: vec![Reg::default(); HOLE + 1], unnamed: 0, r: 0, last_find: None, search: Vec::new(), search_fwd: true,
             search_word: false, cmdline: None, cmd_op: None, msg: String::new(), rec: None,
             last_change: Vec::new(), replaying: false, last_visual: (0, 0),
+            number: false, relative: false, ignorecase: false, smartcase: false,
         }
+    }
+
+    /// Run a vimrc's `set` lines (call it with "" for none). Everything else in
+    /// it is ignored, and so are options n7e pad doesn't have: a vimrc made for
+    /// Vim holds plenty of both.
+    /// shortcut: `if` blocks aren't followed, so a `set` inside one always runs.
+    pub fn source(&mut self, vimrc: &str) -> Vec<Effect> {
+        let mut args = String::new();
+        for l in vimrc.lines() {
+            let l = l.trim_start().trim_start_matches(':');
+            let (cmd, arg) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
+            if matches!(cmd, "set" | "se") { args = args + comment_off(arg) + " "; }
+        }
+        // As one `:set`, so it gives one Numbers, first (see `set`).
+        let mut out = Out { effects: Vec::new(), pass: false };
+        self.set(&args, &mut out);
+        // Even unchanged: plugins\lines.dll numbers lines until told otherwise.
+        if !matches!(out.effects.first(), Some(Effect::Numbers(..))) { out.effects.insert(0, Effect::Numbers(self.number, self.relative)); }
+        self.msg.clear();
+        out.effects
+    }
+
+    /// `:set` with any number of on/off options: `name` or `noname`.
+    fn set(&mut self, arg: &str, out: &mut Out) {
+        let numbers = (self.number, self.relative);
+        let first = out.effects.len();
+        for a in comment_off(arg).split_whitespace() {
+            let (name, on) = match a.strip_prefix("no") { Some(n) => (n, false), None => (a, true) };
+            match name {
+                "wrap" => out.effects.push(Effect::Wrap(on)),
+                "number" | "nu" => self.number = on,
+                "relativenumber" | "rnu" => self.relative = on,
+                "ignorecase" | "ic" => self.ignorecase = on,
+                "smartcase" | "scs" => self.smartcase = on,
+                _ => self.msg = format!("E518: Unknown option: {}", a),
+            }
+        }
+        // Before a Wrap, which replaces the edit control: the plugin showing the
+        // numbers hears of them through the control, and only once it has seen
+        // the new one.
+        if (self.number, self.relative) != numbers { out.effects.insert(first, Effect::Numbers(self.number, self.relative)); }
+    }
+
+    /// Whether searching for `p` ignores case: with 'ignorecase', unless
+    /// 'smartcase' is on and a typed pattern has a capital (`*` and `#` ignore
+    /// 'smartcase', as in Vim).
+    fn icase(&self, p: &[u16]) -> bool {
+        self.ignorecase && !(self.smartcase && !self.search_word && char::decode_utf16(p.iter().copied()).any(|c| c.is_ok_and(char::is_uppercase)))
     }
 
     /// Text for the status bar's first part.
@@ -952,10 +1031,10 @@ impl Vim {
     }
 
     fn do_search(&mut self, t: &[u16], from: usize, fwd: bool) -> Option<usize> {
-        let (p, word) = (&self.search[..], self.search_word);
-        let r = if fwd { find_lit(t, p, from + 1, true, word) } else { find_lit(t, p, from, false, word) };
+        let (p, word, ic) = (&self.search[..], self.search_word, self.icase(&self.search));
+        let r = if fwd { find_lit(t, p, from + 1, true, word, ic) } else { find_lit(t, p, from, false, word, ic) };
         if r.is_some() { return r; }
-        let r = if fwd { find_lit(t, p, 0, true, word) } else { find_lit(t, p, t.len(), false, word) };
+        let r = if fwd { find_lit(t, p, 0, true, word, ic) } else { find_lit(t, p, t.len(), false, word, ic) };
         self.msg = match r {
             Some(_) => if fwd { "search hit BOTTOM, continuing at TOP" } else { "search hit TOP, continuing at BOTTOM" }.into(),
             None => format!("E486: Pattern not found: {}", to_s(&self.search)),
@@ -1495,11 +1574,7 @@ impl Vim {
             "q!" | "quit!" | "qa!" | "qall!" => out.effects.push(Effect::Quit(true)),
             "wq" | "wq!" | "x" | "x!" | "xit" | "exit" | "wqa" | "xa" => out.effects.push(Effect::SaveQuit),
             "noh" | "nohlsearch" => {}
-            "set" | "se" => match arg.trim() {
-                "wrap" => out.effects.push(Effect::Wrap(true)),
-                "nowrap" => out.effects.push(Effect::Wrap(false)),
-                o => self.msg = format!("E518: Unknown option: {}", o),
-            },
+            "set" | "se" => self.set(arg, out),
             "d" | "de" | "del" | "delete" | "y" | "ya" | "yank" => {
                 let (a, b2) = range.unwrap_or_else(here_range);
                 let op = if name.starts_with('d') { Op::Delete } else { Op::Yank };
@@ -1533,6 +1608,7 @@ impl Vim {
         if pat.is_empty() { self.msg = "E35: No previous regular expression".into(); return; }
         self.search = pat.clone();
         self.search_word = false;
+        let ic = self.icase(&pat);
         let s = line_index(t, first);
         let e = line_end(t, line_index(t, last));
         let mut new = Vec::with_capacity(e - s);
@@ -1545,7 +1621,7 @@ impl Vim {
             let line_at = s + new.len();
             let mut i = ls;
             let mut hit = false;
-            while let Some(p) = find_lit(&t[..le], &pat, i, true, false) {
+            while let Some(p) = find_lit(&t[..le], &pat, i, true, false, ic) {
                 new.extend_from_slice(&t[i..p]);
                 new.extend_from_slice(&rep);
                 i = p + pat.len();
@@ -1891,6 +1967,48 @@ mod tests {
         assert_eq!(run("a\nb\nc", "Vj:s/b/X/<CR>").text(), "a\nX\nc");
     }
 
+    #[test] fn set_options() {
+        fn out(v: &mut Vim, keys: &str) -> Vec<Effect> {
+            keys.encode_utf16().flat_map(|k| v.feed(k, &Ctx { t: &[], caret: 0, nl: &[LF], page: 20, clip: &Vec::new }).effects).collect()
+        }
+        let v = &mut Vim::new();
+        assert_eq!(out(v, ":set rnu\r"), [Effect::Numbers(false, true)], "'number' starts off");
+        assert_eq!(out(v, ":set rnu\r"), [], "nothing changed");
+        assert_eq!(out(v, ":set nu\r"), [Effect::Numbers(true, true)]);
+        assert_eq!(out(v, ":se wrap nonumber norelativenumber\r"), [Effect::Numbers(false, false), Effect::Wrap(true)], "numbers first");
+        assert_eq!(out(v, ":set nowrap\r"), [Effect::Wrap(false)]);
+        assert_eq!(out(v, ":set ic scs\r"), []);
+        assert!(v.ignorecase && v.smartcase && v.msg.is_empty());
+        out(v, ":set bogus noic\r");
+        assert_eq!((v.msg.as_str(), v.ignorecase), ("E518: Unknown option: bogus", false), "the rest still set");
+    }
+
+    /// A Vim user's vimrc: only `set` lines count, and what n7e pad lacks is skipped quietly.
+    #[test] fn vimrc() {
+        let mut v = Vim::new();
+        let rc = "\" mine\r\nset nocompatible wrap\r\nsyntax on\r\n  :set relativenumber \" relative\r\nset\tic scs\r\nmap Y y$\r\nsetlocal nonu\r\nset nonu\r\nset nu\r\n";
+        assert_eq!(v.source(rc), [Effect::Numbers(true, true), Effect::Wrap(true)], "one Numbers, first");
+        assert!(v.ignorecase && v.smartcase && v.msg.is_empty());
+        // Numbers off, even unchanged, as lines.dll shows them until told.
+        assert_eq!(Vim::new().source(""), [Effect::Numbers(false, false)], "no vimrc");
+        assert_eq!(Vim::new().source("set ic\n"), [Effect::Numbers(false, false)]);
+    }
+
+    #[test] fn ignorecase_and_smartcase() {
+        let t = "x FOO Foo foo";
+        assert_eq!(run(t, "/foo<CR>").at(), 10, "case matters by default");
+        assert_eq!(run(t, ":set ic<CR>/foo<CR>").at(), 2);
+        assert_eq!(run(t, ":set ic<CR>/foo<CR>n").at(), 6, "n too");
+        assert_eq!(run(t, ":set ic<CR>/Foo<CR>").at(), 2);
+        assert_eq!(run(t, ":set ic scs<CR>/Foo<CR>").at(), 6, "a capital: case matters");
+        assert_eq!(run(t, ":set ic scs<CR>/foo<CR>").at(), 2);
+        assert_eq!(run(t, ":set scs<CR>/foo<CR>").at(), 10, "smartcase alone does nothing");
+        assert_eq!(run(t, ":set ic scs<CR>$*").at(), 2, "* ignores smartcase");
+        assert_eq!(run("a É", ":set ic<CR>/é<CR>").at(), 2, "beyond ASCII");
+        assert_eq!(run("ab AB Ab", ":set ic scs<CR>:s/ab/x/g<CR>").text(), "x x x");
+        assert_eq!(run("ab AB Ab", ":set ic scs<CR>:s/Ab/x/g<CR>").text(), "ab AB x");
+    }
+
     #[test] fn undo_is_passed_on() {
         let mut b = Buf::new("abc");
         let out = b.v.feed(b'u' as u16, &Ctx { t: &b.t, caret: 0, nl: &[LF], page: 20, clip: &Vec::new });
@@ -1978,7 +2096,7 @@ mod tests {
         println!("fuzz_random_keys: N7E_FUZZ_SEED={seed:#x} iterations={iters}");
         let mut x = seed.max(1);
         let mut below = move |n: usize| { x ^= x >> 12; x ^= x << 25; x ^= x >> 27; (x.wrapping_mul(0x2545_F491_4F6C_DD1D) % n as u64) as usize };
-        const TEXT: &[&str] = &["a", "b", " ", "\t", "\n", "\r\n", "\r", "(", ")", "\"", "ß", "é", "😀", "😁"];
+        const TEXT: &[&str] = &["a", "A", "b", " ", "\t", "\n", "\r\n", "\r", "(", ")", "\"", "ß", "é", "😀", "😁"];
         // Whole keystrokes: a pair is typed as both halves in a row, as WM_CHAR sends it.
         const KEYS: &[&str] = &[
             "h", "j", "k", "l", "w", "b", "e", "W", "B", "E", "0", "^", "$", "G", "gg", "f", "t", "F", "T", ";", ",", "%",
@@ -1986,7 +2104,7 @@ mod tests {
             "P", "J", "~", "r", "u", ".", "v", "V", "d", "c", "y", ">", "<", "g~", "gu", "gU", "zz", "zt", "iw", "aw",
             "i(", "a)", "i\"", "2", "3", "😀", "😁", "ß", "\u{1B}", "\u{1B}", "\r", "\u{8}", "\u{4}", "\u{15}", "\u{2}",
             "\u{12}", "\u{3}", "\u{16}", "\u{18}", "\u{1A}", "\u{F700}", "\u{F701}", "\u{F703}", "\u{F705}", "/a\r", "?b\r", "/😁\r", ":s/a/b/g\r",
-            ":%s/b/😀/\r", ":2,3d\r", ":$\r", ":.+1y\r", ":set wrap\r", ":w\r", ":q\r", ":bogus\r",
+            ":%s/b/😀/\r", ":2,3d\r", ":$\r", ":.+1y\r", ":set wrap\r", ":set ic\r", ":set scs\r", ":set noic\r", "/A\r", ":w\r", ":q\r", ":bogus\r",
             "\"a", "\"A", "\"0", "\"1", "\"-", "\"_", "\"+", "\"*", "\"\"",
         ];
         for case in 0..iters {

@@ -21,6 +21,8 @@ extern "system" {
     fn EmptyClipboard() -> i32;
     fn GetClipboardData(format: u32) -> *mut c_void;
     fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+    fn RegisterWindowMessageA(name: *const u8) -> u32;
+    fn SendMessageW(h: *mut c_void, m: u32, w: usize, l: isize) -> isize;
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -38,6 +40,11 @@ struct State {
     vim: Vim,
     /// The status last sent (text, prompt), so an unchanged one isn't resent.
     shown: (String, bool),
+    /// What the vimrc asks of the host, for the first document: host
+    /// functions can't be called before then. At startup that is the empty
+    /// one, before a file's text goes in, so a big wrapped file isn't laid out
+    /// again when the numbers come or go.
+    vimrc: Vec<Effect>,
 }
 
 struct Global(UnsafeCell<Option<State>>);
@@ -63,8 +70,19 @@ pub unsafe extern "C" fn n7e_plugin_init(host: *const HostApi, api_version: u32)
     if host.is_null() || api_version != API_VERSION { return core::ptr::null(); }
     let host = &*host;
     if host.version != API_VERSION || (host.size as usize) < core::mem::size_of::<HostApi>() { return core::ptr::null(); }
-    *STATE.0.get() = Some(State { host, vim: Vim::new(), shown: (String::new(), false) });
+    let mut vim = Vim::new();
+    let vimrc = vim.source(&vimrc().unwrap_or_default());
+    *STATE.0.get() = Some(State { host, vim, shown: (String::new(), false), vimrc });
     &PLUGIN
+}
+
+/// The user's vimrc, where Vim for Windows looks (`_vimrc`, then
+/// `vimfiles\vimrc`) or else where Vim elsewhere does (`.vimrc`), in `%HOME%`,
+/// or `%USERPROFILE%` if that isn't set.
+fn vimrc() -> Option<String> {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?);
+    let bytes = ["_vimrc", "vimfiles\\vimrc", ".vimrc"].iter().find_map(|f| std::fs::read(home.join(f)).ok())?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 // ---------------------------------------------------------------- host calls
@@ -172,6 +190,7 @@ fn message(m: u32, w: usize, l: isize) -> Option<isize> {
 
 extern "C" fn on_document_loaded() {
     st().vim.reset();
+    for e in core::mem::take(&mut st().vimrc) { apply(e); }
     refresh(None);
 }
 
@@ -228,6 +247,11 @@ fn apply(e: Effect) {
             st().vim.replaying = false;
         }
         Effect::Wrap(on) => (h.set_wrap)(c, on),
+        Effect::Numbers(nu, rnu) => {
+            let flags = if nu { NUMBERS_ON } else { 0 } | if rnu { NUMBERS_RELATIVE } else { 0 };
+            let shown = unsafe { SendMessageW((h.edit_window)(c), RegisterWindowMessageA(LINE_NUMBERS_MSG.as_ptr()), flags, 0) };
+            if shown == 0 && flags != 0 { st().vim.msg = "Line numbers need plugins\\lines.dll".into(); }
+        }
         Effect::Clip(t) => set_clipboard(&t),
     }
 }

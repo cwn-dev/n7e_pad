@@ -196,4 +196,19 @@ pub mod msg {
     pub const VK_RIGHT: i32 = 0x27;
     pub const VK_DOWN: i32 = 0x28;
     pub const VK_DELETE: i32 = 0x2E;
+
+    /// Between plugins, not the host: register this name with
+    /// `RegisterWindowMessageA` and send the message to the edit window
+    /// (`HostApi::edit_window`) to choose how line numbers show, with
+    /// `NUMBERS_*` flags in `wparam`. `lines.dll` answers 1; with no plugin
+    /// showing line numbers the answer is 0. `lines.dll` numbers lines until
+    /// told otherwise; Vim keys send it at the first document (numbers off,
+    /// as in Vim, unless the vimrc sets them) and for `:set number` and
+    /// `:set relativenumber`.
+    pub const LINE_NUMBERS_MSG: &[u8] = b"n7e_line_numbers\0";
+    /// Number the lines.
+    pub const NUMBERS_ON: usize = 1;
+    /// Number them by distance from the caret's line, which shows its own
+    /// number with `NUMBERS_ON`, or 0 without.
+    pub const NUMBERS_RELATIVE: usize = 2;
 }

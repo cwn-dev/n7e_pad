@@ -351,6 +351,8 @@ impl Pad {
         let key = key.map(str::to_owned).unwrap_or_else(new_key);
         let mut cmd = Command::new(exe);
         cmd.env("N7E_PAD_SETTINGS_KEY", &key);
+        // Vim keys read %HOME%\_vimrc: the exe's folder has none unless a test writes one.
+        cmd.env("HOME", exe.parent().unwrap());
         for (k, v) in env { cmd.env(k, v); }
         if let Some(d) = cwd { cmd.current_dir(d); }
         if !args.is_empty() { cmd.raw_arg(args); }
