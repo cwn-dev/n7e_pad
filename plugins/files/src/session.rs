@@ -1,4 +1,4 @@
-//! The session file, `<name>.n7es`: pure, so it can be tested without a
+//! The session file, `session.n7es`: pure, so it can be tested without a
 //! window. All numbers are little-endian.
 //!
 //! ```text
@@ -140,21 +140,12 @@ pub fn units(b: &[u8]) -> Option<Vec<u16>> {
     Some(v)
 }
 
-/// The session's name from a file name: the part before `.n7es` (ASCII case
-/// ignored); None for other files.
-pub fn session_name(file: &[u16]) -> Option<&[u16]> {
-    let ext: Vec<u16> = ".n7es".encode_utf16().collect();
-    if file.len() <= ext.len() { return None; }
-    let (stem, tail) = file.split_at(file.len() - ext.len());
-    (lower(tail).eq(ext.iter().copied())).then_some(stem)
-}
-
 /// ASCII-lowercased UTF-16.
 pub fn lower(s: &[u16]) -> impl Iterator<Item = u16> + '_ {
     s.iter().map(|&c| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c })
 }
 
-/// The status-bar report after opening a session, from the file names of
+/// The status-bar report after restoring the session, from the file names of
 /// documents whose files have gone and of those that couldn't be read (kept
 /// in the session); empty if there is nothing to say.
 pub fn report(missing: &[Vec<u16>], unreadable: &[Vec<u16>]) -> Vec<u16> {
@@ -295,16 +286,6 @@ mod tests {
             let junk: Vec<u8> = (0..next() % 64).map(|_| next() as u8).collect();
             let _ = parse(&junk);
         }
-    }
-
-    #[test]
-    fn names() {
-        assert_eq!(session_name(&w("work.n7es")), Some(&w("work")[..]));
-        assert_eq!(session_name(&w("Work.N7ES")), Some(&w("Work")[..]));
-        assert_eq!(session_name(&w("a.b.n7es")), Some(&w("a.b")[..]));
-        assert_eq!(session_name(&w(".n7es")), None);
-        assert_eq!(session_name(&w("work.tmp")), None);
-        assert_eq!(session_name(&w("work.n7esx")), None);
     }
 
     #[test]

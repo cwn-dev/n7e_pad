@@ -181,12 +181,11 @@ pub struct HostApi {
     /// giving items ids from `*first_id` to `*first_id + 255`: choosing one
     /// calls `on_command` with the id less `*first_id`. Other ids may be the
     /// host's own commands, such as `CMD_LAST_DOC`. The host calls `on_menu`
-    /// before showing it, and before showing a submenu put in it. Call it from a
-/// callback, not from `n7e_plugin_init`.
+    /// before showing it. Call it from a callback, not from `n7e_plugin_init`.
     pub add_menu: extern "C" fn(ctx: *mut c_void, title: Utf16, first_id: *mut u32) -> *mut c_void,
 
-    // ---- a document's state, and opening and closing documents (added
-    // later: check `size`), for keeping sessions.
+    // ---- a document's state, and opening documents (added later: check
+    // `size`), for keeping a session.
     /// Document `i`'s whole text. Valid until the plugin changes any text or
     /// its callback returns, whichever comes first. A null `ptr` means it
     /// couldn't be read (an empty document has a non-null `ptr`).
@@ -205,11 +204,6 @@ pub struct HostApi {
     /// A file to load that is already open is shown, and its index returned,
     /// as it is; a document given its text always gets an index of its own.
     pub open_doc: extern "C" fn(ctx: *mut c_void, doc: *const OpenDoc) -> usize,
-    /// Close every document, leaving one empty Untitled. `discard` false asks
-    /// about each with unsaved changes first, as closing the window does, and
-    /// returns false, closing nothing, if the user cancels. `discard` true
-    /// drops unsaved changes without asking.
-    pub close_all: extern "C" fn(ctx: *mut c_void, discard: bool) -> bool,
 }
 
 /// A file's last-write time (a `FILETIME` as one number) and size in bytes,
@@ -284,8 +278,7 @@ pub struct PluginApi {
     // ---- added later: the host checks `size` before using these
     /// An item of a menu from `HostApi::add_menu` was chosen: its id less `first_id`.
     pub on_command: Option<extern "C" fn(id: u32)>,
-    /// A menu from `HostApi::add_menu` (an `HMENU`), or a submenu directly in
-    /// one, is about to be shown.
+    /// A menu from `HostApi::add_menu` (an `HMENU`) is about to be shown.
     pub on_menu: Option<extern "C" fn(menu: *mut c_void)>,
     /// The user is closing the window, or the Windows session is ending.
     /// Return true to have the host close without asking to save unsaved

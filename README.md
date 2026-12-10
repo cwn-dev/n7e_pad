@@ -27,7 +27,7 @@ A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as
 - Find with wrap-around, Replace (Replace All is a single undo step) and Go To.
 - Undo and redo many steps back and forth (Ctrl+Z, Ctrl+Y).
 - Several files open in one window, listed in a Files menu, with Ctrl+Tab back to the last one.
-- Sessions: a window's files saved under a name, unsaved text and Untitled documents included, and opened again later.
+- A session: close n7e pad and start it again, and every document comes back, unsaved text and Untitled documents included.
 - Zoom, word wrap, font selection and a status bar.
 - Plugins: DLLs dropped into a `plugins` folder next to the exe. Vim keys come as one (see [Vim keys](#vim-keys) and [Plugins](#plugins)).
 
@@ -53,7 +53,7 @@ If you clone the repository and build the `main` branch, you get the latest v2 f
 - **Plugins**: DLLs dropped into a `plugins` folder next to the exe add features; Vim keys is the first. See [Plugins](#plugins).
 - **Undo and redo** go back up to 10,000 steps and forward again: **Edit > Undo** (Ctrl+Z) and **Edit > Redo** (Ctrl+Y or Ctrl+Shift+Z). Typing comes back a word at a time, a run of Backspaces or Deletes as one step, and every other change (paste, cut, Replace All, Tab on lines) as one step each. Undoing back to the last save clears the `*` in the title, and Word Wrap no longer loses the history.
 - **Several files in one window**: **File > Open** and **File > New** open a document beside the others instead of replacing the one shown, and **File > Close** (Ctrl+F4) closes it. The **Files** menu (the `files.dll` plugin) lists them, with `*` on those with unsaved changes; choose one to show it. **Ctrl+Tab** goes back to the last document shown, and pressing it again returns. Each document keeps its own selection, scroll position, zoom and undo history.
-- **Sessions**: **Files > Sessions** saves the window's documents under a name, unsaved text and Untitled documents included, and opens them again later; a window with a session closes without asking. See [Plugins](#plugins).
+- **The session**: closing n7e pad saves its documents, unsaved text and Untitled documents included, without asking, and the next start opens them all again. See [Plugins](#plugins).
 
 ## Install
 
@@ -118,16 +118,16 @@ Plugins are ordinary native code running inside the editor, with no sandbox, so 
 
 Line numbers are a plugin too, `lines.dll`: with `plugins\lines.dll` in place, each line's number is shown in a shaded strip left of the text. With Word Wrap on, only the first row of each line gets one. With Vim keys on, the numbers follow Vim's `number` and `relativenumber` options, which start off (see [Vim keys](#vim-keys)): put `set number` in your vimrc to keep them.
 
-The Files menu is a plugin too, `files.dll`: it lists the documents open in the window, numbered, with a check mark on the one shown, `*` on those with unsaved changes and the full path where two have the same name. Its first item, **Last Document** (Ctrl+Tab), is the editor's own command and works without the plugin, as do File > Open, New and Close.
+The Files menu is a plugin too, `files.dll`: it lists the documents open in the window, numbered, with a check mark on the one shown, `*` on those with unsaved changes and the full path where two have the same name; choose one to show it. File > Open, New and Close and Ctrl+Tab (back to the last document shown) are the editor's own and work without the plugin.
 
-**Sessions** are in the Files menu too (**Files > Sessions**):
+`files.dll` also keeps **the session**, so you can close n7e pad and pick up where you left off:
 
-- **Save Session As...** saves the window's documents under a name, as `<name>.n7es` in `%USERPROFILE%\.n7e_pad` (or `%HOME%\.n7e_pad` if `HOME` is set). Each document's path, encoding, selection and scroll position are kept, and so is the text of every document with unsaved changes and of every Untitled one. The files themselves aren't saved.
-- From then on the window holds that session. Closing the window saves the session and asks nothing, since nothing is lost; so does logging off. **Close Session** saves it and empties the window.
-- Choosing a saved session opens it in place of the window's documents. If the window holds a session, that one is saved and closed first; if not, you're asked about unsaved changes as when closing the window. Use **File > New Window** to have two sessions open.
-- A session can be open in only one window at a time.
-- A file that another program changed while the session was closed is asked about when its document is shown, as for any change made elsewhere. A file that has gone, with no unsaved text kept for it, is left out; one that is there but can't be read just then (another program has it locked) stays in the session for next time. The status bar names both.
-- A session is saved only when you save it as above: there is no saving every few minutes, so if n7e pad or Windows crashes, what was typed since the last save is lost. No session opens by itself at startup.
+- Closing n7e pad saves its documents in `%USERPROFILE%\.n7e_pad\session.n7es` (or `%HOME%\.n7e_pad` if `HOME` is set) and asks nothing, since nothing is lost; so does logging off. Each document's path, encoding, selection and scroll position are kept, and so is the text of every document with unsaved changes and of every Untitled one. The files themselves aren't saved.
+- The next start opens them all again, showing the one you had in front. A file given on the command line (or with Explorer's Open with) opens beside them.
+- There is one session, and the first window has it. Windows opened while it is open (**File > New Window**, or starting n7e pad again) are ordinary windows: they don't restore the session, and closing them asks about unsaved changes as usual.
+- A file that another program changed while n7e pad was closed is asked about when its document is shown, as for any change made elsewhere. A file that has gone, with no unsaved text kept for it, is left out; one that is there but can't be read just then (another program has it locked) stays in the session for next time. The status bar names both.
+- If the session file can't be written, closing says so and asks about each unsaved document as usual. If it can't be read at startup (damaged, say), that is said too, and it is left alone: the window then asks as usual and doesn't write over it. Move or delete the file to start afresh.
+- The session is saved only on closing and logoff: there is no saving every few minutes yet, so if n7e pad or Windows crashes, what was typed since n7e pad was last closed is lost.
 
 Writing one: a plugin exports a single C function, `n7e_plugin_init`, and talks to the editor through two tables of function pointers, so it can be written in Rust, C, Zig or anything else that builds a DLL. The editor gives the plugin:
 
@@ -136,7 +136,7 @@ Writing one: a plugin exports a single C function, `n7e_plugin_init`, and talks 
 - the first status-bar part (or the title bar for a prompt) and the caret shape;
 - a way to pass a message on to the edit control, for example to type a key;
 - the edit control's window, for drawing in it;
-- the list of open documents (path, unsaved changes, text, encoding, selection), showing one, opening one with text of its own, and closing them all;
+- the list of open documents (path, unsaved changes, text, encoding, selection), showing one, and opening one with text of its own;
 - a menu of its own on the menu bar.
 
 The plugin gets the keystrokes and mouse clicks sent to the text area, a call when a document is opened or shown, calls when its menu opens and when one of its items is chosen, and a call when the window is closing, where a plugin that has kept every unsaved change can spare the save questions. The ABI and its rules on versions and memory are documented in [`plugin_api/src/lib.rs`](plugin_api/src/lib.rs); [`plugins/vim`](plugins/vim) is a complete example and [`plugins/files`](plugins/files) a short one with a menu. Settings pages and unloading are not part of the API yet.
@@ -154,8 +154,8 @@ The plugin gets the keystrokes and mouse clicks sent to the text area, a call wh
 - There is no printing: the File menu has no Page Setup or Print (Ctrl+P) items, and the command line has no `/p` switch.
 - Undo goes back up to 10,000 steps, and Edit > Redo (Ctrl+Y, Ctrl+Shift+Z) goes forward again. Undoing back to the saved text clears the modified mark, and Word Wrap keeps the history. The original has one level of undo, where a second Undo redoes, and Word Wrap clears it.
 - When another program changes the open file, n7e pad asks whether to reload it: at once if n7e pad is in front, otherwise when you switch back to it. Yes loads the new version. No keeps your text and marks it unsaved (`*` in the title bar), so Save writes it over the other program's version. Saving over a change you haven't been asked about asks first. The original never notices.
-- One window holds several documents. File > Open, File > New and dropping a file on the window open a document beside the others, without asking to save the one shown; an empty, unchanged Untitled document is used instead. Opening a file that is already open shows it (choosing an encoding in the Open dialog reloads it in that encoding), and Save As won't save over a file another document in the window has open. File > Close (Ctrl+F4) closes the document shown, and Ctrl+Tab shows the last one shown. Closing the window asks about each document with unsaved changes. Opening a file from Explorer or the command line still starts a new window. The original holds one document, and Open and New replace it after asking to save it.
-- Sessions (with `files.dll`): a window that holds a session closes without asking to save its documents, at Exit, at logoff and at Close Session, because their unsaved text is saved in the session file instead (see [Plugins](#plugins)). If the session file can't be written, it says so and asks about each document as usual. The original has no sessions.
+- One window holds several documents. File > Open, File > New and dropping a file on the window open a document beside the others, without asking to save the one shown; an empty, unchanged Untitled document is used instead. Opening a file that is already open shows it (choosing an encoding in the Open dialog reloads it in that encoding), and Save As won't save over a file another document in the window has open. File > Close (Ctrl+F4) closes the document shown, and Ctrl+Tab shows the last one shown. Closing the window asks about each document with unsaved changes (unless `files.dll` keeps them in its session, below). Opening a file from Explorer or the command line still starts a new window. The original holds one document, and Open and New replace it after asking to save it.
+- The session (with `files.dll`): closing n7e pad, or logging off, doesn't ask to save its documents, because their unsaved text is saved in the session file instead, and the next start opens them all again (see [Plugins](#plugins)). If the session file can't be written, it says so and asks about each document as usual. Other windows open at the same time ask as usual. The original has no session: it asks on closing and starts empty.
 
 ---
 
@@ -216,7 +216,7 @@ The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`, with the 
 | `plugin_api/` | The plugin ABI: C-compatible structs and constants shared by the editor and plugins |
 | `plugins/vim/` | The Vim keys plugin (`vim.dll`): a key-by-key engine with no Win32 calls, its tests, and the adapter to the plugin API |
 | `plugins/lines/` | The line numbers plugin (`lines.dll`) |
-| `plugins/files/` | The Files menu plugin (`files.dll`), with sessions and their file format (`session.rs`) |
+| `plugins/files/` | The Files menu plugin (`files.dll`), with the session and its file format (`session.rs`) |
 | `plugins/testplug/` | A plugin used only by the end-to-end tests |
 | `src/text.rs` | File I/O, encoding detection and conversion |
 | `src/filedlg.rs` | Open and Save As dialogs with the Encoding box (COM, loaded on first use) |

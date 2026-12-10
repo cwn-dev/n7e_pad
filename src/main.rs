@@ -1147,6 +1147,8 @@ fn reusable() -> bool {
 
 /// The open document with this path, case ignored.
 fn find_doc(path: &[u16]) -> Option<usize> {
+    // The case table costs a few milliseconds to build: not at startup.
+    if (0..app().docs.len()).all(|i| doc_path(i).is_empty()) { return None; }
     let f = logic::fold_table();
     let same = |p: &[u16]| p.len() == path.len() && p.iter().zip(path).all(|(&x, &y)| f[x as usize] == f[y as usize]);
     (0..app().docs.len()).find(|&i| !doc_path(i).is_empty() && same(doc_path(i)))
@@ -1247,26 +1249,6 @@ fn open_doc(path: Vec<u16>, text: Option<Vec<u16>>, enc: Option<Encoding>, disk:
     }
     update_status(true);
     Some(app().cur)
-}
-
-/// `HostApi::close_all`: close every document, leaving one empty Untitled.
-/// Unless `discard`, ask about unsaved changes first; false if cancelled.
-fn close_all(discard: bool) -> bool {
-    if !discard && !check_save_all() { return false; }
-    plugins::unlock_text();
-    let a = app();
-    let cur = a.cur;
-    // One document (the shown one, its slot empty) before any control goes,
-    // so nothing run meanwhile sees a list that names destroyed controls.
-    let old = core::mem::replace(&mut a.docs, vec![Doc::empty()]);
-    a.cur = 0;
-    a.last_doc = usize::MAX;
-    for (i, d) in old.into_iter().enumerate() {
-        if i != cur { unsafe { DestroyWindow(d.edit) }; }
-    }
-    // The shown control stays, emptied.
-    new_document();
-    true
 }
 
 // ---------------------------------------------------------------- find / replace
@@ -1877,6 +1859,7 @@ fn main() {
         a.fr_msg = RegisterWindowMessageW(wz!("commdlg_FindReplace"));
 
         let file = parse_cmdline();
+        // files.dll brings its session back here, at the first document.
         new_document();
         if let Some(mut p) = file {
             if !exists(&p) {
@@ -1887,13 +1870,21 @@ fn main() {
                 if !has_ext && exists(&with_txt) { p = with_txt; }
             }
             if exists(&p) {
-                load_file(p);
+                // Beside the session's documents, if files.dll restored any.
+                open_path(p, None);
+            } else if let Some(i) = find_doc(&p) {
+                // Gone from disk, but in the session with its text.
+                switch_doc(i);
             } else {
                 let name = String::from_utf16_lossy(&p);
                 match msgbox(a.hwnd, &fmt_name("Cannot find the %% file.\n\nDo you want to create a new file?", &name), MB_YESNOCANCEL | MB_ICONWARNING) {
                     IDYES => {
                         let mut z = p.clone(); z.push(0);
-                        if text::write_file(&z, &[]).is_ok() { set_file(p, text::stamp(&z)); update_title(); }
+                        if text::write_file(&z, &[]).is_ok() {
+                            if !reusable() { add_doc(); new_document(); }
+                            set_file(p, text::stamp(&z));
+                            update_title();
+                        }
                         else { msgbox(a.hwnd, &fmt_name("Cannot create the %% file.\n\nMake sure that the path and file name are correct.", &name), MB_OK | MB_ICONERROR); }
                     }
                     IDNO => {}

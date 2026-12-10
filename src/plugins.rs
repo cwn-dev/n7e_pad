@@ -53,7 +53,6 @@ static HOST: HostApi = HostApi {
     doc_stamp: h_doc_stamp,
     doc_selection_top: h_doc_selection_top,
     open_doc: h_open_doc,
-    close_all: h_close_all,
 };
 
 /// The first command id of plugin menus; the k-th menu added gets 256 from
@@ -163,11 +162,9 @@ pub fn command(id: u16) {
     one(owner, |p| if has(p, core::mem::offset_of!(PluginApi, on_command)) { if let Some(f) = p.on_command { f(rel) } });
 }
 
-/// WM_INITMENUPOPUP: if the menu is a plugin's, or a submenu in one, let the
-/// plugin fill it in.
+/// WM_INITMENUPOPUP: if the menu is a plugin's, let the plugin fill it in.
 pub fn menu_opening(m: HMENU) {
-    let within = |p: HMENU| (0..unsafe { GetMenuItemCount(p) }.max(0)).any(|i| unsafe { GetSubMenu(p, i) } == m);
-    let Some(&(_, owner)) = app().plugin_menus.iter().find(|x| x.0 == m || within(x.0)) else { return };
+    let Some(&(_, owner)) = app().plugin_menus.iter().find(|x| x.0 == m) else { return };
     one(owner, |p| if has(p, core::mem::offset_of!(PluginApi, on_menu)) { if let Some(f) = p.on_menu { f(m as *mut c_void) } });
 }
 
@@ -439,11 +436,6 @@ extern "C" fn h_open_doc(_: *mut c_void, d: *const OpenDoc) -> usize {
     let disk = d.has_stamp.then_some((d.stamp.time, d.stamp.size));
     open_doc(path, text, filedlg::from_picker_id(d.encoding), disk, d.modified, (d.anchor, d.caret), d.top)
         .unwrap_or(usize::MAX)
-}
-
-extern "C" fn h_close_all(_: *mut c_void, discard: bool) -> bool {
-    unlock_text();
-    close_all(discard)
 }
 
 extern "C" fn h_add_menu(_: *mut c_void, title: Utf16, first_id: *mut u32) -> *mut c_void {
