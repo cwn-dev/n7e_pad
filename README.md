@@ -110,7 +110,7 @@ At startup n7e pad loads every `*.dll` in the `plugins` folder next to `n7e_pad.
 
 Plugins are ordinary native code running inside the editor, with no sandbox, so only install ones you trust. If a plugin crashes, the editor closes with it.
 
-Line numbers are a plugin too, `lines.dll`: with `plugins\lines.dll` in place, each line's number is shown in a strip left of the text. With Word Wrap on, only the first row of each line gets one. With Vim keys on, the numbers follow Vim's `number` and `relativenumber` options, which start off (see [Vim keys](#vim-keys)): put `set number` in your vimrc to keep them.
+Line numbers are a plugin too, `lines.dll`: with `plugins\lines.dll` in place, each line's number is shown in a shaded strip left of the text. With Word Wrap on, only the first row of each line gets one. With Vim keys on, the numbers follow Vim's `number` and `relativenumber` options, which start off (see [Vim keys](#vim-keys)): put `set number` in your vimrc to keep them.
 
 Writing one: a plugin exports a single C function, `n7e_plugin_init`, and talks to the editor through two tables of function pointers, so it can be written in Rust, C, Zig or anything else that builds a DLL. The editor gives the plugin:
 

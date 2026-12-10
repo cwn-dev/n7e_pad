@@ -97,7 +97,8 @@ const SWP_NOMOVE: u32 = 0x02;
 const SWP_NOZORDER: u32 = 0x04;
 const SWP_NOACTIVATE: u32 = 0x10;
 const SWP_FRAMECHANGED: u32 = 0x20;
-const COLOR_WINDOW: i32 = 5;
+const COLOR_BTNFACE: i32 = 15;
+const COLOR_3DLIGHT: i32 = 22;
 const COLOR_GRAYTEXT: i32 = 17;
 const TRANSPARENT: i32 = 1;
 const TA_LEFT: u32 = 0;
@@ -345,7 +346,10 @@ fn paint(k: Key) {
         let mem = CreateCompatibleDC(dc);
         let bmp = CreateCompatibleBitmap(dc, gw, h);
         let old_bmp = SelectObject(mem, bmp);
-        FillRect(mem, &Rect { left: 0, top: 0, right: gw, bottom: h }, GetSysColorBrush(COLOR_WINDOW));
+        // Shaded like the window's other chrome, with a line down its edge,
+        // so the numbers read as apart from the text.
+        FillRect(mem, &Rect { left: 0, top: 0, right: gw, bottom: h }, GetSysColorBrush(COLOR_BTNFACE));
+        FillRect(mem, &Rect { left: gw - 1, top: 0, right: gw, bottom: h }, GetSysColorBrush(COLOR_3DLIGHT));
         // Beside the horizontal scroll bar, below the text: no numbers.
         IntersectClipRect(mem, 0, 0, gw, client.bottom);
         let old_font = SelectObject(mem, font);
