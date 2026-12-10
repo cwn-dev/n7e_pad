@@ -9,9 +9,10 @@
 //! `~\.n7e_pad\session.n7es` (`~` is `%HOME%`, else `%USERPROFILE%`, as for
 //! Vim keys' vimrc). When n7e pad starts, its first window takes the session
 //! and opens its documents again (`restore`); closing that window, or logging
-//! off, saves them and asks nothing (`on_closing`). A named mutex keeps the
-//! session to one window: windows opened while it is open (File > New Window,
-//! a second start) are plain ones, which ask about unsaved changes as usual.
+//! off, saves them and asks nothing (`on_closing`). `session.lock`, held open
+//! with no sharing, keeps the session to one window: windows opened while it is
+//! open (File > New Window, a second start, another sign-in or PC sharing the
+//! folder) are plain ones, which ask about unsaved changes as usual.
 //!
 //! The rule that keeps unsaved text safe: the window's documents are closed
 //! without asking only after the session file holding their text has been
@@ -26,10 +27,11 @@
 mod session;
 
 use core::ffi::c_void;
-use core::ptr::{null, null_mut};
+use core::ptr::null;
 use n7e_plugin_api::*;
 use std::ffi::OsString;
 use std::io::Write;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
@@ -43,13 +45,9 @@ extern "system" {
     fn GetMenuItemCount(m: H) -> i32;
     fn GetParent(h: H) -> H;
     fn MessageBoxW(owner: H, text: *const u16, caption: *const u16, flags: u32) -> i32;
-    fn CharLowerBuffW(s: *mut u16, n: u32) -> u32;
 }
 #[link(name = "kernel32")]
 extern "system" {
-    fn CreateMutexW(sa: *mut c_void, owner: i32, name: *const u16) -> H;
-    fn CloseHandle(h: H) -> i32;
-    fn GetLastError() -> u32;
     fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
 }
 const MF_STRING: u32 = 0;
@@ -57,8 +55,7 @@ const MF_CHECKED: u32 = 8;
 const MF_BYPOSITION: u32 = 0x400;
 const MB_OK: u32 = 0;
 const MB_ICONERROR: u32 = 0x10;
-const ERROR_ALREADY_EXISTS: u32 = 183;
-const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_SHARING_VIOLATION: i32 = 32;
 const MOVEFILE_REPLACE_EXISTING: u32 = 1;
 const MOVEFILE_WRITE_THROUGH: u32 = 8;
 
@@ -69,9 +66,10 @@ struct State {
     host: *const HostApi,
     first: u32,
     added: bool,
-    /// The session's mutex, held from startup if no other window had it.
-    lock: Option<Lock>,
-    /// This window saves the session: it has the mutex and restored all of
+    /// `session.lock`, open with no sharing from startup if no other window
+    /// had it: closed by Windows when the process ends, however it ends.
+    lock: Option<std::fs::File>,
+    /// This window saves the session: it has the lock and restored all of
     /// the session's unsaved text.
     owner: bool,
     /// Documents of the session whose files exist but couldn't be read at
@@ -290,10 +288,19 @@ fn save() -> Result<(), String> {
 fn restore() {
     let Some(dir) = folder() else { return };
     let file = dir.join("session.n7es");
-    let Some(lock) = Lock::take(&file) else { return };
-    // Held from here on, even if this window doesn't save the session: no
-    // other window may write over a file this one couldn't read.
-    st().lock = Some(lock);
+    // The lock is a file, not a named mutex: it holds across sign-ins and
+    // PCs sharing the folder, and however the folder's path is spelled.
+    let lock = std::fs::create_dir_all(&dir).and_then(|()| std::fs::OpenOptions::new()
+        .read(true).write(true).create(true).share_mode(0).open(dir.join("session.lock")));
+    match lock {
+        // Held from here on, even if this window doesn't save the session: no
+        // other window may write over a file this one couldn't read.
+        Ok(f) => st().lock = Some(f),
+        // Another window has it.
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => return,
+        Err(e) => return message(&format!(
+            "The session can't be used:\n{}: {e}\n\nClosing asks about unsaved changes as usual.", dir.display()), MB_ICONERROR),
+    }
     let fail = |why: &str| message(&format!(
         "The session couldn't be restored:\n{}\n\n{why}\n\nIts file is left as it was, and this window won't save over it: \
          closing asks about unsaved changes as usual. Move or delete the file to start a new session.", file.display()), MB_ICONERROR);
@@ -310,14 +317,27 @@ fn restore() {
     };
 
     let h = host();
+    // Files to load are looked at first, off this thread (`probe`).
+    let reach = probe(docs.iter().enumerate()
+        .filter(|(_, d)| d.text.is_none() && !d.path.is_empty())
+        .filter_map(|(i, d)| Some((i, PathBuf::from(OsString::from_wide(&session::units(d.path)?)))))
+        .collect(), docs.len());
     let (mut current, mut kept_all, mut missing, mut held) = (None, true, Vec::new(), Vec::new());
     let mut opened: Vec<usize> = Vec::new();
-    for d in &docs {
+    for (k, d) in docs.iter().enumerate() {
         let text = match d.text { None => Some(None), Some(t) => session::units(t).map(Some) };
         let (Some(path), Some(text)) = (session::units(d.path), text) else {
             kept_all = false;
             continue;
         };
+        let keep = |held: &mut Vec<Held>, path| held.push(Held { path, encoding: d.encoding, stamp: d.stamp, sel: d.sel, top: d.top });
+        match reach[k] {
+            Reach::There => {}
+            // No unsaved text, and no file: left out, and said so.
+            Reach::Gone => { missing.push(path); continue; }
+            // Its drive or share can't be reached now: kept for when it can.
+            Reach::Away => { keep(&mut held, path); continue; }
+        }
         let o = OpenDoc {
             size: core::mem::size_of::<OpenDoc>() as u32,
             path: Utf16::new(&path),
@@ -335,13 +355,10 @@ fn restore() {
             if text.is_some() {
                 // Text that couldn't be shown (memory): this window can't keep the session.
                 kept_all = false;
-            } else if gone(&path) {
-                // No unsaved text, and no file: left out, and said so.
-                missing.push(path);
             } else {
                 // The file is there but can't be read now (locked, say): it
                 // stays in the session, and is said so.
-                held.push(Held { path, encoding: d.encoding, stamp: d.stamp, sel: d.sel, top: d.top });
+                keep(&mut held, path);
             }
             continue;
         }
@@ -363,9 +380,60 @@ fn restore() {
     show_report(&report);
 }
 
-/// No file or folder at `path` (as opposed to one that can't be read now).
-fn gone(path: &[u16]) -> bool {
-    matches!(std::fs::metadata(PathBuf::from(OsString::from_wide(path))), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+/// Where a session's file stands.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Reach {
+    /// Try to load it.
+    There,
+    /// Not in its folder, on a drive or share that answers: deleted or moved.
+    Gone,
+    /// Its drive or share doesn't answer (unplugged, offline), or not in time.
+    Away,
+}
+
+/// How long `probe` waits for all its answers, at startup.
+const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `reach` for each (record, path), each on a thread of its own, waiting
+/// `PROBE_WAIT` at most: on this thread, a share that doesn't answer would
+/// hold up the window for the network's timeout, every start. Threads still
+/// waiting are left to finish alone, and their files count as `Away`. The
+/// result has an entry for each of `n` records; those not asked about are `There`.
+fn probe(paths: Vec<(usize, PathBuf)>, n: usize) -> Vec<Reach> {
+    let mut out = vec![Reach::There; n];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut waiting = 0;
+    for (i, p) in paths {
+        let tx = tx.clone();
+        // Without a thread, it is loaded on this one, as it would be anyway.
+        if std::thread::Builder::new().stack_size(64 * 1024).spawn(move || { let _ = tx.send((i, reach(&p))); }).is_ok() {
+            out[i] = Reach::Away;
+            waiting += 1;
+        }
+    }
+    drop(tx);
+    let deadline = std::time::Instant::now() + PROBE_WAIT;
+    while waiting > 0 {
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
+        let Ok((i, r)) = rx.recv_timeout(left) else { break };
+        out[i] = r;
+        waiting -= 1;
+    }
+    out
+}
+
+/// Whether `p` can be loaded, is gone, or is out of reach. Gone only if the
+/// drive or share it is on answers: a file on an unplugged USB stick or an
+/// offline share is kept in the session, not dropped from it.
+fn reach(p: &Path) -> Reach {
+    match std::fs::metadata(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // `C:\`, or `\\server\share\`.
+            let root = p.ancestors().last().filter(|r| !r.as_os_str().is_empty());
+            if root.is_some_and(|r| std::fs::metadata(r).is_ok()) { Reach::Gone } else { Reach::Away }
+        }
+        _ => Reach::There,
+    }
 }
 
 /// Put `report` in the status bar, or clear one of files.dll's own that is
@@ -387,46 +455,6 @@ fn read(p: &Path) -> std::io::Result<Vec<u8>> {
     v.try_reserve_exact(len as usize).map_err(|_| std::io::Error::other("not enough memory"))?;
     f.read_to_end(&mut v)?;
     Ok(v)
-}
-
-/// Keeps the session to one window: `Local\n7e_pad_session_<hash>`, from the
-/// session file's path lowercased (so tests with their own HOME don't share
-/// one), held while the window lives. None if another window holds it.
-struct Lock(H);
-
-impl Lock {
-    fn take(file: &Path) -> Option<Lock> {
-        let path: Vec<u16> = file.as_os_str().encode_wide().collect();
-        let mut n: Vec<u16> = format!("Local\\n7e_pad_session_{:016x}", fnv1a(&lower_all(&path))).encode_utf16().collect();
-        n.push(0);
-        let h = unsafe { CreateMutexW(null_mut(), 0, n.as_ptr()) };
-        let err = unsafe { GetLastError() };
-        if h != 0 && err == ERROR_ALREADY_EXISTS {
-            unsafe { CloseHandle(h) };
-            return None;
-        }
-        // It exists, made by a window this one may not open (an elevated
-        // n7e pad): held all the same.
-        if h == 0 && err == ERROR_ACCESS_DENIED { return None; }
-        // shortcut: no mutex for any other reason: go on unlocked.
-        Some(Lock(h))
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) { if self.0 != 0 { unsafe { CloseHandle(self.0) }; } }
-}
-
-/// FNV-1a, 64-bit: a short, fixed-length name from a path of any length.
-fn fnv1a(s: &[u16]) -> u64 {
-    s.iter().fold(0xcbf2_9ce4_8422_2325, |h: u64, &c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3))
-}
-
-/// Lowercased as Windows does it (`CharLowerBuffW`), for comparing paths.
-fn lower_all(s: &[u16]) -> Vec<u16> {
-    let mut v = s.to_vec();
-    if !v.is_empty() { unsafe { CharLowerBuffW(v.as_mut_ptr(), v.len() as u32) }; }
-    v
 }
 
 // ---------------------------------------------------------------- Win32 helpers
@@ -515,13 +543,24 @@ mod tests {
     }
 
     #[test]
-    fn forward_slashes_and_bare_names() {
-        assert_eq!(run(&[("C:/a/b.txt", false), ("c.txt", false)]), ["&1 b.txt", "&2 c.txt"]);
+    fn reach_tells_gone_from_away() {
+        let dir = std::env::temp_dir().join(format!("n7e_files_reach_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let here = dir.join("here.txt");
+        std::fs::write(&here, b"x").unwrap();
+        assert_eq!(reach(&here), Reach::There);
+        assert_eq!(reach(&dir.join("deleted.txt")), Reach::Gone);
+        assert_eq!(reach(&dir.join("no folder").join("x.txt")), Reach::Gone, "the drive answers");
+        let free = ('D'..='Z').rev().map(|c| format!("{c}:\\")).find(|r| !Path::new(r).exists()).unwrap();
+        assert_eq!(reach(&Path::new(&free).join("stick").join("x.txt")), Reach::Away, "{free}");
+        assert_eq!(reach(Path::new("relative.txt")), Reach::Away);
+        let got = probe(vec![(0, here.clone()), (2, dir.join("deleted.txt"))], 3);
+        assert_eq!(got, [Reach::There, Reach::There, Reach::Gone]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn lock_names_ignore_case() {
-        assert_eq!(fnv1a(&lower_all(&w("C:\\Users\\A\\.n7e_pad\\session.n7es"))), fnv1a(&lower_all(&w("c:\\users\\a\\.N7E_PAD\\Session.n7es"))));
-        assert_ne!(fnv1a(&w("a")), fnv1a(&w("b")));
+    fn forward_slashes_and_bare_names() {
+        assert_eq!(run(&[("C:/a/b.txt", false), ("c.txt", false)]), ["&1 b.txt", "&2 c.txt"]);
     }
 }

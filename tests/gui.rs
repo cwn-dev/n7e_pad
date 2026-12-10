@@ -1638,19 +1638,20 @@ fn the_session_notices_changed_missing_and_unreadable_files() {
 }
 
 /// A session file with records (path, text, current), each modified if it
-/// has text and stamped with its file's stamp, as files.dll's `session.rs` lays them out.
+/// has text and stamped with its file's stamp (if it has a file), as files.dll's
+/// `session.rs` lays them out.
 fn session_bytes(recs: &[(&str, Option<&str>, bool)]) -> Vec<u8> {
     let mut b = b"N7ES".to_vec();
     b.extend(1u32.to_le_bytes());
     b.extend((recs.len() as u32).to_le_bytes());
     let units = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
     for &(path, text, current) in recs {
-        let flags = current as u32 | if text.is_some() { 2 | 8 } else { 0 } | 4;
-        let m = std::fs::metadata(path).unwrap();
+        let m = std::fs::metadata(path).ok();
+        let flags = current as u32 | if text.is_some() { 2 | 8 } else { 0 } | if m.is_some() { 4 } else { 0 };
         b.extend(flags.to_le_bytes());
         b.extend(5u32.to_le_bytes()); // UTF-8
-        b.extend(std::os::windows::fs::MetadataExt::last_write_time(&m).to_le_bytes());
-        b.extend(m.len().to_le_bytes());
+        b.extend(m.as_ref().map_or(0, std::os::windows::fs::MetadataExt::last_write_time).to_le_bytes());
+        b.extend(m.as_ref().map_or(0, |m| m.len()).to_le_bytes());
         b.extend([0u8; 24]); // selection, top line
         b.extend((path.encode_utf16().count() as u32).to_le_bytes());
         b.extend(units(path));
@@ -1813,6 +1814,88 @@ fn a_damaged_session_is_left_alone() {
     pad.press(h, IDNO);
     assert_eq!(pad.wait_exit(), 0);
     assert_eq!(std::fs::read(&file).unwrap(), bad, "not written over");
+}
+
+/// Another spelling of the same session folder (forward slashes, other case)
+/// is still the same session: a second window never owns it too, which would
+/// let the one closed last write over the other's unsaved text.
+#[test]
+fn the_session_is_owned_once_however_home_is_spelled() {
+    let inst = files_install("sessspell", &[]);
+    let file = session_file(&inst);
+    let mut one = inst.launch("", None);
+    one.wait_visible();
+    one.type_text("first");
+    let other = inst.dir.0.display().to_string().replace('\\', "/").to_uppercase();
+    let mut two = inst.launch_env("", None, &[("HOME", &other)]);
+    two.wait_visible();
+    two.type_text("second");
+    post(two.hwnd, WM_CLOSE, 0, 0);
+    let (h, msg) = two.message_box();
+    assert!(msg.contains("Untitled"), "a plain window asks: {msg}");
+    two.press(h, IDNO);
+    assert_eq!(two.wait_exit(), 0);
+    post(one.hwnd, WM_CLOSE, 0, 0);
+    assert_eq!(one.wait_exit(), 0, "the first closes without asking");
+    assert!(holds(&file, "first") && !holds(&file, "second"));
+}
+
+/// The first restored document comes back scrolled as it was, like the
+/// others, also with Word Wrap on (where the line in view is a row).
+#[test]
+fn the_session_keeps_the_scroll_position() {
+    let d = TempDir::new("sessscroll");
+    let lines: String = (0..400).map(|i| format!("line {i} {}\r\n", "word ".repeat(60))).collect();
+    let a = d.file("a.txt", lines.as_bytes());
+    let inst = files_install("sessscroll", &[]);
+    for wrap in [false, true] {
+        let mut pad = inst.launch(&format!("\"{}\"", a.display()), None);
+        pad.wait_visible();
+        if wrap { pad.command(IDM_WRAP); }
+        send(pad.edit(), EM_LINESCROLL, 0, 150);
+        let top = send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0);
+        assert_eq!(top, 150);
+        post(pad.hwnd, WM_CLOSE, 0, 0);
+        assert_eq!(pad.wait_exit(), 0);
+        // The same settings, so the same Word Wrap and window size.
+        let again = inst.launch("", Some(&pad.key));
+        again.wait_visible();
+        assert_eq!(send(again.edit(), EM_GETFIRSTVISIBLELINE, 0, 0), top, "wrap {wrap}");
+        assert_eq!(style(again.edit()) & WS_HSCROLL == 0, wrap);
+        again.close_discarding();
+    }
+}
+
+/// A file whose folder or drive can't be reached (an unplugged drive, an
+/// offline share) isn't counted as deleted: it stays in the session for when
+/// it is back. One deleted from a folder that is there is left out. A share
+/// that doesn't answer doesn't hold up the window.
+#[test]
+fn the_session_keeps_files_it_cant_reach() {
+    let d = TempDir::new("sessreach");
+    let a = d.file("a.txt", b"here");
+    let deleted = d.0.join("deleted.txt");
+    let drive = ('D'..='Z').rev().find(|c| !Path::new(&format!("{c}:\\")).exists()).expect("a free drive letter");
+    let unplugged = format!("{drive}:\\stick\\notes.txt");
+    // TEST-NET-1: never answers, or fails at once without a network.
+    let offline = r"\\192.0.2.1\share\plan.txt".to_string();
+    let inst = files_install("sessreach", &[]);
+    let file = session_file(&inst);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let p = a.display().to_string();
+    std::fs::write(&file, session_bytes(&[(&p, None, true), (&deleted.display().to_string(), None, false),
+                                           (&unplugged, None, false), (&offline, None, false)])).unwrap();
+    let started = std::time::Instant::now();
+    let mut pad = inst.launch("", None);
+    pad.wait_visible();
+    assert!(started.elapsed() < std::time::Duration::from_secs(6), "waited {:?}", started.elapsed());
+    assert_eq!(pad.menu_items(FILES_MENU), [("&1 a.txt".to_string(), true)]);
+    assert_eq!(send(status_of(&pad), 0x40C, 0, 0) & 0xFFFF,
+               " Not found, so not opened: deleted.txt; Couldn't be read, kept in the session: notes.txt, plan.txt".len());
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    assert_eq!(pad.wait_exit(), 0);
+    assert!(holds(&file, &unplugged) && holds(&file, &offline), "kept for later");
+    assert!(!holds(&file, "deleted.txt"), "left out");
 }
 
 /// Save As onto a file another document in the window has open is refused:
