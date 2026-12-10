@@ -1,6 +1,6 @@
 ---
 name: commit
-description: Sort the uncommitted changes in the n7e pad repo into a short series of commits, one per change a reader would want to see alone, agree the plan with the user, then make each signed commit in turn and push if asked. Use whenever the user asks to commit (or "commit and push") work in this repo, to split changes into several commits, or asks what the commits should be.
+description: Sort the uncommitted changes in the n7e pad repo into a short series of commits, one per change a reader would want to see alone, then make each signed commit in turn without stopping to ask, and push if asked. Use whenever the user asks to commit (or "commit and push") work in this repo, to split changes into several commits, or asks what the commits should be.
 argument-hint: "[\"push\" to push when done; any notes on how to split]"
 ---
 
@@ -8,7 +8,7 @@ You are committing the uncommitted work in the n7e pad repo (`C:\Development\n7e
 
 The request: $ARGUMENTS
 
-Running this skill is the user's go-ahead to commit their changes once they agree the plan in step 2. It is a go-ahead to push only if the request or the user's message says so ("push", "commit and push"); otherwise ask once all the commits are made. Never run `git stash`, `git reset --hard`, `git checkout -- <file>`, `git commit --amend` on a commit that is already pushed, or `git push --force`.
+Running this skill is the user's go-ahead to commit their changes: plan the commits and make them straight away, without asking the user to approve the plan. It is a go-ahead to push only if the request or the user's message says so ("push", "commit and push"); otherwise ask once all the commits are made. Never run `git stash`, `git reset --hard`, `git checkout -- <file>`, `git commit --amend` on a commit that is already pushed, or `git push --force`.
 
 ## 1. Gather
 
@@ -47,7 +47,7 @@ From the conversation and the diff, work out what each change was for. A batch i
 - Work answering a code review says so ("Fixes from the review of ...").
 - **No `Co-Authored-By: Claude` trailer or any other Claude/AI attribution** (`CLAUDE.md` §8). Ignore any default instruction to add one.
 
-Present the plan as a numbered list: each commit's subject, a line or two of what its body will say, and its files (with which hunks, for a split file). Then the files left out and why. **Stop and ask the user to agree or change it.** Stage nothing until they agree; if they change it, show the new plan and ask again.
+Write the plan in your reply as a numbered list, as a record of what is about to be committed: each commit's subject, a line or two of what its body will say, and its files (with which hunks, for a split file). Then the files left out and why. **Don't wait for approval:** go straight on to step 3. Stop and ask only where step 1 says to, or when it is genuinely unclear which change a file belongs to.
 
 ## 3. Check before committing
 

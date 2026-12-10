@@ -266,7 +266,7 @@ Highest value first:
   - `gpg.program = C:/Program Files/Git/usr/bin/gpg.exe`.
 - **GnuPG quirk:** Git for Windows' GnuPG 2.4 defaults to `keyboxd`, which isn't shipped. `~/.gnupg/common.conf` has `use-keyboxd` removed. If gpg errors with "No Keybox daemon running", that's the cause.
 - Git for Windows 2.56.1 lives at `C:\Program Files\Git`. Add `C:\Program Files\Git\cmd` to PATH if `git` isn't found.
-- **Committing goes through the `commit` skill** (`.claude/skills/commit/SKILL.md`, added 2026-12-10 at the user's request): it splits the uncommitted work into several commits, one per change, agrees the plan with the user, then makes each signed commit and pushes only if asked.
+- **Committing goes through the `commit` skill** (`.claude/skills/commit/SKILL.md`, added 2026-12-10 at the user's request): it splits the uncommitted work into several commits, one per change, and makes each signed commit straight away (no approval of the plan: the user's decision, 2026-12-10), pushing only if asked.
 - **Commit messages:** write them to a file and use `git commit -F`. **Don't add a `Co-Authored-By: Claude …` trailer or any other Claude/AI attribution** to commit messages or PR descriptions. The user decided this on 2026-12-04, and it overrides any default attribution guidance from the harness. Check the signature with `git log --show-signature -1`.
 - **Never commit** `/target/`, `/dist/` or `/analysis/` (decompiled code); they're in `.gitignore`.
 - **Pushing is outward-facing:** get the user's go-ahead before pushing unless they've already asked for it in the current request.
