@@ -237,6 +237,15 @@ fn file_changed_while_minimized_asks_once_restored() {
     let pad = Pad::open(&p);
     pad.wait_visible();
     pad.show(SW_MINIMIZE);
+    // Minimizing hands the real foreground on, and the window hears it lost it
+    // a few ms later (WM_ACTIVATEAPP 0). Arriving after the simulated click
+    // below, that undid it and no box came: wait for it, seen as the caption
+    // going inactive (3 to 30 ms here). If nothing takes the foreground over,
+    // the window keeps it and no deactivation comes, so don't wait forever.
+    let t = std::time::Instant::now();
+    while pad.caption_active() && t.elapsed() < std::time::Duration::from_secs(1) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     std::fs::write(&p, b"theirs!").unwrap();
     // A taskbar click activates the window while it is still minimized, then restores it.
     send(pad.hwnd, WM_ACTIVATEAPP, 1, 0);
@@ -1146,9 +1155,8 @@ fn line_numbers_plugin_makes_room() {
 /// Vim keys run the `set` lines of %HOME%\_vimrc and skip the rest. Here it
 /// sets the search options. Line numbers start off, as in Vim, which takes
 /// lines.dll's strip away (it numbers lines without Vim keys);
-/// `:set relativenumber` brings it back. (Not `:set wrap rnu`:
-/// Word Wrap from inside a Vim key made other tests, running alongside, time
-/// out waiting for their message boxes. `set_options` checks the order.)
+/// `:set relativenumber` brings it back, also when Word Wrap replaces the
+/// edit control in the same command.
 #[test]
 fn vim_reads_the_vimrc() {
     let side = |pad: &Pad| { let e = pad.edit(); window_size(e).0 - client_size(e).0 };
@@ -1174,8 +1182,9 @@ fn vim_reads_the_vimrc() {
     assert_eq!(pad.caret(), 2, "ignorecase");
     pad.type_text("0/Foo\r");
     assert_eq!(pad.caret(), 6, "smartcase");
-    pad.type_text(":set rnu\r");
-    assert!(side(&pad) > bar, "a strip for relative numbers");
+    pad.type_text(":set wrap rnu\r");
+    // lines.dll finds the new control at its first message from outside: a paint.
+    wait_for("a strip for relative numbers", || (side(&pad) > bar).then_some(()));
     pad.type_text(":set nornu\r");
     assert_eq!(side(&pad), bar, "gone again");
     pad.close_discarding();

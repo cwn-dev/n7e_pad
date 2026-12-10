@@ -36,6 +36,8 @@ extern "system" {
     fn EnumChildWindows(parent: HWND, cb: unsafe extern "system" fn(HWND, isize) -> i32, l: isize) -> i32;
     fn GetParent(h: HWND) -> HWND;
     fn ShowWindow(h: HWND, cmd: i32) -> i32;
+    /// WINDOWINFO as 15 u32s: cbSize, two RECTs, styles, then dwWindowStatus at 11.
+    fn GetWindowInfo(h: HWND, wi: *mut [u32; 15]) -> i32;
 }
 
 fn class_of(h: HWND) -> String {
@@ -441,6 +443,15 @@ impl Pad {
     pub fn deactivate(&self) { send(self.hwnd, WM_ACTIVATEAPP, 0, 0); }
 
     pub fn show(&self, cmd: i32) { unsafe { ShowWindow(self.hwnd, cmd) }; }
+
+    /// Whether the title bar is drawn active (`WS_ACTIVECAPTION`), which the
+    /// window's real deactivation turns off.
+    pub fn caption_active(&self) -> bool {
+        let mut wi = [0u32; 15];
+        wi[0] = 60;
+        unsafe { GetWindowInfo(self.hwnd, &mut wi) };
+        wi[11] & 1 != 0
+    }
 
     pub fn menu_checked(&self, id: u16) -> bool {
         unsafe { GetMenuState(GetMenu(self.hwnd), id as u32, 0) & 8 != 0 }
