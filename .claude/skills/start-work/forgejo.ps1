@@ -8,6 +8,7 @@ Forgejo API helper for the start-work skill. Keep this file ASCII (CLAUDE.md sec
                                                     open a PR, prints its URL
 
 The token comes from $env:FORGEJO_TOKEN (the user's environment) and is never printed.
+The server comes from $env:FORGEJO_URL, else from the origin remote's host (see below).
 Body files are read as UTF-8 and sent as UTF-8 bytes, because PowerShell 5.1 would
 otherwise mangle non-ASCII text in a string body.
 #>
@@ -23,7 +24,20 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$api = 'https://<forgejo-host>/api/v1/repos/craig/n7e_pad'
+
+# The server's address is never written in the repo. FORGEJO_URL (e.g. https://forgejo.example)
+# wins; otherwise the host comes from the origin remote, which must be ssh://git@<host>/<owner>/<repo>.git,
+# git@<host>:<owner>/<repo>.git or https://<host>/<owner>/<repo>.git. Owner and repo always come from origin.
+$origin = (& git -C $PSScriptRoot remote get-url origin 2>$null)
+if (-not $origin -or $origin -notmatch '^(?:ssh://)?(?:[^@/]+@)?(?:https?://)?([^/:]+)(?::\d+)?[:/]([^/]+)/([^/]+?)(?:\.git)?/?$') {
+    Write-Error 'Could not read owner/repo from the origin remote (git remote get-url origin).'
+    exit 2
+}
+$hostName = $Matches[1]; $owner = $Matches[2]; $repo = $Matches[3]
+$base = [Environment]::GetEnvironmentVariable('FORGEJO_URL', 'Process')
+if (-not $base) { $base = [Environment]::GetEnvironmentVariable('FORGEJO_URL', 'User') }
+if (-not $base) { $base = "https://$hostName" }
+$api = "$($base.TrimEnd('/'))/api/v1/repos/$owner/$repo"
 
 $token = [Environment]::GetEnvironmentVariable('FORGEJO_TOKEN', 'Process')
 if (-not $token) { $token = [Environment]::GetEnvironmentVariable('FORGEJO_TOKEN', 'User') }
