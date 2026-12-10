@@ -42,7 +42,18 @@ static HOST: HostApi = HostApi {
     edit_window: h_edit_window,
     redo: h_redo,
     undo_group: h_undo_group,
+    doc_count: h_doc_count,
+    doc_current: h_doc_current,
+    doc_path: h_doc_path,
+    doc_modified: h_doc_modified,
+    switch_doc: h_switch_doc,
+    add_menu: h_add_menu,
 };
+
+/// The first command id of plugin menus; the k-th menu added gets 256 from
+/// `PLUGIN_IDS + 256 * k`.
+const PLUGIN_IDS: u32 = 0x8000;
+const MAX_MENUS: usize = 64;
 
 /// Load `<exe dir>\plugins\*.dll`. With no plugins folder this costs one
 /// failed directory lookup.
@@ -101,8 +112,9 @@ unsafe fn load_one(path: &[u16]) -> Option<String> {
     let api = if f == 0 { None } else {
         let init: InitFn = core::mem::transmute(f);
         let p = guarded(|| init(&HOST, API_VERSION));
-        // Check size and version before reading anything else.
-        (!p.is_null() && (*p).version == API_VERSION && (*p).size as usize >= core::mem::size_of::<PluginApi>())
+        // Check size and version before reading anything else. Fields added
+        // later are read only if `size` covers them (`on_command`, `on_menu`).
+        (!p.is_null() && (*p).version == API_VERSION && (*p).size as usize >= core::mem::offset_of!(PluginApi, on_command))
             .then(|| &*p)
     };
     match api {
@@ -131,10 +143,36 @@ fn each<R>(mut f: impl FnMut(&'static PluginApi) -> Option<R>) -> Option<R> {
     if app().in_plugin { return None; }
     for i in 0..app().plugins.len() {
         let p = app().plugins[i];
+        app().calling = i;
         if let Some(r) = guarded(|| f(p)) { return Some(r); }
     }
     None
 }
+
+/// A menu command that isn't the host's: an item of a plugin's menu.
+pub fn command(id: u16) {
+    let Some(k) = (id as u32).checked_sub(PLUGIN_IDS).map(|d| d as usize / 256) else { return };
+    let Some(&(_, owner)) = app().plugin_menus.get(k) else { return };
+    let rel = (id as u32 - PLUGIN_IDS) % 256;
+    one(owner, |p| if has(p, core::mem::offset_of!(PluginApi, on_command)) { if let Some(f) = p.on_command { f(rel) } });
+}
+
+/// WM_INITMENUPOPUP: if the menu is a plugin's, let it fill it in.
+pub fn menu_opening(m: HMENU) {
+    let Some(&(_, owner)) = app().plugin_menus.iter().find(|x| x.0 == m) else { return };
+    one(owner, |p| if has(p, core::mem::offset_of!(PluginApi, on_menu)) { if let Some(f) = p.on_menu { f(m as *mut c_void) } });
+}
+
+/// Call plugin `i` alone, unless a callback is running.
+fn one(i: usize, f: impl FnOnce(&'static PluginApi)) {
+    if app().in_plugin { return; }
+    let Some(&p) = app().plugins.get(i) else { return };
+    app().calling = i;
+    guarded(|| f(p));
+}
+
+/// `p`'s `PluginApi` is big enough to hold the field at `offset`.
+fn has(p: &PluginApi, offset: usize) -> bool { p.size as usize >= offset + core::mem::size_of::<usize>() }
 
 /// Offer an edit-control message to each plugin in turn. Some(result) if one
 /// handled it.
@@ -160,7 +198,7 @@ pub fn shutdown() {
 
 /// `HostApi::text` locks the edit control's buffer; this releases it. Called
 /// before anything that changes the text, and when a callback returns.
-fn unlock_text() {
+pub fn unlock_text() {
     let a = app();
     if a.text_lock != 0 {
         unsafe { LocalUnlock(a.text_lock) };
@@ -297,3 +335,38 @@ extern "C" fn h_call_edit(_: *mut c_void, m: u32, w: usize, l: isize) -> isize {
 }
 
 extern "C" fn h_edit_window(_: *mut c_void) -> *mut c_void { app().edit as *mut c_void }
+
+extern "C" fn h_doc_count(_: *mut c_void) -> usize { app().docs.len() }
+
+extern "C" fn h_doc_current(_: *mut c_void) -> usize { app().cur }
+
+extern "C" fn h_doc_path(_: *mut c_void, i: usize) -> Utf16 {
+    if i < app().docs.len() { Utf16::new(doc_path(i)) } else { Utf16::EMPTY }
+}
+
+extern "C" fn h_doc_modified(_: *mut c_void, i: usize) -> bool {
+    i < app().docs.len() && unsafe { send(doc_edit(i), EM_GETMODIFY, 0, 0) } != 0
+}
+
+extern "C" fn h_switch_doc(_: *mut c_void, i: usize) {
+    unlock_text();
+    switch_doc(i);
+}
+
+extern "C" fn h_add_menu(_: *mut c_void, title: Utf16, first_id: *mut u32) -> *mut c_void {
+    let a = app();
+    if a.plugin_menus.len() >= MAX_MENUS { return null_mut(); }
+    let mut t = unsafe { title.as_slice() }.to_vec();
+    t.push(0);
+    unsafe {
+        let m = CreatePopupMenu();
+        if m == 0 { return null_mut(); }
+        // Before Help, the last menu.
+        let help = (GetMenuItemCount(a.menu) - 1).max(0) as u32;
+        InsertMenuW(a.menu, help, MF_BYPOSITION | MF_POPUP, m as usize, t.as_ptr());
+        DrawMenuBar(a.hwnd);
+        if !first_id.is_null() { *first_id = PLUGIN_IDS + 256 * a.plugin_menus.len() as u32; }
+        a.plugin_menus.push((m, a.calling));
+        m as *mut c_void
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "n7e_files"
+version = "1.0.0"
+edition = "2021"
+description = "The Files menu for n7e pad, as a plugin DLL (plugins\\files.dll)"
+
+[lib]
+name = "files"
+crate-type = ["cdylib"]
+
+[dependencies]
+n7e_plugin_api = { path = "../../plugin_api" }

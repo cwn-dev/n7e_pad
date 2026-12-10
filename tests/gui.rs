@@ -423,12 +423,21 @@ fn opening_with_a_chosen_encoding_skips_detection() {
     submit_file_dialog(dlg, &p);
     wait_for("file loaded as UTF-16 LE", || (pad.text() == "\u{6261}\u{6463}").then_some(()));
     assert_eq!(pad.title(), "abcd.txt - n7e_pad");
-    // Auto-Detect again: plain ASCII.
+    // Auto-Detect again: plain ASCII (a copy, as the open file would just be shown).
+    let q = d.file("abcd2.txt", b"abcd");
     pad.command_async(IDM_OPEN);
     let dlg = pad.dialog("Open");
     assert_eq!(chosen_encoding(dlg), "Auto-Detect", "the choice isn't sticky, as in the original");
-    submit_file_dialog(dlg, &p);
+    submit_file_dialog(dlg, &q);
     wait_for("file loaded as detected", || (pad.text() == "abcd").then_some(()));
+    // The open file again: shown as it is, unless an encoding is chosen.
+    pad.open_file(&p);
+    assert_eq!(pad.text(), "\u{6261}\u{6463}");
+    pad.command_async(IDM_OPEN);
+    let dlg = pad.dialog("Open");
+    choose_encoding(dlg, "UTF-8");
+    submit_file_dialog(dlg, &p);
+    wait_for("reloaded as UTF-8", || (pad.text() == "abcd").then_some(()));
     pad.close_discarding();
 }
 
@@ -527,17 +536,28 @@ fn exit_without_changes_doesnt_ask() {
     assert_eq!(pad.wait_exit(), 0);
 }
 
+/// Not the original's: New opens a document beside the changed one, which
+/// Ctrl+Tab (`IDM_LASTDOC`) brings back, instead of asking to save it.
 #[test]
-fn new_with_changes_asks_first() {
+fn new_keeps_the_changed_document() {
     let pad = Pad::empty();
     pad.wait_visible();
     pad.type_text("draft");
-    pad.command_async(IDM_NEW);
-    let (h, msg) = pad.message_box();
-    assert!(msg.contains("Untitled"), "{msg}");
-    pad.press(h, IDNO);
-    wait_for("new document", || pad.text().is_empty().then_some(()));
+    pad.command(IDM_NEW);
+    assert!(!pad.has_message_box());
+    assert_eq!(pad.text(), "");
     assert!(!pad.modified());
+    assert_eq!(pad.title(), "Untitled - n7e_pad");
+    // An empty, unchanged Untitled is used again rather than joined by another.
+    pad.command(IDM_NEW);
+    pad.command(IDM_LASTDOC);
+    assert_eq!(pad.text(), "draft");
+    assert!(pad.modified());
+    assert_eq!(pad.title(), "*Untitled - n7e_pad");
+    pad.command(IDM_LASTDOC);
+    assert_eq!(pad.text(), "");
+    pad.command(IDM_LASTDOC);
+    assert_eq!(pad.text(), "draft", "back and forth between the last two");
     pad.close_discarding();
 }
 
@@ -1319,6 +1339,163 @@ fn vim_reads_the_vimrc() {
     pad.close_discarding();
 }
 
+// ---------------------------------------------------------------- several documents (files.dll)
+
+fn files_install(tag: &str, more: &[&str]) -> Install {
+    let mut dlls = vec![("files.dll".to_string(), std::fs::read(plugin_dll("files")).unwrap())];
+    for m in more { dlls.push((format!("{m}.dll"), std::fs::read(plugin_dll(m)).unwrap())); }
+    let refs: Vec<(&str, Vec<u8>)> = dlls.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+    Install::new(tag, &refs)
+}
+
+/// Open adds a document beside the others; each keeps its text, unsaved
+/// change, selection and undo history while another is shown. The Files menu
+/// lists them, and opening one already open shows it.
+#[test]
+fn open_adds_documents_that_keep_their_state() {
+    let d = TempDir::new("docs");
+    let a = d.file("a.txt", b"alpha");
+    let b = d.file("b.txt", b"beta");
+    let inst = files_install("docs", &[]);
+    let pad = inst.launch(&format!("\"{}\"", a.display()), None);
+    pad.wait_visible();
+    pad.set_sel(5, 5);
+    pad.type_text("!");
+    pad.set_sel(1, 3);
+    pad.open_file(&b);
+    assert_eq!(pad.text(), "beta");
+    assert!(!pad.modified());
+    assert_eq!(pad.menu_items(FILES_MENU), [
+        ("&Last Document\tCtrl+Tab".to_string(), false), (String::new(), false),
+        ("&1 a.txt *".to_string(), false), ("&2 b.txt".to_string(), true),
+    ]);
+    pad.command(FILES_FIRST);
+    assert_eq!(pad.text(), "alpha!");
+    assert_eq!(pad.title(), "*a.txt - n7e_pad");
+    assert_eq!(pad.sel(), (1, 3));
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "alpha", "its own history");
+    assert!(!pad.modified(), "undone to the saved text");
+    pad.command(IDM_LASTDOC);
+    assert_eq!(pad.text(), "beta");
+    // Already open: shown, not opened twice.
+    pad.open_file(&a);
+    assert_eq!(pad.text(), "alpha");
+    assert_eq!(pad.menu_items(FILES_MENU).len(), 4);
+    pad.close_discarding();
+}
+
+/// File > Close asks only about unsaved changes, shows the last document
+/// shown, and empties the last one left; Ctrl+Tab then goes to the next.
+#[test]
+fn close_shows_the_last_document() {
+    let d = TempDir::new("close");
+    let (a, b, c) = (d.file("a.txt", b"a"), d.file("b.txt", b"b"), d.file("c.txt", b"c"));
+    let inst = files_install("close", &[]);
+    let pad = inst.launch(&format!("\"{}\"", a.display()), None);
+    pad.wait_visible();
+    pad.open_file(&b);
+    pad.open_file(&c);
+    pad.command(IDM_LASTDOC);
+    assert_eq!(pad.text(), "b");
+    pad.command(IDM_LASTDOC);
+    assert_eq!(pad.text(), "c");
+    pad.command(IDM_CLOSE);
+    assert!(!pad.has_message_box());
+    assert_eq!(pad.text(), "b", "the last one shown");
+    pad.command(IDM_LASTDOC);
+    assert_eq!(pad.text(), "a", "the last one is gone: the next");
+    pad.type_text("x");
+    pad.command_async(IDM_CLOSE);
+    let (h, msg) = pad.message_box();
+    assert!(msg.contains("a.txt"), "{msg}");
+    pad.press(h, IDNO);
+    wait_for("a closed", || (pad.text() == "b").then_some(()));
+    pad.command(IDM_CLOSE);
+    assert_eq!(pad.text(), "");
+    assert_eq!(pad.title(), "Untitled - n7e_pad");
+    assert_eq!(pad.menu_items(FILES_MENU)[2..], [("&1 Untitled".to_string(), true)]);
+    assert_eq!(std::fs::read(&a).unwrap(), b"a", "not saved");
+    pad.close_discarding();
+}
+
+/// Closing the window asks about each document with unsaved changes,
+/// showing it first; Cancel keeps the window.
+#[test]
+fn closing_the_window_asks_about_each_changed_document() {
+    let d = TempDir::new("closeall");
+    let (a, b, c) = (d.file("a.txt", b"a"), d.file("b.txt", b"b"), d.file("c.txt", b"c"));
+    let inst = files_install("closeall", &[]);
+    let pad = inst.launch(&format!("\"{}\"", a.display()), None);
+    pad.wait_visible();
+    pad.type_text("1");
+    pad.open_file(&b);
+    pad.open_file(&c);
+    pad.type_text("3");
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    let (h, msg) = pad.message_box();
+    assert!(msg.contains("c.txt"), "the one shown first: {msg}");
+    pad.press(h, IDNO);
+    wait_for("asked about a.txt", || pad.find_dialog("n7e_pad").and_then(|h| try_get_text(dlg_item(h, 0xFFFF))).filter(|m| m.contains("a.txt")).map(|_| ()));
+    assert_eq!(pad.text(), "1a", "shown while asked about");
+    let (h, _) = pad.message_box();
+    pad.press(h, IDCANCEL);
+    wait_for("prompt gone", || (!pad.has_message_box()).then_some(()));
+    assert!(pad.responsive(), "still open");
+    pad.close_discarding();
+}
+
+/// Word Wrap applies to every document, and a file another program changed
+/// while it was in the background is asked about when it is shown.
+#[test]
+fn background_documents_catch_up_when_shown() {
+    let d = TempDir::new("catchup");
+    let (a, b) = (d.file("a.txt", b"a"), d.file("b.txt", b"b"));
+    let inst = files_install("catchup", &[]);
+    let pad = inst.launch(&format!("\"{}\"", a.display()), None);
+    pad.wait_visible();
+    pad.open_file(&b);
+    assert!(style(pad.edit()) & WS_HSCROLL != 0);
+    pad.command(IDM_WRAP);
+    assert!(style(pad.edit()) & WS_HSCROLL == 0);
+    std::fs::write(&a, b"changed elsewhere").unwrap();
+    pad.command(IDM_LASTDOC);
+    // In case a real deactivation came in meanwhile (other tests' windows).
+    pad.activate();
+    let (h, msg) = pad.message_box();
+    assert!(msg.contains("a.txt") && msg.contains("changed by another program"), "{msg}");
+    pad.press(h, IDYES);
+    wait_for("reloaded", || (pad.text() == "changed elsewhere").then_some(()));
+    assert!(style(pad.edit()) & WS_HSCROLL == 0, "wrapped too");
+    pad.close_discarding();
+}
+
+/// lines.dll numbers whichever document is shown, and Vim keys work in each.
+#[test]
+fn plugins_follow_the_document_shown() {
+    let side = |pad: &Pad| { let e = pad.edit(); window_size(e).0 - client_size(e).0 };
+    let d = TempDir::new("follow");
+    let (a, b) = (d.file("a.txt", b"one"), d.file("b.txt", b"two"));
+    let inst = files_install("follow", &["lines", "vim"]);
+    std::fs::write(inst.dir.0.join("_vimrc"), "set number\n").unwrap();
+    let pad = inst.launch(&format!("\"{}\"", a.display()), None);
+    pad.wait_visible();
+    let strip = side(&pad);
+    pad.open_file(&b);
+    wait_for("a strip on the new control", || (side(&pad) == strip).then_some(()));
+    pad.type_text("x");
+    assert_eq!(pad.text(), "wo");
+    for _ in 0..3 {
+        pad.command(IDM_LASTDOC);
+        wait_for("the strip after switching", || (side(&pad) == strip).then_some(()));
+    }
+    pad.type_text("x");
+    assert_eq!(pad.text(), "ne", "Vim keys on the document shown");
+    pad.command(IDM_LASTDOC);
+    assert_eq!(pad.text(), "wo");
+    pad.close_discarding();
+}
+
 /// A plugin gets typed keys, and only from outside the edit control.
 #[test]
 fn plugin_sees_keystrokes() {
@@ -1357,10 +1534,13 @@ fn bad_plugins_are_skipped() {
                    "{mode}");
         pad.close_discarding();
     }
-    // The same folder with a well-behaved plugin.dll: only that one loads.
-    let pad = inst.launch_env("", None, &[("N7E_TESTPLUG", "ok")]);
-    pad.wait_visible();
-    pad.type_text("a!");
-    assert_eq!(pad.text(), "a?");
-    pad.close_discarding();
+    // The same folder with a well-behaved plugin.dll: only that one loads,
+    // also when built before `on_command` and `on_menu` were added.
+    for mode in ["ok", "v1"] {
+        let pad = inst.launch_env("", None, &[("N7E_TESTPLUG", mode)]);
+        pad.wait_visible();
+        pad.type_text("a!");
+        assert_eq!(pad.text(), "a?", "{mode}");
+        pad.close_discarding();
+    }
 }

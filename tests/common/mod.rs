@@ -30,6 +30,9 @@ extern "system" {
     fn MonitorFromWindow(h: HWND, flags: u32) -> isize;
     fn GetMenu(h: HWND) -> isize;
     fn GetMenuState(m: isize, id: u32, flags: u32) -> u32;
+    fn GetSubMenu(m: isize, pos: i32) -> isize;
+    fn GetMenuItemCount(m: isize) -> i32;
+    fn GetMenuStringW(m: isize, item: u32, buf: *mut u16, n: i32, flags: u32) -> i32;
     fn GetWindowRect(h: HWND, r: *mut [i32; 4]) -> i32;
     fn GetClientRect(h: HWND, r: *mut [i32; 4]) -> i32;
     fn GetWindowLongPtrW(h: HWND, i: i32) -> isize;
@@ -188,6 +191,12 @@ pub const IDM_ABOUT: u16 = 65;
 pub const IDM_DELETE: u16 = 771;
 pub const IDM_OUTDENT: u16 = 1000;
 pub const IDM_REDO: u16 = 1002;
+pub const IDM_CLOSE: u16 = 1003;
+pub const IDM_LASTDOC: u16 = 1004;
+/// files.dll's menu is the first a plugin adds: its items are `FILES_FIRST + i`.
+pub const FILES_FIRST: u16 = 0x8000;
+/// The menu bar with files.dll: File, Edit, Format, View, Files, Help.
+pub const FILES_MENU: i32 = 4;
 
 const SMTO_ABORTIFHUNG: u32 = 2;
 pub const TIMEOUT: Duration = Duration::from_secs(10);
@@ -376,8 +385,9 @@ impl Pad {
         self
     }
 
+    /// The edit control shown (id 15, as in the original); background documents' have id 0.
     pub fn edit(&self) -> HWND {
-        let e = unsafe { FindWindowExW(self.hwnd, 0, wz("Edit").as_ptr(), std::ptr::null()) };
+        let e = unsafe { GetDlgItem(self.hwnd, 15) };
         assert!(e != 0, "no edit control");
         e
     }
@@ -462,6 +472,29 @@ impl Pad {
         unsafe { GetMenuState(GetMenu(self.hwnd), id as u32, 0) & 8 != 0 }
     }
 
+    /// Open `p` through File > Open, and wait until it is the document shown.
+    pub fn open_file(&self, p: &Path) {
+        self.command_async(IDM_OPEN);
+        let dlg = self.dialog("Open");
+        submit_file_dialog(dlg, p);
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        wait_for(&format!("{name} shown"), || self.title().trim_start_matches('*').starts_with(&format!("{name} - ")).then_some(()));
+    }
+
+    /// The items of the menu bar's `pos`-th menu (text, checked), as the
+    /// window fills it in just before showing it; a separator is "".
+    pub fn menu_items(&self, pos: i32) -> Vec<(String, bool)> {
+        unsafe {
+            let m = GetSubMenu(GetMenu(self.hwnd), pos);
+            send(self.hwnd, 0x0117 /* WM_INITMENUPOPUP */, m as usize, pos as isize);
+            (0..GetMenuItemCount(m).max(0) as u32).map(|i| {
+                let mut buf = [0u16; 512];
+                let n = GetMenuStringW(m, i, buf.as_mut_ptr(), 512, 0x400 /* MF_BYPOSITION */).max(0) as usize;
+                (String::from_utf16_lossy(&buf[..n]), GetMenuState(m, i, 0x400) & 8 != 0)
+            }).collect()
+        }
+    }
+
     pub fn on_a_monitor(&self) -> bool { unsafe { MonitorFromWindow(self.hwnd, 0) != 0 } }
 
     pub fn rect(&self) -> [i32; 4] { let mut r = [0; 4]; unsafe { GetWindowRect(self.hwnd, &mut r) }; r }
@@ -538,7 +571,7 @@ pub fn plugin_build_dir() -> &'static Path {
         let release = !cfg!(debug_assertions);
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
         let mut cmd = Command::new(cargo);
-        cmd.args(["build", "--locked", "-p", "n7e_vim", "-p", "n7e_lines", "-p", "n7e_testplug", "--manifest-path"])
+        cmd.args(["build", "--locked", "-p", "n7e_vim", "-p", "n7e_lines", "-p", "n7e_files", "-p", "n7e_testplug", "--manifest-path"])
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
             .arg("--target-dir").arg(&target);
         if release { cmd.arg("--release"); }

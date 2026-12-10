@@ -33,6 +33,7 @@ struct LogFont { height: i32, rest: [u8; 88] }
 #[link(name = "user32")]
 extern "system" {
     fn SetWindowLongPtrW(h: H, index: i32, v: isize) -> isize;
+    fn GetWindowLongPtrW(h: H, index: i32) -> isize;
     fn GetWindowLongW(h: H, index: i32) -> i32;
     fn GetClassLongPtrW(h: H, index: i32) -> usize;
     fn CallWindowProcW(f: isize, h: H, m: u32, w: usize, l: isize) -> isize;
@@ -153,6 +154,8 @@ static PLUGIN: PluginApi = PluginApi {
     on_message,
     on_document_loaded,
     shutdown,
+    on_command: None,
+    on_menu: None,
 };
 
 /// # Safety
@@ -183,7 +186,10 @@ fn attach() {
     let h = (s.host.edit_window)(s.host.ctx) as H;
     if h == 0 || h == s.edit { return; }
     unsafe {
-        s.prev = SetWindowLongPtrW(h, GWLP_WNDPROC, subclass as *const () as isize);
+        // A document shown again has its control subclassed already; `prev`
+        // (the host's procedure) is the same for every control.
+        let ours = subclass as *const () as isize;
+        if GetWindowLongPtrW(h, GWLP_WNDPROC) != ours { s.prev = SetWindowLongPtrW(h, GWLP_WNDPROC, ours); }
         s.stock = GetClassLongPtrW(h, GCLP_WNDPROC) as isize;
         s.wrap = GetWindowLongW(h, GWL_STYLE) as u32 & ES_AUTOHSCROLL == 0;
     }

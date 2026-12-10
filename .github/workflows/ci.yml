@@ -71,7 +71,7 @@ jobs:
         run: cargo test --release --locked
 
       - name: Release build
-        # Default workspace members: n7e_pad.exe, plugins/vim -> vim.dll and plugins/lines -> lines.dll.
+        # Default workspace members: n7e_pad.exe, plugins/vim -> vim.dll, plugins/lines -> lines.dll and plugins/files -> files.dll.
         run: cargo build --release --locked
 
       - name: Check startup imports
@@ -97,4 +97,5 @@ jobs:
             target/release/n7e_pad.exe
             target/release/vim.dll
             target/release/lines.dll
+            target/release/files.dll
           retention-days: 14

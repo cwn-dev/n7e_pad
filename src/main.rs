@@ -54,6 +54,8 @@ const IDM_DELETE: u16 = 771;
 // n7e pad's own commands (v2), numbered clear of the original's.
 const IDM_OUTDENT: u16 = 1000; // Shift+Tab
 const IDM_REDO: u16 = 1002; // Edit > Redo
+const IDM_CLOSE: u16 = 1003; // File > Close, Ctrl+F4
+const IDM_LASTDOC: u16 = n7e_plugin_api::CMD_LAST_DOC as u16; // Ctrl+Tab
 
 /// n7e pad's own messages to the edit control, which the control itself
 /// doesn't know: redo, and whether there is anything to redo. The numbers are
@@ -132,6 +134,35 @@ pub struct App {
     /// change being recorded, an undo or redo, Word Wrap's copy), so a change
     /// notification is expected.
     undo_busy: bool,
+    /// Every open document, in the order opened. The current one's state is
+    /// in the fields above (`edit`, `path`, ...); `docs[cur]` is an empty slot.
+    docs: Vec<Doc>,
+    cur: usize,
+    /// The document shown before this one, for Ctrl+Tab (usize::MAX: none).
+    last_doc: usize,
+    /// Menus plugins added (`HostApi::add_menu`): the popup and the plugin's index.
+    /// Command ids `PLUGIN_IDS + 256 * k ..` belong to the k-th.
+    plugin_menus: Vec<(HMENU, usize)>,
+    /// The plugin whose callback is running (plugins.rs `each`).
+    calling: usize,
+}
+
+/// A document in the background. A new per-document field of `App` goes here
+/// and in `swap_doc` too.
+struct Doc {
+    edit: HWND,
+    path: Vec<u16>,
+    encoding: Encoding,
+    eol: usize,
+    bars: (bool, bool),
+    disk: Option<text::Stamp>,
+    undo: undo::History,
+}
+
+impl Doc {
+    fn empty() -> Doc {
+        Doc { edit: 0, path: Vec::new(), encoding: Encoding::Utf8, eol: EC_ENDOFLINE_CRLF, bars: (true, true), disk: None, undo: undo::History::default() }
+    }
 }
 
 struct Global(UnsafeCell<Option<App>>);
@@ -232,6 +263,12 @@ fn apply_font() {
     unsafe {
         let f = CreateFontIndirectW(&lf);
         send(a.edit, WM_SETFONT, f as usize, 1);
+        // The documents in the background too: the old font is about to go.
+        for i in 0..app().docs.len() {
+            let e = app().docs[i].edit;
+            if e != 0 { send(e, WM_SETFONT, f as usize, 0); }
+        }
+        let a = app();
         if a.font != 0 { DeleteObject(a.font); }
         a.font = f;
     }
@@ -287,6 +324,13 @@ fn scroll_needed() -> (bool, bool) {
 
 unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let a = app();
+    // A document in the background (or Word Wrap's old control): no plugins,
+    // no history, only the tab stops a new font needs.
+    if h != a.edit {
+        let r = CallWindowProcW(a.edit_proc, h, m, w, l);
+        if m == WM_SETFONT { set_tab_stops(h); }
+        return r;
+    }
     // The control sends itself messages (WM_PASTE for Ctrl+V, say), so only
     // messages from outside the control go to plugins.
     if a.edit_depth == 0 && !a.plugins.is_empty() {
@@ -602,10 +646,17 @@ fn create_edit() -> HWND {
     }
 }
 
-/// Word wrap needs different window styles, so the edit control is rebuilt
-/// with its text, selection, zoom, line-ending mode and dirty flag carried
-/// over. The undo history is n7e pad's own, so it carries on too.
 fn toggle_wrap() {
+    let a = app();
+    a.s.wrap = !a.s.wrap;
+    if !rewrap() { app().s.wrap = !app().s.wrap; }
+}
+
+/// Word wrap needs different window styles, so the current edit control is
+/// rebuilt for `s.wrap`, with its text, selection, zoom, line-ending mode and
+/// dirty flag carried over. The undo history is n7e pad's own, so it carries
+/// on too. False if memory ran out (the old control stays).
+fn rewrap() -> bool {
     let a = app();
     let old = a.edit;
     let (s, e) = get_sel();
@@ -618,8 +669,7 @@ fn toggle_wrap() {
         v.push(0);
         Some(v)
     });
-    let Some(buf) = buf else { return out_of_memory() };
-    a.s.wrap = !a.s.wrap;
+    let Some(buf) = buf else { out_of_memory(); return false };
     a.edit = create_edit();
     unsafe {
         send(a.edit, EM_SETENDOFLINE, a.eol, 0);
@@ -631,8 +681,7 @@ fn toggle_wrap() {
         if !took {
             DestroyWindow(a.edit);
             a.edit = old;
-            a.s.wrap = !a.s.wrap;
-            return;
+            return false;
         }
         drop(buf);
         send(a.edit, EM_SETMODIFY, modified as usize, 0);
@@ -643,6 +692,7 @@ fn toggle_wrap() {
         SetFocus(a.edit);
     }
     update_status(true);
+    true
 }
 
 // ---------------------------------------------------------------- status bar
@@ -980,9 +1030,8 @@ fn save(force_dialog: bool) -> bool {
 }
 
 fn open_dialog() {
-    if !check_save() { return; }
     match filedlg::open(app().hwnd) {
-        filedlg::Outcome::Chosen((p, e)) => { load_file_as(p, e); return; }
+        filedlg::Outcome::Chosen((p, e)) => { open_path(p, e); return; }
         filedlg::Outcome::Cancelled => return,
         filedlg::Outcome::Unavailable => {}
     }
@@ -1001,7 +1050,148 @@ fn open_dialog() {
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_EXPLORER | OFN_ENABLESIZING;
     if unsafe { GetOpenFileNameW(&mut ofn) } == 0 { return; }
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    load_file(buf[..n].to_vec());
+    open_path(buf[..n].to_vec(), None);
+}
+
+// ---------------------------------------------------------------- documents
+//
+// A window holds several documents and shows one. The shown one's state is in
+// `App`'s own fields, so the rest of n7e pad needn't know about the others;
+// they wait in `App.docs`, each with its own hidden edit control, which keeps
+// its text, selection, scroll position, zoom and modified flag.
+
+/// Exchange the current document's state with `docs[i]`'s.
+fn swap_doc(i: usize) {
+    use core::mem::swap;
+    let a = app();
+    let d = &mut a.docs[i];
+    swap(&mut a.edit, &mut d.edit);
+    swap(&mut a.path, &mut d.path);
+    swap(&mut a.encoding, &mut d.encoding);
+    swap(&mut a.eol, &mut d.eol);
+    swap(&mut a.bars, &mut d.bars);
+    swap(&mut a.disk, &mut d.disk);
+    swap(&mut a.undo, &mut d.undo);
+}
+
+/// Document `i`'s edit control and path.
+fn doc_edit(i: usize) -> HWND { let a = app(); if i == a.cur { a.edit } else { a.docs[i].edit } }
+fn doc_path(i: usize) -> &'static [u16] { let a = app(); if i == a.cur { &a.path } else { &a.docs[i].path } }
+
+/// Put the current document away, hidden, leaving its slot's empty state in `App`.
+fn stash_current() {
+    plugins::unlock_text();
+    let a = app();
+    a.undo.end_group();
+    a.undo.seal(); // typing on coming back is a new step
+    a.watcher = None;
+    unsafe {
+        ShowWindow(a.edit, SW_HIDE);
+        // Only the shown control has the original's id, for GetDlgItem and UI Automation.
+        SetWindowLongPtrW(a.edit, GWLP_ID, 0);
+    }
+    swap_doc(a.cur);
+}
+
+/// Show document `i` in place of the current one.
+fn switch_doc(i: usize) {
+    let a = app();
+    if i == a.cur || i >= a.docs.len() { return; }
+    let from = a.cur;
+    stash_current();
+    swap_doc(i);
+    let a = app();
+    a.cur = i;
+    a.last_doc = from;
+    unsafe { SetWindowLongPtrW(a.edit, GWLP_ID, ID_EDIT) };
+    // Word Wrap was turned on or off while it was in the background.
+    let wrapped = unsafe { GetWindowLongPtrW(a.edit, GWL_STYLE) } as u32 & ES_AUTOHSCROLL == 0;
+    if wrapped != a.s.wrap { rewrap(); }
+    unsafe { ShowWindow(app().edit, SW_SHOW) };
+    layout();
+    // Its first look asks about a change made on disk meanwhile.
+    watch();
+    update_title();
+    update_status(true);
+    unsafe { SetFocus(app().edit) };
+    plugins::document_loaded();
+}
+
+/// A new, empty document beside the others, made current; the caller fills it.
+fn add_doc() {
+    let from = app().cur;
+    stash_current();
+    let a = app();
+    a.docs.push(Doc::empty());
+    a.cur = a.docs.len() - 1;
+    a.last_doc = from;
+    a.edit = create_edit();
+    layout();
+}
+
+/// The current document is an empty, unchanged Untitled: open into it, not beside it.
+fn reusable() -> bool {
+    let a = app();
+    a.path.is_empty() && unsafe { GetWindowTextLengthW(a.edit) == 0 && send(a.edit, EM_GETMODIFY, 0, 0) == 0 }
+}
+
+/// The open document with this path, case ignored.
+fn find_doc(path: &[u16]) -> Option<usize> {
+    let f = logic::fold_table();
+    let same = |p: &[u16]| p.len() == path.len() && p.iter().zip(path).all(|(&x, &y)| f[x as usize] == f[y as usize]);
+    (0..app().docs.len()).find(|&i| !doc_path(i).is_empty() && same(doc_path(i)))
+}
+
+/// Open `path` beside the open documents, or show it if it is open already;
+/// `forced` (an encoding picked in the Open dialog) then reloads it in that one.
+fn open_path(path: Vec<u16>, forced: Option<Encoding>) {
+    if let Some(i) = find_doc(&path) {
+        switch_doc(i);
+        if forced.is_some() && check_save() { load_file_as(path, forced); }
+        return;
+    }
+    let fresh = !reusable();
+    if fresh { add_doc(); }
+    // An error has been shown: don't leave an empty document behind.
+    if !load_file_as(path, forced) && fresh && reusable() { close_doc(false); }
+}
+
+/// File > Close: close the current document (asking to save it, if `ask`) and
+/// show the last one shown, or a neighbour. The last one left is emptied instead.
+fn close_doc(ask: bool) {
+    if ask && !check_save() { return; }
+    let a = app();
+    let n = a.docs.len();
+    if n == 1 { new_document(); return; }
+    let gone = a.cur;
+    let next = if a.last_doc < n && a.last_doc != gone { a.last_doc } else if gone + 1 < n { gone + 1 } else { gone - 1 };
+    switch_doc(next);
+    let a = app();
+    let d = a.docs.remove(gone);
+    if a.cur > gone { a.cur -= 1; }
+    a.last_doc = usize::MAX;
+    unsafe { DestroyWindow(d.edit) };
+}
+
+/// Ctrl+Tab: back to the document shown before this one, or else the next.
+fn last_doc() {
+    let a = app();
+    let n = a.docs.len();
+    if n < 2 { return; }
+    switch_doc(if a.last_doc < n && a.last_doc != a.cur { a.last_doc } else { (a.cur + 1) % n });
+}
+
+/// Closing the window: ask about each document with unsaved changes, showing
+/// it first. False if the user cancelled.
+fn check_save_all() -> bool {
+    if !check_save() { return false; }
+    for i in 0..app().docs.len() {
+        if i != app().cur && unsafe { send(doc_edit(i), EM_GETMODIFY, 0, 0) } != 0 {
+            switch_doc(i);
+            if !check_save() { return false; }
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------- find / replace
@@ -1306,7 +1496,9 @@ fn init_menu() {
 fn command(id: u16) {
     let a = app();
     match id {
-        IDM_NEW => if check_save() { new_document() },
+        IDM_NEW => { if !reusable() { add_doc(); } new_document(); }
+        IDM_CLOSE => close_doc(true),
+        IDM_LASTDOC => last_doc(),
         IDM_NEWWINDOW => new_window(),
         IDM_OPEN => open_dialog(),
         IDM_SAVE => { save(false); }
@@ -1334,8 +1526,9 @@ fn command(id: u16) {
         IDM_ZOOMRESET => set_zoom(100),
         IDM_HELP => open_url("https://github.com/cwn-dev/n7e_pad"),
         IDM_ABOUT => about(),
-        _ => {}
+        _ => plugins::command(id),
     }
+    let a = app();
     if a.edit != 0 && id != IDM_EXIT && id != IDM_FIND && id != IDM_REPLACE { unsafe { SetFocus(a.edit) }; }
 }
 
@@ -1354,6 +1547,7 @@ fn build_menu() -> HMENU {
         add(f, IDM_OPEN, "&Open...\tCtrl+O");
         add(f, IDM_SAVE, "&Save\tCtrl+S");
         add(f, IDM_SAVEAS, "Save &As...\tCtrl+Shift+S");
+        add(f, IDM_CLOSE, "&Close\tCtrl+F4");
         sep(f);
         add(f, IDM_EXIT, "E&xit");
         pop(bar, f, "&File");
@@ -1428,6 +1622,8 @@ fn build_accel() -> HACCEL {
         ACCEL { fVirt: c, key: VK_NUMPAD0, cmd: IDM_ZOOMRESET },
         // Not the original's: there Shift+Tab types a tab, like Tab.
         ACCEL { fVirt: FVIRTKEY | FSHIFT, key: VK_TAB, cmd: IDM_OUTDENT },
+        ACCEL { fVirt: c, key: VK_TAB, cmd: IDM_LASTDOC },
+        ACCEL { fVirt: c, key: VK_F4, cmd: IDM_CLOSE },
     ];
     unsafe { CreateAcceleratorTableW(t.as_ptr(), t.len() as i32) }
 }
@@ -1468,7 +1664,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
         }
         WM_CHECK_FILE => { check_file(); 0 }
         WM_SETFOCUS => { if a.edit != 0 { SetFocus(a.edit); } 0 }
-        WM_INITMENUPOPUP => { init_menu(); 0 }
+        WM_INITMENUPOPUP => { init_menu(); plugins::menu_opening(w as HMENU); 0 }
         WM_COMMAND => {
             if l != 0 && l == a.edit {
                 match hiword(w) {
@@ -1495,7 +1691,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             let n = DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32) as usize;
             DragFinish(hdrop);
             SetForegroundWindow(h);
-            if n > 0 && check_save() { load_file(buf[..n].to_vec()); }
+            if n > 0 { open_path(buf[..n].to_vec(), None); }
             0
         }
         WM_DPICHANGED => {
@@ -1505,11 +1701,11 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             layout();
             0
         }
-        WM_QUERYENDSESSION => check_save() as isize,
+        WM_QUERYENDSESSION => check_save_all() as isize,
         // Logoff or shutdown ends the process without a WM_CLOSE.
         WM_ENDSESSION => { if w != 0 { save_settings(); plugins::shutdown(); } 0 }
         WM_CLOSE => {
-            if check_save() {
+            if check_save_all() {
                 save_settings();
                 DestroyWindow(h);
             }
@@ -1562,6 +1758,7 @@ fn main() {
             caret_block: false, bars: (true, true), disk: None, watcher: None, active: false,
             minimized: false, recheck: false, loaded_in_plugin: false,
             undo: undo::History::default(), undo_busy: false,
+            docs: vec![Doc::empty()], cur: 0, last_doc: usize::MAX, plugin_menus: Vec::new(), calling: 0,
         });
         let a = app();
 

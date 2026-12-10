@@ -16,8 +16,9 @@
 //!
 //! - **Versions.** Both structs start with `size` and `version`. The host
 //!   skips a plugin whose `version` differs from its own [`API_VERSION`] or
-//!   whose `size` is smaller than it expects; a plugin should do the same with
-//!   the `HostApi` it is given.
+//!   whose `size` is too small for the fields every plugin has; a plugin
+//!   should do the same with the `HostApi` it is given. Fields marked "added
+//!   later" are used only when `size` covers them.
 //! - **Memory.** Neither side frees the other's memory. Strings cross as
 //!   (pointer, length) pairs and the receiver copies what it wants to keep.
 //! - **Threads.** Everything happens on the UI thread. Host functions may only
@@ -159,7 +160,34 @@ pub struct HostApi {
     /// group on undo and redo and when a document is opened or created, and
     /// Save starts a new step within it.
     pub undo_group: extern "C" fn(ctx: *mut c_void, open: bool),
+
+    // ---- documents (added later: check `size`). A window holds several
+    // documents and shows one, the current one, which every function above
+    // works on. Indices run from 0 in the order they were opened, and change
+    // when one is closed: ask again in each callback.
+    /// How many documents are open (at least 1).
+    pub doc_count: extern "C" fn(ctx: *mut c_void) -> usize,
+    /// The index of the document shown.
+    pub doc_current: extern "C" fn(ctx: *mut c_void) -> usize,
+    /// Document `i`'s full path; empty for Untitled or an index out of range.
+    /// Valid until the callback returns.
+    pub doc_path: extern "C" fn(ctx: *mut c_void, i: usize) -> Utf16,
+    /// Document `i` has unsaved changes.
+    pub doc_modified: extern "C" fn(ctx: *mut c_void, i: usize) -> bool,
+    /// Show document `i`. Plugins hear `on_document_loaded` once the callback returns.
+    pub switch_doc: extern "C" fn(ctx: *mut c_void, i: usize),
+    /// Add a menu titled `title` to the menu bar, before Help, and return it
+    /// (an `HMENU`; null if none could be made). Fill it with `AppendMenuW`,
+    /// giving items ids from `*first_id` to `*first_id + 255`: choosing one
+    /// calls `on_command` with the id less `*first_id`. Other ids may be the
+    /// host's own commands, such as `CMD_LAST_DOC`. The host calls `on_menu`
+    /// before showing it. Call it from a callback, not from `n7e_plugin_init`.
+    pub add_menu: extern "C" fn(ctx: *mut c_void, title: Utf16, first_id: *mut u32) -> *mut c_void,
 }
+
+/// A host command a plugin's menu item can carry: show the last document
+/// shown (Ctrl+Tab).
+pub const CMD_LAST_DOC: u32 = 1004;
 
 /// What a plugin offers the host.
 #[repr(C)]
@@ -173,11 +201,18 @@ pub struct PluginApi {
     /// handled, with `*result` set; false lets later plugins and then the
     /// edit control handle it.
     pub on_message: extern "C" fn(msg: u32, wparam: usize, lparam: isize, result: *mut isize) -> bool,
-    /// A document was opened or created (also called once after loading).
+    /// A document was opened or created, or another one is now shown (also
+    /// called once after loading).
     pub on_document_loaded: extern "C" fn(),
     /// The window is closing, or the Windows session is ending. Called once;
     /// the host calls the plugin for nothing after it.
     pub shutdown: extern "C" fn(),
+
+    // ---- added later: the host checks `size` before using these
+    /// An item of a menu from `HostApi::add_menu` was chosen: its id less `first_id`.
+    pub on_command: Option<extern "C" fn(id: u32)>,
+    /// A menu from `HostApi::add_menu` (an `HMENU`) is about to be shown.
+    pub on_menu: Option<extern "C" fn(menu: *mut c_void)>,
 }
 
 // The host and plugins keep these in statics; they only hold pointers to

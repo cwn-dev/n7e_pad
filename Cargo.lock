@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "n7e_files"
+version = "1.0.0"
+dependencies = [
+ "n7e_plugin_api",
+]
+
+[[package]]
 name = "n7e_lines"
 version = "1.0.0"
 dependencies = [

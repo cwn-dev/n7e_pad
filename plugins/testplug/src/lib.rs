@@ -4,6 +4,7 @@
 //! - `refuse`: `n7e_plugin_init` returns null.
 //! - `old`: returns a `PluginApi` with the wrong version.
 //! - `short`: returns a `PluginApi` whose `size` is too small.
+//! - `v1`: loads, with a `PluginApi` as small as before `on_command` was added.
 //! - anything else: loads, and turns every typed `!` into `?`, so a test can
 //!   see that messages reach a plugin and that plugins run in load order.
 
@@ -19,10 +20,13 @@ const API: PluginApi = PluginApi {
     on_message,
     on_document_loaded,
     shutdown,
+    on_command: None,
+    on_menu: None,
 };
 static GOOD: PluginApi = API;
 static OLD: PluginApi = PluginApi { version: API_VERSION + 1000, ..API };
 static SHORT: PluginApi = PluginApi { size: 8, ..API };
+static V1: PluginApi = PluginApi { size: core::mem::offset_of!(PluginApi, on_command) as u32, ..API };
 
 /// # Safety
 /// `host` must outlive the plugin.
@@ -33,6 +37,7 @@ pub unsafe extern "C" fn n7e_plugin_init(host: *const HostApi, _api_version: u32
         Ok("refuse") => core::ptr::null(),
         Ok("old") => &OLD,
         Ok("short") => &SHORT,
+        Ok("v1") => &V1,
         _ => &GOOD,
     }
 }
