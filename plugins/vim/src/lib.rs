@@ -203,6 +203,8 @@ extern "C" fn shutdown() {}
 fn key(k: u16) -> bool {
     let h = st().host;
     let before = st().vim.mode;
+    // `.` feeds its keys through here again: they belong to its group.
+    let outer = !st().vim.replaying;
     let out = if before == Mode::Insert && k != engine::ESC && st().vim.cmdline.is_none() {
         // Typing: the engine only records the key, so ask the host for nothing.
         st().vim.feed(k, &Ctx { t: &[], caret: 0, nl: &[], page: 1, clip: &clipboard })
@@ -211,7 +213,11 @@ fn key(k: u16) -> bool {
         let ctx = Ctx { t: text(), caret: caret(), nl, page: (h.visible_lines)(h.ctx).max(1), clip: &clipboard };
         st().vim.feed(k, &ctx)
     };
+    // One command, one undo step; an insert keeps its group open until Esc.
+    let group = outer && before != Mode::Insert && !out.effects.is_empty();
+    if group { (h.undo_group)(h.ctx, true); }
     for e in out.effects { apply(e); }
+    if outer && st().vim.mode != Mode::Insert && (group || before == Mode::Insert) { (h.undo_group)(h.ctx, false); }
     refresh(Some(before));
     !out.pass
 }
@@ -222,10 +228,9 @@ fn apply(e: Effect) {
     match e {
         Effect::Edit(s, e, t) => (h.replace)(c, s, e, Utf16::new(&t)),
         Effect::Select(anchor, caret) => set_selection(anchor, caret),
-        Effect::Undo => {
-            // The edit control's undo is one level that toggles, so u then
-            // Ctrl+R (or u again) redoes. Collapse what it selects.
-            (h.undo)(c);
+        Effect::Undo | Effect::Redo => {
+            if matches!(e, Effect::Undo) { (h.undo)(c) } else { (h.redo)(c) }
+            // The caret goes where the change was: collapse what the host selects.
             let (s, _) = selection();
             let p = engine::clamp(text(), s);
             set_selection(p, p);

@@ -40,6 +40,8 @@ static HOST: HostApi = HostApi {
     set_caret: h_set_caret,
     call_edit: h_call_edit,
     edit_window: h_edit_window,
+    redo: h_redo,
+    undo_group: h_undo_group,
 };
 
 /// Load `<exe dir>\plugins\*.dll`. With no plugins folder this costs one
@@ -216,7 +218,17 @@ extern "C" fn h_set_selection(_: *mut c_void, anchor: usize, caret: usize) { set
 
 extern "C" fn h_undo(_: *mut c_void) {
     unlock_text();
-    unsafe { send(app().edit, WM_UNDO, 0, 0) };
+    undo_redo(false);
+}
+
+extern "C" fn h_redo(_: *mut c_void) {
+    unlock_text();
+    undo_redo(true);
+}
+
+extern "C" fn h_undo_group(_: *mut c_void, open: bool) {
+    let u = &mut app().undo;
+    if open { u.begin_group() } else { u.end_group() }
 }
 
 extern "C" fn h_save(_: *mut c_void) -> bool {

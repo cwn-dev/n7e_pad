@@ -25,8 +25,8 @@
 //! - **Re-entrancy.** The host never calls a plugin back while one of its
 //!   callbacks is running, even if a host function it calls shows a dialog.
 //! - **Keystrokes.** `on_message` only sees messages sent to the edit control
-//!   from outside it. The control sends itself messages too (it undoes typing
-//!   by sending itself backspaces); those never reach plugins.
+//!   from outside it. The control sends itself messages too (`WM_PASTE` for
+//!   Ctrl+V); those never reach plugins.
 //! - **Crashes.** A plugin runs in the editor's process with no sandbox. If it
 //!   crashes or panics, the editor goes down with it.
 #![no_std]
@@ -112,13 +112,14 @@ pub struct HostApi {
     pub visible_lines: extern "C" fn(ctx: *mut c_void) -> usize,
 
     // ---- change
-    /// Replace `[start, end)` with `text` as one undoable step. The caret ends
-    /// up after the new text.
+    /// Replace `[start, end)` with `text` as one undoable step (or part of
+    /// the open group's, see `undo_group`). The caret ends up after the new text.
     pub replace: extern "C" fn(ctx: *mut c_void, start: usize, end: usize, text: Utf16),
     /// Select from `anchor` to `caret` (equal values just place the caret)
     /// and scroll the caret into view.
     pub set_selection: extern "C" fn(ctx: *mut c_void, anchor: usize, caret: usize),
-    /// The edit control's undo. It has one level, so a second undo redoes.
+    /// Undo the last step. The host keeps many (Edit > Undo); a host without
+    /// `redo` had the edit control's single level, where a second undo redoes.
     pub undo: extern "C" fn(ctx: *mut c_void),
     /// Save as File > Save does (may show dialogs). Returns true if saved.
     pub save: extern "C" fn(ctx: *mut c_void) -> bool,
@@ -149,6 +150,15 @@ pub struct HostApi {
     /// replaces the control, so ask again in each callback. Messages sent to
     /// it reach n7e pad and the plugins, unless sent from inside a callback.
     pub edit_window: extern "C" fn(ctx: *mut c_void) -> *mut c_void,
+    /// Redo the step the last `undo` undid, if nothing has changed since.
+    pub redo: extern "C" fn(ctx: *mut c_void),
+    /// `open` true: from now on every change, the plugin's own and the user's
+    /// typing alike, joins one undo step, until it is called with `open`
+    /// false. Use it to make a command and the typing after it come out as
+    /// one step, as Vim's `cw` does. Groups don't nest. The host also ends the
+    /// group on undo and redo and when a document is opened or created, and
+    /// Save starts a new step within it.
+    pub undo_group: extern "C" fn(ctx: *mut c_void, open: bool),
 }
 
 /// What a plugin offers the host.

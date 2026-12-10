@@ -25,6 +25,7 @@ A Rust rewrite of Windows 10 Notepad. Same menus, shortcuts and file handling as
 - UTF-8, UTF-16 and ANSI are detected on open and preserved on save, or picked in the Open and Save As dialogs' Encoding box.
 - Files are saved in place, so permissions, attributes and hard links are kept.
 - Find with wrap-around, Replace (Replace All is a single undo step) and Go To.
+- Undo and redo many steps back and forth (Ctrl+Z, Ctrl+Y).
 - Zoom, word wrap, font selection and a status bar.
 - Plugins: DLLs dropped into a `plugins` folder next to the exe. Vim keys come as one (see [Vim keys](#vim-keys) and [Plugins](#plugins)).
 
@@ -48,6 +49,7 @@ If you clone the repository and build the `main` branch, you get the latest v2 f
 
 - **Vim keys**: Normal, Insert and Visual modes, motions, operators, text objects, registers (`"+` is the Windows clipboard), `.` repeat, search and `:` commands, with a block cursor and the mode shown in the status bar. See [Vim keys](#vim-keys).
 - **Plugins**: DLLs dropped into a `plugins` folder next to the exe add features; Vim keys is the first. See [Plugins](#plugins).
+- **Undo and redo** go back up to 10,000 steps and forward again: **Edit > Undo** (Ctrl+Z) and **Edit > Redo** (Ctrl+Y or Ctrl+Shift+Z). Typing comes back a word at a time, a run of Backspaces or Deletes as one step, and every other change (paste, cut, Replace All, Tab on lines) as one step each. Undoing back to the last save clears the `*` in the title, and Word Wrap no longer loses the history.
 
 ## Install
 
@@ -85,7 +87,7 @@ Vim keys are a plugin, `vim.dll`. They are on when `plugins\vim.dll` sits next t
 | Motions | `h j k l`, arrows, `w b e W B E`, `0 ^ $`, `gg G`, `{ }`, `%`, `f F t T ; ,`, `Enter + -`, counts (`3w`) |
 | Operators | `d c y > < g~ gu gU` with any motion or text object, doubled for whole lines (`dd`, `>>`) |
 | Text objects | `iw aw iW aW`, `i" a" i' a'`, `i( a( ib`, `i[ a[`, `i{ a{ iB`, `i< a<` |
-| Edits | `x X s S D C Y r J ~ p P`, `.` repeat, `u` undo |
+| Edits | `x X s S D C Y r J ~ p P`, `.` repeat, `u` undo, `Ctrl+R` redo (both with counts) |
 | Registers | `"x` before a yank, delete, change or put: `"a`–`"z` (`"A`–`"Z` append), `"0` (last yank), `"1`–`"9` (deletes of a line or more), `"-` (smaller deletes), `"_` (discard), `"+` and `"*` (the Windows clipboard) |
 | Search | `/ ? n N * #` (plain text, wraps around) |
 | Scrolling | `Ctrl+D Ctrl+U Ctrl+B`, `zz zt zb` |
@@ -98,7 +100,7 @@ Vim keys are a plugin, `vim.dll`. They are on when `plugins\vim.dll` sits next t
 
 Limits, mostly set by the Windows edit control underneath:
 
-- Undo is one level deep. `u` undoes the last change (an insert and its typing count as one), and `u` again or `Ctrl+R` redoes it.
+- `u` undoes one command at a time, as Vim does (an insert and its typing count as one), and `Ctrl+R` redoes. The history is the editor's, so Edit > Undo and Redo and `Ctrl+Z` step through the same changes. It has no branches (`g-`, `:undolist`).
 - Yanks and deletes reach the Windows clipboard only through `"+` or `"*`. In Normal and Insert mode `Ctrl+C`, `Ctrl+X`, `Ctrl+V` and `Ctrl+Z` keep their Windows meaning. In Visual mode the first three copy, cut or paste over the selection as `"+y`, `"+d` and `"+p` do, `Ctrl+Z` undoes, and each returns to Normal mode. Every Notepad shortcut (`Ctrl+F`, `Ctrl+S`, …) still works.
 - Search and `:s` match plain text, not regular expressions.
 - `:set` has only the on/off options above: no `:set nu!` toggles, `:set nu?` or values such as `tabstop=4`. In a vimrc, a `set` inside an `if` block always runs.
@@ -115,7 +117,7 @@ Line numbers are a plugin too, `lines.dll`: with `plugins\lines.dll` in place, e
 Writing one: a plugin exports a single C function, `n7e_plugin_init`, and talks to the editor through two tables of function pointers, so it can be written in Rust, C, Zig or anything else that builds a DLL. The editor gives the plugin:
 
 - read access to the text, caret, selection, line ending and visible line count;
-- undoable edits, selection, undo, save, close, scrolling and word wrap;
+- undoable edits, selection, undo and redo (and grouping several changes into one undo step), save, close, scrolling and word wrap;
 - the first status-bar part (or the title bar for a prompt) and the caret shape;
 - a way to pass a message on to the edit control, for example to type a key;
 - the edit control's window, for drawing in it.
@@ -133,6 +135,7 @@ The plugin gets the keystrokes and mouse clicks sent to the text area, and a cal
 - There is no Send Feedback item in the Help menu.
 - The title bar always shows the file's extension (`file.txt`), even when Explorer hides known extensions.
 - There is no printing: the File menu has no Page Setup or Print (Ctrl+P) items, and the command line has no `/p` switch.
+- Undo goes back up to 10,000 steps, and Edit > Redo (Ctrl+Y, Ctrl+Shift+Z) goes forward again. Undoing back to the saved text clears the modified mark, and Word Wrap keeps the history. The original has one level of undo, where a second Undo redoes, and Word Wrap clears it.
 - When another program changes the open file, n7e pad asks whether to reload it: at once if n7e pad is in front, otherwise when you switch back to it. Yes loads the new version. No keeps your text and marks it unsaved (`*` in the title bar), so Save writes it over the other program's version. Saving over a change you haven't been asked about asks first. The original never notices.
 
 ---

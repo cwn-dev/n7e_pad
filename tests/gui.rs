@@ -554,6 +554,113 @@ fn undo_reverts_typing() {
     pad.close_discarding();
 }
 
+/// The history goes back many steps (typing a word at a time) and forward
+/// again, and a new change drops what was undone.
+#[test]
+fn undo_and_redo_go_many_steps() {
+    let pad = Pad::empty();
+    pad.wait_visible();
+    assert!(!pad.can_undo() && !pad.can_redo());
+    pad.type_text("one two three");
+    pad.type_text("\u{8}\u{8}");
+    assert_eq!(pad.text(), "one two thr");
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "one two three", "the backspaces are one step");
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "one two ");
+    // Ctrl+Z, as the edit control gets it, is the same undo.
+    pad.type_text("\u{1A}");
+    assert_eq!(pad.text(), "one ");
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "");
+    assert!(!pad.can_undo() && pad.can_redo());
+    assert!(!pad.modified() && !pad.title().starts_with('*'), "back to the unchanged document");
+    pad.command(IDM_REDO);
+    assert_eq!((pad.text().as_str(), pad.sel()), ("one ", (4, 4)));
+    assert!(pad.modified() && pad.title().starts_with('*'));
+    assert_eq!(send(pad.edit(), EM_REDO, 0, 0), 1);
+    pad.command(IDM_REDO);
+    pad.command(IDM_REDO);
+    assert_eq!(pad.text(), "one two thr");
+    assert!(!pad.can_redo());
+    assert_eq!(send(pad.edit(), EM_REDO, 0, 0), 0, "nothing more to redo");
+    // Typing after an undo: the undone step can't come back.
+    pad.command(IDM_UNDO);
+    pad.type_text("ee!");
+    assert_eq!(pad.text(), "one two threeee!");
+    assert!(!pad.can_redo());
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "one two three");
+    pad.close_discarding();
+}
+
+/// Undoing back to the saved text clears the modified flag (and the `*`).
+#[test]
+fn undo_back_to_the_saved_text_is_unmodified() {
+    let d = TempDir::new("undosaved");
+    let p = d.file("s.txt", b"abc");
+    let pad = Pad::open(&p);
+    pad.wait_visible();
+    pad.caret_to_end();
+    pad.type_text("d");
+    pad.command(IDM_SAVE);
+    assert!(!pad.modified());
+    pad.type_text("e");
+    assert!(pad.modified());
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "abcd");
+    assert!(!pad.modified() && pad.title() == "s.txt - n7e_pad", "typing after Save is a new step");
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "abc");
+    assert!(pad.modified() && pad.title().starts_with('*'));
+    pad.command(IDM_REDO);
+    assert!(!pad.modified());
+    pad.close_discarding();
+}
+
+/// Word Wrap rebuilds the edit control; the history carries on. A change
+/// made from outside (WM_SETTEXT) can't be undone and ends it.
+#[test]
+fn undo_history_survives_word_wrap() {
+    let pad = Pad::empty();
+    pad.wait_visible();
+    pad.type_text("one two");
+    pad.command(IDM_WRAP);
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "one ");
+    pad.command(IDM_WRAP);
+    pad.command(IDM_REDO);
+    assert_eq!(pad.text(), "one two");
+    set_text(pad.edit(), "new text");
+    assert!(!pad.can_undo() && !pad.can_redo());
+    pad.close_discarding();
+}
+
+/// Delete, the Delete key and Tab on lines are steps of their own, undone in order.
+#[test]
+fn undo_steps_through_deletes_and_commands() {
+    let d = TempDir::new("undocmds");
+    let pad = Pad::open(&d.file("c.txt", b"alpha beta gamma"));
+    pad.wait_visible();
+    pad.set_sel(0, 6);
+    pad.command(IDM_DELETE);
+    assert_eq!(pad.text(), "beta gamma");
+    pad.set_sel(4, 4);
+    for _ in 0..3 { send(pad.edit(), WM_KEYDOWN, 0x2E, 1); } // Delete
+    assert_eq!(pad.text(), "betamma");
+    pad.command(IDM_SELECTALL);
+    pad.type_text("\t");
+    assert_eq!(pad.text(), "\tbetamma");
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "betamma");
+    pad.command(IDM_UNDO);
+    assert_eq!((pad.text().as_str(), pad.sel()), ("beta gamma", (4, 4)), "the Deletes are one step");
+    pad.command(IDM_UNDO);
+    assert_eq!((pad.text().as_str(), pad.sel()), ("alpha beta gamma", (0, 6)), "the deleted text is selected again");
+    assert!(!pad.modified());
+    pad.close_discarding();
+}
+
 #[test]
 fn ctrl_backspace_deletes_the_previous_word() {
     let d = TempDir::new("ctrlbs");
@@ -1081,15 +1188,14 @@ fn vim_hears_of_a_reload_during_its_own_save() {
     pad.close_discarding();
 }
 
-/// The edit control has one level of undo and undoes typing by sending itself
-/// backspaces; Vim must not swallow those, and an insert command plus what was
-/// typed should come back out as one step.
+/// An insert command plus what was typed comes back out as one step, as does
+/// each other command.
 #[test]
 fn vim_undo_reverts_whole_commands() {
     let vim = Install::with_vim("vimundo");
     let d = TempDir::new("vimundofiles");
     let start = "one two\r\nthree\r\n";
-    for keys in ["itop\u{1B}", "Atop\u{1B}", "cwnew\u{1B}", "ccnew\u{1B}", "otop\u{1B}", "jOtop\u{1B}", "x", "dd", "jdd", "itop\u{1B}0"] {
+    for keys in ["itop\u{1B}", "Atop\u{1B}", "cwnew\u{1B}", "ccnew\u{1B}", "otop\u{1B}", "Otop\u{1B}", "jOtop\u{1B}", "x", "dd", "jdd", "itop\u{1B}0"] {
         let p = d.file("u.txt", start.as_bytes());
         let pad = vim.launch(&format!("\"{}\"", p.display()), None);
         pad.wait_visible();
@@ -1099,6 +1205,29 @@ fn vim_undo_reverts_whole_commands() {
         assert_eq!(pad.text(), start, "u after {keys:?}");
         pad.close_discarding();
     }
+}
+
+/// `u` goes back several changes, `Ctrl+R` forward again, and a count
+/// repeats either.
+#[test]
+fn vim_undo_and_redo_go_many_steps() {
+    let vim = Install::with_vim("vimredo");
+    let d = TempDir::new("vimredofiles");
+    let p = d.file("r.txt", b"one two three\r\n");
+    let pad = vim.launch(&format!("\"{}\"", p.display()), None);
+    pad.wait_visible();
+    pad.type_text("xxAend\u{1B}");
+    assert_eq!(pad.text(), "e two threeend\r\n");
+    pad.type_text("u");
+    assert_eq!(pad.text(), "e two three\r\n");
+    pad.type_text("2u");
+    assert_eq!(pad.text(), "one two three\r\n");
+    pad.type_text("\u{12}");
+    assert_eq!(pad.text(), "ne two three\r\n");
+    pad.type_text("2\u{12}");
+    assert_eq!(pad.text(), "e two threeend\r\n");
+    assert!(!pad.can_redo());
+    pad.close_discarding();
 }
 
 /// `.` types the insert again through `call_edit`, which keeps n7e pad's own
@@ -1198,7 +1327,7 @@ fn plugin_sees_keystrokes() {
     pad.wait_visible();
     pad.type_text("a!b");
     assert_eq!(pad.text(), "a?b");
-    // Undo works as usual (the control's own backspaces bypass plugins).
+    // Typing changed by a plugin is still one undo step.
     pad.command(IDM_UNDO);
     assert_eq!(pad.text(), "");
     assert_eq!(about_plugins(&pad), "Plugins:\n    Test plugin (testplug.dll)");

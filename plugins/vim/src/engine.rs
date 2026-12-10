@@ -40,6 +40,9 @@ const fn ctrl(c: u8) -> u16 { (c & 0x1F) as u16 }
 
 /// The largest count a command takes (`3dw` multiplies its two counts).
 const MAX_COUNT: usize = 1_000_000;
+/// `u` and `Ctrl+R` with a count step at most this far: the host keeps no
+/// more steps than this (`MAX_STEPS` in n7e pad's `undo.rs`).
+const MAX_UNDO: usize = 10_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode { Normal, Insert, Visual, VisualLine }
@@ -54,6 +57,7 @@ pub enum Effect {
     /// Set the selection: (anchor, caret). Equal values place the caret.
     Select(usize, usize),
     Undo,
+    Redo,
     Save,
     /// Close the window; `true` discards unsaved changes (`:q!`).
     Quit(bool),
@@ -790,7 +794,10 @@ impl Vim {
             out.effects.push(Effect::Scroll(Scroll::Lines(if down { lines as isize } else { -(lines as isize) })));
             return Some(false);
         }
-        if key == ctrl(b'R') { out.effects.push(Effect::Undo); return Some(false); }
+        if key == ctrl(b'R') {
+            out.effects.extend(core::iter::repeat_with(|| Effect::Redo).take(n.min(MAX_UNDO)));
+            return Some(false);
+        }
         if key > 127 { return Some(false); }
         match key as u8 {
             b'i' => { self.mode = Mode::Insert; sel(out, cur); }
@@ -805,8 +812,8 @@ impl Vim {
             b'O' => {
                 self.mode = Mode::Insert;
                 // Break the line above at its end rather than this one at its
-                // start: the edit control then merges the line break and the
-                // typing into one undo step, as it does for `o`.
+                // start, as `o` does. (The host's undo group makes the line
+                // break and the typing one step either way.)
                 match prev_line(t, cur) {
                     Some(p) => {
                         let e = line_end(t, p);
@@ -860,7 +867,10 @@ impl Vim {
                     sel(out, p);
                 }
             }
-            b'u' => { out.effects.push(Effect::Undo); return Some(false); }
+            b'u' => {
+                out.effects.extend(core::iter::repeat_with(|| Effect::Undo).take(n.min(MAX_UNDO)));
+                return Some(false);
+            }
             b'.' => {
                 if self.last_change.is_empty() { return Some(false); }
                 let mut keys = Vec::new();
@@ -2013,6 +2023,20 @@ mod tests {
         let mut b = Buf::new("abc");
         let out = b.v.feed(b'u' as u16, &Ctx { t: &b.t, caret: 0, nl: &[LF], page: 20, clip: &Vec::new });
         assert_eq!(out.effects, vec![Effect::Undo]);
+        let out = b.v.feed(ctrl(b'R'), &Ctx { t: &b.t, caret: 0, nl: &[LF], page: 20, clip: &Vec::new });
+        assert_eq!(out.effects, vec![Effect::Redo]);
+    }
+
+    /// A count undoes or redoes that many steps, up to the host's limit.
+    #[test] fn undo_and_redo_take_a_count() {
+        let mut b = Buf::new("abc");
+        let feed = |b: &mut Buf, k: u16| b.v.feed(k, &Ctx { t: &b.t, caret: 0, nl: &[LF], page: 20, clip: &Vec::new }).effects;
+        feed(&mut b, b'3' as u16);
+        assert_eq!(feed(&mut b, b'u' as u16), (0..3).map(|_| Effect::Undo).collect::<Vec<_>>());
+        feed(&mut b, b'2' as u16);
+        assert_eq!(feed(&mut b, ctrl(b'R')), (0..2).map(|_| Effect::Redo).collect::<Vec<_>>());
+        for d in "99999999".bytes() { feed(&mut b, d as u16); }
+        assert_eq!(feed(&mut b, b'u' as u16).len(), MAX_UNDO);
     }
 
     /// In Normal and Insert mode the edit control gets Ctrl+C, Ctrl+V, Ctrl+X and Ctrl+Z.

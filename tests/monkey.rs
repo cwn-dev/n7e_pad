@@ -36,7 +36,7 @@ fn seed() -> u64 {
 
 const VK_KEYS: &[usize] = &[0x25, 0x26, 0x27, 0x28, 0x24, 0x23, 0x2E, 0x21, 0x22]; // arrows, Home, End, Del, PgUp, PgDn
 const CHARS: &[char] = &['a', 'Z', ' ', '\t', '\r', '\u{7F}', '\u{8}', 'é', 'Σ', '中', '.', '_', '\u{FEFF}'];
-const COMMANDS: &[u16] = &[IDM_UNDO, IDM_SELECTALL, IDM_DELETE, IDM_TIMEDATE, IDM_WRAP, IDM_STATUSBAR,
+const COMMANDS: &[u16] = &[IDM_UNDO, IDM_REDO, IDM_SELECTALL, IDM_DELETE, IDM_TIMEDATE, IDM_WRAP, IDM_STATUSBAR,
                            IDM_ZOOMIN, IDM_ZOOMOUT, IDM_ZOOMRESET, IDM_OUTDENT];
 
 /// Vim commands, motions and operators, plus Esc and Enter. No ':' so the
@@ -62,7 +62,8 @@ fn run(vim: bool) {
     let mut r = Rng(seed);
 
     let d = TempDir::new(if vim { "monkey_vim" } else { "monkey" });
-    let p = d.file("monkey.txt", "start\nline two\r\nthree (a [b] \"c\")\n".as_bytes());
+    let start = "start\nline two\r\nthree (a [b] \"c\")\n";
+    let p = d.file("monkey.txt", start.as_bytes());
     let key = new_key();
     // With Vim keys, run a copy of the exe that has plugins\vim.dll beside it.
     let install = if vim { Some(Install::with_vim("monkey_vim_exe")) } else { None };
@@ -116,6 +117,18 @@ fn run(vim: bool) {
     assert!(!pad.has_message_box());
     let saved = String::from_utf8(std::fs::read(&p).unwrap()).expect("saved as UTF-8");
     assert!(saved == on_screen, "saved file differs from the editor (seed {seed:#x})");
+
+    // Every change went into the undo history: undoing them all gives back the
+    // file as it started (unless the history filled up and dropped the oldest
+    // steps: it holds 10,000, MAX_STEPS in undo.rs), and redoing as many the
+    // text as saved. (Not redoing all: the monkey's last command may have been
+    // Undo, which leaves a step to redo past the saved text.)
+    let mut n = 0;
+    while pad.can_undo() && n < 50_000 { pad.command(IDM_UNDO); n += 1; }
+    assert!(n >= 10_000 || pad.text() == start, "undoing everything doesn't give back the start (seed {seed:#x})");
+    for _ in 0..n { pad.command(IDM_REDO); }
+    assert!(pad.text() == on_screen, "redoing what was undone doesn't give back the end (seed {seed:#x})");
+    assert!(!pad.modified(), "back where it was saved (seed {seed:#x})");
     pad.close_discarding();
     reg_delete(&key);
 }

@@ -161,8 +161,8 @@ static PLUGIN: PluginApi = PluginApi {
 pub unsafe extern "C" fn n7e_plugin_init(host: *const HostApi, api_version: u32) -> *const PluginApi {
     if host.is_null() || api_version != API_VERSION { return null(); }
     let host = &*host;
-    // Needs edit_window, the last field.
-    if host.version != API_VERSION || (host.size as usize) < core::mem::size_of::<HostApi>() { return null(); }
+    // Needs edit_window, the last field before the undo history's.
+    if host.version != API_VERSION || (host.size as usize) < core::mem::offset_of!(HostApi, redo) { return null(); }
     *STATE.0.get() = Some(State {
         host, edit: 0, prev: 0, stock: 0, wrap: false, width: 0, key: STALE,
         font: 0, font_for: (0, (0, 0)), digit_w: 1, line_h: 1, depth: 0, busy: false,

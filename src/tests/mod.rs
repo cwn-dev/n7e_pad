@@ -2,11 +2,13 @@
 //! rather than in `tests/`, which only sees the built exe (see `tests/gui.rs`).
 //!
 //! - `unit`: example-based tests of `logic`, `text`, `settings` and helpers.
+//! - `history`: the undo history (`undo.rs`), examples and a property test.
 //! - `fuzz`: randomised property tests. They run a few thousand cases by
 //!   default; set `N7E_FUZZ_ITERS` for a longer run and `N7E_FUZZ_SEED`
 //!   (a number, or `random`) to change or reproduce a run.
 
 mod fuzz;
+mod history;
 mod unit;
 
 /// UTF-16 from a `&str`, without a terminator.

@@ -147,6 +147,9 @@ pub const EM_GETSEL: u32 = 0x00B0;
 pub const EM_SETSEL: u32 = 0x00B1;
 pub const EM_GETMODIFY: u32 = 0x00B8;
 pub const EM_CANUNDO: u32 = 0x00C6;
+/// n7e pad's own redo messages (RichEdit's numbers; see EM_REDO in main.rs).
+pub const EM_REDO: u32 = 0x0454;
+pub const EM_CANREDO: u32 = 0x0455;
 pub const EM_POSFROMCHAR: u32 = 0x00D6;
 pub const EM_GETCARETINDEX: u32 = 0x1512;
 pub const BM_GETCHECK: u32 = 0x00F0;
@@ -184,6 +187,7 @@ pub const IDM_ZOOMRESET: u16 = 36;
 pub const IDM_ABOUT: u16 = 65;
 pub const IDM_DELETE: u16 = 771;
 pub const IDM_OUTDENT: u16 = 1000;
+pub const IDM_REDO: u16 = 1002;
 
 const SMTO_ABORTIFHUNG: u32 = 2;
 pub const TIMEOUT: Duration = Duration::from_secs(10);
@@ -382,6 +386,7 @@ impl Pad {
     pub fn title(&self) -> String { get_text(self.hwnd) }
     pub fn modified(&self) -> bool { send(self.edit(), EM_GETMODIFY, 0, 0) != 0 }
     pub fn can_undo(&self) -> bool { send(self.edit(), EM_CANUNDO, 0, 0) != 0 }
+    pub fn can_redo(&self) -> bool { send(self.edit(), EM_CANREDO, 0, 0) != 0 }
 
     /// Selection (start, end), via the packed return value (fine below 64K).
     pub fn sel(&self) -> (usize, usize) {

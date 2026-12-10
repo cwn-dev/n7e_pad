@@ -16,11 +16,11 @@ use crate::logic::*;
 use crate::settings::Settings;
 use crate::text::{self, Encoding};
 
-fn iters() -> usize {
+pub(super) fn iters() -> usize {
     std::env::var("N7E_FUZZ_ITERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000)
 }
 
-fn rng(test: &str) -> Rng {
+pub(super) fn rng(test: &str) -> Rng {
     let v = std::env::var("N7E_FUZZ_SEED").unwrap_or_default();
     let v = v.trim();
     let base = if v.eq_ignore_ascii_case("random") {

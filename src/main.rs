@@ -14,6 +14,7 @@ mod logic;
 mod settings;
 mod text;
 mod plugins;
+mod undo;
 mod watch;
 #[cfg(test)]
 mod tests;
@@ -52,6 +53,15 @@ const IDM_PASTE: u16 = 770;
 const IDM_DELETE: u16 = 771;
 // n7e pad's own commands (v2), numbered clear of the original's.
 const IDM_OUTDENT: u16 = 1000; // Shift+Tab
+const IDM_REDO: u16 = 1002; // Edit > Redo
+
+/// n7e pad's own messages to the edit control, which the control itself
+/// doesn't know: redo, and whether there is anything to redo. The numbers are
+/// RichEdit's `EM_REDO` and `EM_CANREDO`, so the end-to-end tests and other
+/// programs can use them as they would there (`WM_UNDO`, `EM_UNDO` and
+/// `EM_CANUNDO` keep their usual meaning, answered from n7e pad's history).
+pub const EM_REDO: u32 = WM_USER + 84;
+pub const EM_CANREDO: u32 = WM_USER + 85;
 
 const ID_EDIT: isize = 15; // same control id as the original (0xf)
 const ID_STATUS: isize = 16;
@@ -116,6 +126,12 @@ pub struct App {
     recheck: bool,
     /// A document was loaded during a plugin callback: tell the plugins after it.
     loaded_in_plugin: bool,
+    /// Undo and redo (undo.rs). The control's own one-level undo isn't used.
+    undo: undo::History,
+    /// The text is being changed in a way `undo` already accounts for (a
+    /// change being recorded, an undo or redo, Word Wrap's copy), so a change
+    /// notification is expected.
+    undo_busy: bool,
 }
 
 struct Global(UnsafeCell<Option<App>>);
@@ -180,11 +196,13 @@ fn set_sel(s: usize, e: usize) {
     }
 }
 
-/// Replace the selection with `t`, undoably. Takes the buffer to add the NUL
-/// in place: Replace All hands over the whole new document.
+/// Replace the selection with `t`, undoably (through `edit_subclass`, which
+/// records it). Takes the buffer to add the NUL in place: Replace All hands
+/// over the whole new document. wParam 0: the control needn't keep its own
+/// copy of the old text for an undo it will never be asked for.
 fn replace_sel(mut t: Vec<u16>) {
     t.push(0);
-    unsafe { send(app().edit, EM_REPLACESEL, 1, t.as_ptr() as isize) };
+    unsafe { send(app().edit, EM_REPLACESEL, 0, t.as_ptr() as isize) };
 }
 
 /// The original's out-of-memory message, for the edit control's EN_ERRSPACE
@@ -269,16 +287,43 @@ fn scroll_needed() -> (bool, bool) {
 
 unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let a = app();
-    // The control undoes typing by sending itself WM_CHAR backspaces, so only
+    // The control sends itself messages (WM_PASTE for Ctrl+V, say), so only
     // messages from outside the control go to plugins.
     if a.edit_depth == 0 && !a.plugins.is_empty() {
         if let Some(r) = plugins::dispatch(m, w, l) { return r; }
     }
+    let a = app();
     match m {
         // Ctrl+Backspace arrives as WM_CHAR 0x7F; delete the previous word instead of inserting a box.
         WM_CHAR if w == 0x7F => { delete_prev_word(); return 0; }
         // Tab indents the selected lines rather than replacing the selection.
         WM_CHAR if w == 9 && app_has_selection() => { shift_lines(true); return 0; }
+        // Undo is n7e pad's own (undo.rs), however it is asked for: Ctrl+Z,
+        // Alt+Backspace, the control's context menu, the Edit menu, a plugin.
+        WM_CHAR if w == 0x1A => { undo_redo(false); return 0; }
+        WM_SYSKEYDOWN if w == VK_BACK && l & (1 << 29) != 0 => { undo_redo(false); return 0; }
+        WM_UNDO | EM_UNDO => return undo_redo(false) as LRESULT,
+        EM_REDO => return undo_redo(true) as LRESULT,
+        EM_CANUNDO => return a.undo.can_undo() as LRESULT,
+        EM_CANREDO => return a.undo.can_redo() as LRESULT,
+        EM_EMPTYUNDOBUFFER => forget_undo(),
+        // New text from outside (Word Wrap's copy is expected): nothing to undo.
+        WM_SETTEXT if !a.undo_busy => {
+            let r = edit_call(h, m, w, l);
+            forget_undo();
+            return r;
+        }
+        // Moving the caret ends a run of typing: what is typed next is a new step.
+        WM_LBUTTONDOWN | EM_SETSEL if a.edit_depth == 0 => a.undo.seal(),
+        WM_KEYDOWN if a.edit_depth == 0 && (VK_PRIOR..=VK_DOWN).contains(&w) => a.undo.seal(),
+        // The control's context menu: see `menu_shown`.
+        WM_CONTEXTMENU => {
+            let hook = SetWinEventHook(EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPSTART, 0, menu_shown,
+                                       GetCurrentProcessId(), GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT);
+            let r = edit_call(h, m, w, l);
+            if hook != 0 { UnhookWinEvent(hook); }
+            return r;
+        }
         WM_MOUSEWHEEL if GetKeyState(VK_CONTROL) < 0 => {
             let r = edit_call(h, m, w, l);
             set_tab_stops(h);
@@ -301,7 +346,171 @@ unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -
         }
         _ => {}
     }
-    edit_call(h, m, w, l)
+    match change_kind(m, w) {
+        Some(kind) => recorded(h, m, w, l, kind),
+        None => edit_call(h, m, w, l),
+    }
+}
+
+// ---------------------------------------------------------------- undo
+//
+// The history is undo.rs's. Every message that can change the text goes
+// through `recorded`, which notes the text around the selection, lets the
+// control handle the message and adds what changed. A change made any other
+// way (`EN_CHANGE` while `undo_busy` is off) can't be undone, and makes the
+// history start again from there rather than undo the wrong text.
+
+/// Ask the stock edit control directly, skipping plugins and `edit_call`'s
+/// after-message checks. For messages that change no text.
+unsafe fn edit_query(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let a = app();
+    CallWindowProcW(a.edit_proc, a.edit, m, w, l)
+}
+
+/// What kind of change a message to the control can make, for the history;
+/// None for messages that change no text.
+fn change_kind(m: u32, w: WPARAM) -> Option<undo::Kind> {
+    use undo::Kind::*;
+    let down = |vk: i32| unsafe { GetKeyState(vk) } < 0;
+    Some(match m {
+        WM_CHAR => match w {
+            0x08 => Backspace,
+            0x16 | 0x18 => Other, // Ctrl+V, Ctrl+X
+            0x09 | 0x0A | 0x0D => Typing,
+            c if c >= 0x20 && c != 0x7F => Typing,
+            _ => return None, // other control keys change nothing (Ctrl+C copies)
+        },
+        // Shift+Delete cuts, Ctrl+Delete deletes to the end of the line.
+        WM_KEYDOWN if w == VK_DELETE => if down(VK_SHIFT) || down(VK_CONTROL) { Other } else { Delete },
+        // Shift+Insert pastes (Ctrl+Insert copies).
+        WM_KEYDOWN if w == VK_INSERT && down(VK_SHIFT) && !down(VK_CONTROL) => Other,
+        WM_PASTE | WM_CUT | WM_CLEAR | EM_REPLACESEL => Other,
+        WM_IME_CHAR | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => Typing,
+        _ => return None,
+    })
+}
+
+/// Hand the control a message that may change the text, and add what it
+/// changed to the history. Only the text near the selection is copied: the
+/// control changes nothing further away, which `undo::observe` checks.
+unsafe fn recorded(h: HWND, m: u32, w: WPARAM, l: LPARAM, kind: undo::Kind) -> LRESULT {
+    let a = app();
+    // A message the control sends itself meanwhile (Ctrl+V's WM_PASTE) is
+    // part of the outer one.
+    if a.undo_busy || h != a.edit { return edit_call(h, m, w, l); }
+    let len0 = GetWindowTextLengthW(h).max(0) as usize;
+    let (s, e) = get_sel();
+    let (s, e) = (s.min(len0), e.min(len0).max(s.min(len0)));
+    let mut end = e;
+    if m == WM_KEYDOWN && w == VK_DELETE && GetKeyState(VK_CONTROL) < 0 {
+        // Ctrl+Delete reaches the end of the line.
+        end = with_text(|t| t.get(e..).and_then(|r| r.iter().position(|&c| c == 10 || c == 13)).map_or(t.len(), |i| e + i));
+    }
+    let (wa, wb) = (s.saturating_sub(undo::SLACK), (end + undo::SLACK).min(len0));
+    let (from, to) = (wa.saturating_sub(undo::GUARD), (wb + undo::GUARD).min(len0));
+    // As big as the selection (Select All, then a key): don't abort if memory is short.
+    let old = with_text(|t| {
+        let src = t.get(from..to)?;
+        let mut v = Vec::new();
+        v.try_reserve_exact(src.len()).ok()?;
+        v.extend_from_slice(src);
+        Some(v)
+    });
+    a.undo_busy = true;
+    let r = edit_call(h, m, w, l);
+    app().undo_busy = false;
+    let seen = match old {
+        Some(old) => with_text(|t| undo::observe(&old, from, wa, wb, len0, t, s, kind == undo::Kind::Backspace && s == e)),
+        None => Err(()),
+    };
+    match seen {
+        Ok(None) => {}
+        Ok(Some(edit)) => {
+            let after = get_sel();
+            app().undo.record(edit, kind, (s, e), after);
+            // The control keeps a copy of what it deleted for its own undo; drop it.
+            edit_query(EM_EMPTYUNDOBUFFER, 0, 0);
+        }
+        Err(()) => forget_undo(),
+    }
+    r
+}
+
+/// The edit control's context menu greys Undo out from the control's own undo
+/// buffer, which `recorded` keeps empty, and sends no WM_INITMENUPOPUP
+/// (TPM_NONOTIFY). So once the menu is up, set Undo from n7e pad's history;
+/// choosing it sends the control WM_UNDO, which `edit_subclass` answers.
+unsafe extern "system" fn menu_shown(_h: isize, _ev: u32, menu_wnd: HWND, _obj: i32, _child: i32, _t: u32, _time: u32) {
+    let m = send(menu_wnd, MN_GETHMENU, 0, 0) as HMENU;
+    if m == 0 { return; }
+    EnableMenuItem(m, WM_UNDO, if app().undo.can_undo() { MF_ENABLED } else { MF_GRAYED });
+    InvalidateRect(menu_wnd, null(), 1);
+}
+
+/// The history no longer matches the text, or there is a new document:
+/// start again from the text as it is.
+fn forget_undo() {
+    let a = app();
+    let saved = unsafe { edit_query(EM_GETMODIFY, 0, 0) } == 0;
+    a.undo.clear(saved);
+}
+
+/// Undo (or redo) one step. False if there was none, or the text no longer
+/// matched the history, which is then forgotten.
+fn undo_redo(redo: bool) -> bool {
+    let a = app();
+    if a.undo_busy { return false; }
+    let Some(i) = (if redo { a.undo.redo() } else { a.undo.undo() }) else { return false };
+    let edits = &a.undo.step(i).edits;
+    // Undo goes through the edits last to first. Each swaps the text it left
+    // (`cut`) for what it replaced (`put`); redo the other way round.
+    let order = |k: usize| { let e = &edits[if redo { k } else { edits.len() - 1 - k }]; if redo { (e.pos, &e.removed, &e.inserted) } else { (e.pos, &e.inserted, &e.removed) } };
+    // NUL-terminated copies of every `put`, made before anything changes, so
+    // running out of memory can't leave half a step done.
+    let mut puts: Vec<Vec<u16>> = Vec::new();
+    let copied = puts.try_reserve_exact(edits.len()).is_ok() && (0..edits.len()).all(|k| {
+        let put = order(k).2;
+        let mut z = Vec::new();
+        if z.try_reserve_exact(put.len() + 1).is_err() { return false; }
+        z.extend_from_slice(put);
+        z.push(0);
+        puts.push(z);
+        true
+    });
+    if !copied {
+        app().undo.cancel(!redo);
+        out_of_memory();
+        return false;
+    }
+    a.undo_busy = true;
+    let mut ok = true;
+    for (k, z) in puts.iter().enumerate() {
+        let (pos, cut, _) = order(k);
+        // The text the edit left must still be there.
+        if !with_text(|t| t.get(pos..pos + cut.len()) == Some(&cut[..])) { ok = false; break; }
+        unsafe {
+            edit_call(app().edit, EM_SETSEL, pos, (pos + cut.len()) as isize);
+            edit_call(app().edit, EM_REPLACESEL, 0, z.as_ptr() as isize);
+        }
+    }
+    let a = app();
+    a.undo_busy = false;
+    if !ok {
+        forget_undo();
+        unsafe { MessageBeep(0) };
+        return false;
+    }
+    let st = a.undo.step(i);
+    let (s, e) = if redo { st.sel_after } else { st.sel_before };
+    let modified = !a.undo.at_saved();
+    unsafe {
+        edit_call(a.edit, EM_SETSEL, s, e as isize);
+        edit_call(a.edit, EM_SCROLLCARET, 0, 0);
+        edit_call(a.edit, EM_EMPTYUNDOBUFFER, 0, 0);
+        edit_call(a.edit, EM_SETMODIFY, modified as usize, 0);
+    }
+    update_title();
+    true
 }
 
 fn eol_str() -> &'static [u16] {
@@ -394,7 +603,8 @@ fn create_edit() -> HWND {
 }
 
 /// Word wrap needs different window styles, so the edit control is rebuilt
-/// with its text, selection, zoom, line-ending mode and dirty flag carried over.
+/// with its text, selection, zoom, line-ending mode and dirty flag carried
+/// over. The undo history is n7e pad's own, so it carries on too.
 fn toggle_wrap() {
     let a = app();
     let old = a.edit;
@@ -415,7 +625,10 @@ fn toggle_wrap() {
         send(a.edit, EM_SETENDOFLINE, a.eol, 0);
         // As in the original: if the new control can't take the text (out of
         // memory), keep the old one, or the document would be lost.
-        if send(a.edit, WM_SETTEXT, 0, buf.as_ptr() as isize) == 0 {
+        a.undo_busy = true;
+        let took = send(a.edit, WM_SETTEXT, 0, buf.as_ptr() as isize) != 0;
+        app().undo_busy = false;
+        if !took {
             DestroyWindow(a.edit);
             a.edit = old;
             a.s.wrap = !a.s.wrap;
@@ -541,6 +754,7 @@ fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>, disk: Option<text::
         a.eol = eol;
         send(a.edit, EM_SETMODIFY, 0, 0);
         send(a.edit, EM_EMPTYUNDOBUFFER, 0, 0);
+        a.undo.clear(true);
         send(a.edit, EM_SETSEL, 0, 0);
         send(a.edit, EM_SCROLLCARET, 0, 0);
     }
@@ -661,8 +875,10 @@ fn ask_reload(saving: bool) -> bool {
         // empty Untitled, with nothing to mark.
         if app().path.is_empty() { return false; }
     }
-    // Kept, or the reload failed: this text isn't what's on disk.
+    // Kept, or the reload failed: this text isn't what's on disk, and nor is
+    // any text undo can get back to.
     unsafe { send(app().edit, EM_SETMODIFY, 1, 0) };
+    app().undo.forget_saved();
     update_title();
     !reload
 }
@@ -708,13 +924,16 @@ fn write_to(path: &[u16], mut enc: Encoding) -> bool {
             let a = app();
             a.encoding = enc;
             unsafe { send(a.edit, EM_SETMODIFY, 0, 0) };
+            // Undo and redo back to this point clear the modified flag again.
+            a.undo.mark_saved();
             update_title();
             update_status(true);
             true
         }
         Err(_) => {
-            // One that failed partway has still changed the file: not another program's change.
-            if same { a.disk = text::stamp(&z); }
+            // One that failed partway has still changed the file: not another
+            // program's change, and no longer the text undo would call saved.
+            if same { a.disk = text::stamp(&z); a.undo.forget_saved(); }
             msgbox(a.hwnd, &fmt_name("Cannot create the %% file.\n\nMake sure that the path and file name are correct.", &String::from_utf16_lossy(path)), MB_OK | MB_ICONERROR);
             false
         }
@@ -1069,7 +1288,8 @@ fn init_menu() {
         let has_sel = s != e;
         let has_text = GetWindowTextLengthW(a.edit) > 0;
         let en = |id: u16, on: bool| { EnableMenuItem(m, id as u32, if on { MF_ENABLED } else { MF_GRAYED }); };
-        en(IDM_UNDO, send(a.edit, EM_CANUNDO, 0, 0) != 0);
+        en(IDM_UNDO, a.undo.can_undo());
+        en(IDM_REDO, a.undo.can_redo());
         en(IDM_CUT, has_sel);
         en(IDM_COPY, has_sel);
         en(IDM_DELETE, has_sel);
@@ -1093,6 +1313,7 @@ fn command(id: u16) {
         IDM_SAVEAS => { save(true); }
         IDM_EXIT => unsafe { PostMessageW(a.hwnd, WM_CLOSE, 0, 0); }
         IDM_UNDO => unsafe { send(a.edit, WM_UNDO, 0, 0); }
+        IDM_REDO => unsafe { send(a.edit, EM_REDO, 0, 0); }
         IDM_CUT => unsafe { send(a.edit, WM_CUT, 0, 0); }
         IDM_COPY => unsafe { send(a.edit, WM_COPY, 0, 0); }
         IDM_PASTE => unsafe { send(a.edit, WM_PASTE, 0, 0); }
@@ -1139,6 +1360,7 @@ fn build_menu() -> HMENU {
 
         let e = CreatePopupMenu();
         add(e, IDM_UNDO, "&Undo\tCtrl+Z");
+        add(e, IDM_REDO, "&Redo\tCtrl+Y");
         sep(e);
         add(e, IDM_CUT, "Cu&t\tCtrl+X");
         add(e, IDM_COPY, "&Copy\tCtrl+C");
@@ -1194,6 +1416,9 @@ fn build_accel() -> HACCEL {
         ACCEL { fVirt: c, key: b'H' as u16, cmd: IDM_REPLACE },
         ACCEL { fVirt: c, key: b'G' as u16, cmd: IDM_GOTO },
         ACCEL { fVirt: c, key: b'A' as u16, cmd: IDM_SELECTALL },
+        // Ctrl+Z is the edit control's own (WM_CHAR 0x1A), handled in edit_subclass.
+        ACCEL { fVirt: c, key: b'Y' as u16, cmd: IDM_REDO },
+        ACCEL { fVirt: cs, key: b'Z' as u16, cmd: IDM_REDO },
         ACCEL { fVirt: v, key: VK_F5, cmd: IDM_TIMEDATE },
         ACCEL { fVirt: c, key: VK_OEM_PLUS, cmd: IDM_ZOOMIN },
         ACCEL { fVirt: c, key: VK_ADD, cmd: IDM_ZOOMIN },
@@ -1248,6 +1473,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             if l != 0 && l == a.edit {
                 match hiword(w) {
                     EN_CHANGE => {
+                        // A change the history didn't see: what it holds no longer fits the text.
+                        if !a.undo_busy { forget_undo(); }
+                        let a = app();
                         let modified = send(a.edit, EM_GETMODIFY, 0, 0) != 0;
                         if modified != a.title_dirty { update_title(); }
                     }
@@ -1333,6 +1561,7 @@ fn main() {
             text_lock: 0, text_ptr: null(), text_len: 0, plugin_status: String::new(), status_title: false,
             caret_block: false, bars: (true, true), disk: None, watcher: None, active: false,
             minimized: false, recheck: false, loaded_in_plugin: false,
+            undo: undo::History::default(), undo_busy: false,
         });
         let a = app();
 
