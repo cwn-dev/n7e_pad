@@ -124,6 +124,7 @@ The plugin gets the keystrokes and mouse clicks sent to the text area, and a cal
 - There is no Send Feedback item in the Help menu.
 - The title bar always shows the file's extension (`file.txt`), even when Explorer hides known extensions.
 - There is no printing: the File menu has no Page Setup or Print (Ctrl+P) items, and the command line has no `/p` switch.
+- When another program changes the open file, switching back to n7e pad asks whether to reload it. Yes loads the new version. No keeps your text and marks it unsaved (`*` in the title bar), so Save writes it over the other program's version. The original never notices.
 
 ---
 

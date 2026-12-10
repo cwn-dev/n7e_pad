@@ -55,6 +55,9 @@ const IDM_OUTDENT: u16 = 1000; // Shift+Tab
 const ID_EDIT: isize = 15; // same control id as the original (0xf)
 const ID_STATUS: isize = 16;
 
+/// Posted on activation: has another program changed the file?
+const WM_CHECK_FILE: u32 = WM_APP + 1;
+
 const APP_NAME: &str = "n7e_pad";
 
 pub struct App {
@@ -99,6 +102,10 @@ pub struct App {
     caret_block: bool,
     /// The scroll bars `layout()` last kept in view: (vertical, horizontal).
     bars: (bool, bool),
+    /// The file's `text::stamp` as last loaded, saved or seen changed.
+    disk: Option<(u64, u64)>,
+    /// The window is minimized (last WM_SIZE).
+    minimized: bool,
 }
 
 struct Global(UnsafeCell<Option<App>>);
@@ -548,12 +555,14 @@ fn load_file_as(path: Vec<u16>, forced: Option<Encoding>) -> bool {
     let mut z = path.clone();
     z.push(0);
     let name = String::from_utf16_lossy(&path);
+    // Before reading, so a change made while reading still counts.
+    let disk = text::stamp(&z);
     let err = match text::read_file(&z) {
         Ok(bytes) => {
             let enc = forced.unwrap_or_else(|| text::detect(&bytes));
             let wide_text = text::decode(&bytes, enc);
             drop(bytes);
-            if set_document(&wide_text, enc, path) { return true; }
+            if set_document(&wide_text, enc, path) { app().disk = disk; return true; }
             // The edit control has dropped the old text. Don't leave the file's
             // name on an empty document: Save would then empty the file.
             drop(wide_text);
@@ -588,6 +597,39 @@ fn check_save() -> bool {
     }
 }
 
+/// Another program has changed the open file: ask once per change whether to
+/// reload it. No keeps this text, marked unsaved, so Save writes it back.
+fn check_file() {
+    let a = app();
+    // Not over a modal dialog: closing it activates the window, which checks again.
+    if a.path.is_empty() || a.minimized || a.in_plugin || unsafe { IsWindowEnabled(a.hwnd) } == 0 { return; }
+    let mut z = a.path.clone();
+    z.push(0);
+    let now = text::stamp(&z);
+    // A file that can't be read now (deleted, or mid-save by another editor) hasn't changed yet.
+    if now.is_none() || now == a.disk { return; }
+    a.disk = now;
+    let modified = unsafe { send(a.edit, EM_GETMODIFY, 0, 0) } != 0;
+    let msg = format!("{}\n\nThis file has been changed by another program.\nDo you want to reload it{}?",
+                      String::from_utf16_lossy(&a.path), if modified { " and lose your changes" } else { "" });
+    let default_no = if modified { MB_DEFBUTTON2 } else { 0 };
+    if msgbox(a.hwnd, &msg, MB_YESNO | MB_ICONWARNING | default_no) == IDYES {
+        let (s, e) = get_sel();
+        let top = unsafe { send(app().edit, EM_GETFIRSTVISIBLELINE, 0, 0) };
+        if load_file(app().path.clone()) {
+            // The same selection and top line as before (the load scrolled to the start).
+            unsafe { send(app().edit, EM_SETSEL, s, e as isize); send(app().edit, EM_LINESCROLL, 0, top); }
+            return;
+        }
+    }
+    // Kept, or the reload failed: this text isn't what's on disk. (A reload
+    // too big for the edit control leaves an empty Untitled, nothing to mark.)
+    if !app().path.is_empty() {
+        unsafe { send(app().edit, EM_SETMODIFY, 1, 0) };
+        update_title();
+    }
+}
+
 fn write_to(path: &[u16], mut enc: Encoding) -> bool {
     let a = app();
     let encode_failed = || { out_of_memory(); false };
@@ -607,7 +649,10 @@ fn write_to(path: &[u16], mut enc: Encoding) -> bool {
     }
     let mut z = path.to_vec();
     z.push(0);
-    match text::write_file(&z, &data) {
+    let written = text::write_file(&z, &data);
+    // Our own write, even one that failed partway, isn't another program's change.
+    if written.is_ok() || path == a.path.as_slice() { a.disk = text::stamp(&z); }
+    match written {
         Ok(()) => {
             a.encoding = enc;
             a.path = path.to_vec();
@@ -1126,7 +1171,19 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
     let a = app();
     if m == a.fr_msg && a.fr_msg != 0 { on_find_msg(); return 0; }
     match m {
-        WM_SIZE => { if a.edit != 0 { layout(); } 0 }
+        WM_SIZE => {
+            if a.edit != 0 { layout(); }
+            // Restored: the check WM_ACTIVATE put off while minimized.
+            if a.minimized && w != SIZE_MINIMIZED { PostMessageW(h, WM_CHECK_FILE, 0, 0); }
+            a.minimized = w == SIZE_MINIMIZED;
+            0
+        }
+        WM_ACTIVATE => {
+            // Posted: no message box in the middle of activation.
+            if loword(w) != WA_INACTIVE && hiword(w) == 0 { PostMessageW(h, WM_CHECK_FILE, 0, 0); }
+            DefWindowProcW(h, m, w, l)
+        }
+        WM_CHECK_FILE => { check_file(); 0 }
         WM_SETFOCUS => { if a.edit != 0 { SetFocus(a.edit); } 0 }
         WM_INITMENUPOPUP => { init_menu(); 0 }
         WM_COMMAND => {
@@ -1216,7 +1273,7 @@ fn main() {
             title_dirty: false, last_status: (-1, -1, 0), edit_proc: 0, caret_hook: 0,
             edit_depth: 0, plugins: Vec::new(), plugin_files: Vec::new(), in_plugin: false,
             text_lock: 0, text_ptr: null(), text_len: 0, plugin_status: String::new(), status_title: false,
-            caret_block: false, bars: (true, true),
+            caret_block: false, bars: (true, true), disk: None, minimized: false,
         });
         let a = app();
 
@@ -1275,7 +1332,7 @@ fn main() {
                 match msgbox(a.hwnd, &fmt_name("Cannot find the %% file.\n\nDo you want to create a new file?", &name), MB_YESNOCANCEL | MB_ICONWARNING) {
                     IDYES => {
                         let mut z = p.clone(); z.push(0);
-                        if text::write_file(&z, &[]).is_ok() { a.path = p; update_title(); }
+                        if text::write_file(&z, &[]).is_ok() { a.disk = text::stamp(&z); a.path = p; update_title(); }
                         else { msgbox(a.hwnd, &fmt_name("Cannot create the %% file.\n\nMake sure that the path and file name are correct.", &name), MB_OK | MB_ICONERROR); }
                     }
                     IDNO => {}

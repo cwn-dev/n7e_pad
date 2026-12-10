@@ -35,6 +35,7 @@ extern "system" {
     fn GetWindowLongPtrW(h: HWND, i: i32) -> isize;
     fn EnumChildWindows(parent: HWND, cb: unsafe extern "system" fn(HWND, isize) -> i32, l: isize) -> i32;
     fn GetParent(h: HWND) -> HWND;
+    fn ShowWindow(h: HWND, cmd: i32) -> i32;
 }
 
 fn class_of(h: HWND) -> String {
@@ -128,6 +129,7 @@ pub const WM_SETTEXT: u32 = 0x000C;
 pub const WM_GETTEXT: u32 = 0x000D;
 pub const WM_GETTEXTLENGTH: u32 = 0x000E;
 pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_ACTIVATE: u32 = 0x0006;
 pub const WM_ENDSESSION: u32 = 0x0016;
 pub const WM_NULL: u32 = 0x0000;
 pub const WM_KEYDOWN: u32 = 0x0100;
@@ -142,6 +144,11 @@ pub const EM_POSFROMCHAR: u32 = 0x00D6;
 pub const EM_GETCARETINDEX: u32 = 0x1512;
 pub const BM_GETCHECK: u32 = 0x00F0;
 pub const BM_CLICK: u32 = 0x00F5;
+pub const EM_LINESCROLL: u32 = 0x00B6;
+pub const EM_GETFIRSTVISIBLELINE: u32 = 0x00CE;
+pub const DM_GETDEFID: u32 = 0x0400;
+pub const SW_MINIMIZE: i32 = 6;
+pub const SW_SHOWNOACTIVATE: i32 = 4;
 
 pub const IDOK: i32 = 1;
 pub const IDCANCEL: i32 = 2;
@@ -376,6 +383,12 @@ impl Pad {
     pub fn press(&self, dlg: HWND, id: i32) { post(dlg, WM_COMMAND, id as usize, 0); }
 
     pub fn has_message_box(&self) -> bool { self.find_dialog("n7e_pad").is_some() }
+
+    /// What the window does when the user switches back to it (WA_ACTIVE).
+    /// Posted: which window has the real foreground varies between desktops.
+    pub fn activate(&self) { post(self.hwnd, WM_ACTIVATE, 1, 0); }
+
+    pub fn show(&self, cmd: i32) { unsafe { ShowWindow(self.hwnd, cmd) }; }
 
     pub fn menu_checked(&self, id: u16) -> bool {
         unsafe { GetMenuState(GetMenu(self.hwnd), id as u32, 0) & 8 != 0 }

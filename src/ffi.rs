@@ -143,6 +143,13 @@ pub struct WIN32_FIND_DATAW {
     pub dwFileType: u32, pub dwCreatorType: u32, pub wFinderFlags: u16,
 }
 
+/// What GetFileAttributesExW fills (GetFileExInfoStandard).
+#[repr(C)] #[derive(Default)]
+pub struct WIN32_FILE_ATTRIBUTE_DATA {
+    pub dwFileAttributes: u32, pub ftCreationTime: [u32; 2], pub ftLastAccessTime: [u32; 2],
+    pub ftLastWriteTime: [u32; 2], pub nFileSizeHigh: u32, pub nFileSizeLow: u32,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
@@ -166,6 +173,7 @@ extern "system" {
     pub fn LocalLock(h: HANDLE) -> *mut u16;
     pub fn LocalUnlock(h: HANDLE) -> BOOL;
     pub fn GetFileAttributesW(name: *const u16) -> u32;
+    pub fn GetFileAttributesExW(name: *const u16, level: i32, info: *mut WIN32_FILE_ATTRIBUTE_DATA) -> BOOL;
     pub fn GetCurrentProcessId() -> u32;
     pub fn FindFirstFileW(pattern: *const u16, data: *mut WIN32_FIND_DATAW) -> HANDLE;
     pub fn FindNextFileW(h: HANDLE, data: *mut WIN32_FIND_DATAW) -> BOOL;
@@ -233,6 +241,7 @@ extern "system" {
     pub fn ReleaseDC(h: HWND, dc: HDC) -> i32;
     pub fn SetForegroundWindow(h: HWND) -> BOOL;
     pub fn IsIconic(h: HWND) -> BOOL;
+    pub fn IsWindowEnabled(h: HWND) -> BOOL;
     pub fn GetFocus() -> HWND;
     pub fn CreateCaret(h: HWND, bmp: HANDLE, w: i32, hh: i32) -> BOOL;
     pub fn ShowCaret(h: HWND) -> BOOL;
@@ -406,6 +415,10 @@ pub const MB_YESNO: u32 = 4;
 pub const MB_ICONERROR: u32 = 0x10;
 pub const MB_ICONWARNING: u32 = 0x30;
 pub const MB_ICONINFORMATION: u32 = 0x40;
+pub const MB_DEFBUTTON2: u32 = 0x100;
+pub const WM_ACTIVATE: u32 = 0x0006;
+pub const WA_INACTIVE: u16 = 0;
+pub const SIZE_MINIMIZED: usize = 1;
 pub const IDOK: i32 = 1;
 pub const IDCANCEL: i32 = 2;
 pub const IDYES: i32 = 6;

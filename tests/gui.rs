@@ -123,6 +123,7 @@ fn missing_file_yes_creates_it() {
     assert!(p.exists());
     assert_eq!(std::fs::read(&p).unwrap(), b"");
     assert_eq!(pad.title(), "new.txt - n7e_pad");
+    assert!(no_message_box_after_activating(&pad), "creating it isn't another program's change");
     pad.close_discarding();
 }
 
@@ -146,6 +147,106 @@ fn missing_file_cancel_exits() {
     let (h, _) = pad.message_box();
     pad.press(h, IDCANCEL);
     assert_eq!(pad.wait_exit(), 0);
+}
+
+// ---------------------------------------------------------------- changed by another program
+
+fn no_message_box_after_activating(pad: &Pad) -> bool {
+    pad.activate();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    !pad.has_message_box()
+}
+
+fn default_button(dlg: HWND) -> i32 { (send(dlg, DM_GETDEFID, 0, 0) & 0xFFFF) as i32 }
+
+#[test]
+fn file_changed_elsewhere_no_keeps_the_text_marked_unsaved() {
+    let d = TempDir::new("changed_no");
+    let p = d.file("c.txt", b"mine");
+    let pad = Pad::open(&p);
+    pad.wait_visible();
+    assert!(no_message_box_after_activating(&pad), "unchanged: no question");
+    std::fs::write(&p, b"theirs!").unwrap(); // a new size, whatever the clock's resolution
+    pad.activate();
+    let (h, msg) = pad.message_box();
+    assert!(msg.contains("c.txt") && msg.contains("changed by another program") && msg.ends_with("reload it?"), "{msg}");
+    assert_eq!(default_button(h), IDYES, "nothing to lose");
+    pad.press(h, IDNO);
+    wait_for("* in the title", || (pad.title() == "*c.txt - n7e_pad").then_some(()));
+    assert_eq!(pad.text(), "mine");
+    assert!(pad.modified());
+    assert!(no_message_box_after_activating(&pad), "asked once per change");
+    pad.command(IDM_SAVE);
+    assert_eq!(std::fs::read(&p).unwrap(), b"mine");
+    assert!(no_message_box_after_activating(&pad), "our own save isn't a change");
+    pad.close_discarding();
+}
+
+#[test]
+fn file_changed_elsewhere_yes_reloads_it_in_place() {
+    let d = TempDir::new("changed_yes");
+    let lines = |who: &str| (0..300).map(|i| format!("{who} {i}\r\n")).collect::<String>();
+    let p = d.file("c.txt", lines("mine").as_bytes());
+    let pad = Pad::open(&p);
+    pad.wait_visible();
+    pad.type_text("x"); // unsaved changes, which Yes loses
+    send(pad.edit(), EM_LINESCROLL, 0, 100);
+    pad.set_sel(1000, 1003);
+    let top = send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0);
+    assert!(top > 0);
+    std::fs::write(&p, lines("theirs")).unwrap();
+    pad.activate();
+    let (h, msg) = pad.message_box();
+    assert!(msg.ends_with("reload it and lose your changes?"), "{msg}");
+    assert_eq!(default_button(h), IDNO, "Yes would lose changes");
+    pad.press(h, IDYES);
+    wait_for("the reloaded text", || (pad.text() == lines("theirs")).then_some(()));
+    assert_eq!(pad.title(), "c.txt - n7e_pad");
+    assert!(!pad.modified());
+    assert_eq!(pad.sel(), (1000, 1003), "selection kept");
+    assert_eq!(send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0), top, "scroll position kept");
+    pad.close_discarding();
+}
+
+#[test]
+fn file_changed_elsewhere_failed_reload_marks_the_text_unsaved() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = TempDir::new("changed_locked");
+    let p = d.file("c.txt", b"mine");
+    let pad = Pad::open(&p);
+    pad.wait_visible();
+    std::fs::write(&p, b"theirs!").unwrap();
+    let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap(); // so the reload can't read it
+    pad.activate();
+    let (h, _) = pad.message_box();
+    pad.press(h, IDYES);
+    let err = wait_for("the error", || pad.find_dialog("n7e_pad").filter(|&e|
+        try_get_text(dlg_item(e, 0xFFFF)).is_some_and(|t| t.starts_with("Cannot open"))));
+    pad.press(err, IDCANCEL);
+    wait_for("* in the title", || (pad.title() == "*c.txt - n7e_pad").then_some(()));
+    assert_eq!(pad.text(), "mine");
+    drop(lock);
+    assert!(no_message_box_after_activating(&pad), "asked once per change");
+    pad.close_discarding();
+}
+
+#[test]
+fn file_changed_while_minimized_asks_once_restored() {
+    let d = TempDir::new("changed_min");
+    let p = d.file("c.txt", b"mine");
+    let pad = Pad::open(&p);
+    pad.wait_visible();
+    pad.show(SW_MINIMIZE);
+    std::fs::write(&p, b"theirs!").unwrap();
+    // A taskbar click activates the window while it is still minimized, then restores it.
+    post(pad.hwnd, WM_ACTIVATE, 1 | 1 << 16, 0);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert!(!pad.has_message_box(), "not while minimized");
+    pad.show(SW_SHOWNOACTIVATE); // the restore alone, without another activation
+    let (h, _) = pad.message_box();
+    pad.press(h, IDNO);
+    wait_for("* in the title", || (pad.title() == "*c.txt - n7e_pad").then_some(()));
+    pad.close_discarding();
 }
 
 // ---------------------------------------------------------------- saving
