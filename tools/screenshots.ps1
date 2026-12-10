@@ -19,13 +19,22 @@ changes the desktop for everything else too while it runs. The README shows the
 images at half their pixel size, so take them at 175% or more (175% is the
 most a 1609x1121 display offers) for sharp text on 2x screens.
 
+Each shot is an entry in $shots below: a name (the PNG's), the frame size in
+96-DPI pixels, the plugins it runs with (copied beside a copy of the exe from
+the exe's folder, so build them first) and a Setup block that drives the app
+into the state to capture. -Only takes just the shots named. HOME points at a
+temporary folder, so files.dll neither reads nor writes the real session.
+
 .EXAMPLE
 tools/screenshots.ps1 -Scale 175
+.EXAMPLE
+tools/screenshots.ps1 -Scale 175 -Only main,find
 #>
 param(
     [string]$Exe = "$env:TEMP\n7e_pad-target\release\n7e_pad.exe",
     [string]$OutDir = (Join-Path $PSScriptRoot '..\docs\screenshots'),
-    [int]$Scale = 0
+    [int]$Scale = 0,
+    [string[]]$Only = @()
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
@@ -315,6 +324,8 @@ $line7 = $text.IndexOf("`n`nMeeting") + 1
 
 # Window sizes are in 96-DPI pixels, for the frame without its shadow. All the
 # images get the same shadow margins, so the two small ones line up in the README.
+# Optional keys: Plugins (names of DLLs without .dll, e.g. @('files', 'lines')),
+# Caret ($true to catch the caret while it is drawn).
 $shots = @(
     @{ Name = 'main'; Width = 800; Height = 460; Caret = $true; Setup = {
         param($hwnd, $edit)
@@ -352,7 +363,20 @@ $shots = @(
 # Captures one shot. Returns the image with its frame `Margin` pixels in from
 # each edge, and how far the shadow reaches past the frame on each side.
 function Get-Shot($shot, $backdrop) {
-    $p = Start-Process $Exe -ArgumentList "`"$file`"" -PassThru
+    $exePath = $Exe
+    if ($shot.Plugins) {
+        # A copy of the exe with just these plugins beside it.
+        $inst = New-Item -ItemType Directory -Force (Join-Path $dir ($shot.Plugins -join '+'))
+        $plugDir = New-Item -ItemType Directory -Force (Join-Path $inst 'plugins')
+        Copy-Item $Exe $inst
+        foreach ($name in $shot.Plugins) {
+            $dll = Join-Path (Split-Path $Exe) "$name.dll"
+            if (-not (Test-Path $dll)) { throw "$dll not found: build with cargo build --release first" }
+            Copy-Item $dll $plugDir
+        }
+        $exePath = Join-Path $inst (Split-Path $Exe -Leaf)
+    }
+    $p = Start-Process $exePath -ArgumentList "`"$file`"" -PassThru
     $pointer = [Win]::Cursor
     try {
         [void]$p.WaitForInputIdle(5000)
@@ -398,6 +422,13 @@ function Get-Shot($shot, $backdrop) {
 }
 
 if (-not (Test-Path $Exe)) { throw "$Exe not found: build with cargo build --release first" }
+# powershell -File passes "-Only a,b" as one string.
+$Only = @($Only -split ',' | % { $_.Trim() } | ? { $_ })
+if ($Only) {
+    $unknown = $Only | ? { $_ -notin $shots.Name }
+    if ($unknown) { throw "No shot called $($unknown -join ', '); the shots are $($shots.Name -join ', ')" }
+    $shots = @($shots | ? { $_.Name -in $Only })
+}
 $OutDir = (New-Item -ItemType Directory -Force $OutDir).FullName
 $dir = New-Item -ItemType Directory -Force (Join-Path $env:TEMP 'n7e_pad-screenshots')
 $file = Join-Path $dir 'notes.txt'
@@ -405,6 +436,8 @@ $file = Join-Path $dir 'notes.txt'
 $key = 'n7e_pad_screenshots'
 $oldKey = $env:N7E_PAD_SETTINGS_KEY
 $env:N7E_PAD_SETTINGS_KEY = $key
+$oldHome = $env:HOME
+$env:HOME = $dir.FullName
 $Margin = 40   # 96-DPI pixels of backdrop around the frame, room for the shadow
 $oldScale = [DisplayScale]::Current
 $backdrop = $null
@@ -421,6 +454,7 @@ try {
     if ($backdrop) { $backdrop.Close() }
     if ([DisplayScale]::Current -ne $oldScale) { [DisplayScale]::Set($oldScale) }
     $env:N7E_PAD_SETTINGS_KEY = $oldKey
+    $env:HOME = $oldHome
     Remove-Item "HKCU:\Software\$key" -Recurse -ErrorAction SilentlyContinue
     Remove-Item $dir -Recurse -ErrorAction SilentlyContinue
 }
