@@ -83,7 +83,7 @@ window_height=790
 window_maximized=false
 ```
 
-You can edit it in any text editor, n7e pad included, even while n7e pad is open: when a window closes it writes only the settings you changed in that window, and keeps every other line, comments too. A line you delete stays deleted (that setting is back at its default next time). Names it doesn't know and values it can't read are ignored, and out-of-range values fall back to the defaults. Delete the file to go back to the defaults.
+You can edit it in any text editor, n7e pad included, even while n7e pad is open: when a window closes it writes only the settings you changed in that window, and keeps every other line, comments too. Delete a line and that setting is back at its default next time (a window may write the line again, with the default value). Names it doesn't know and values it can't read are ignored, and out-of-range values fall back to the defaults. Delete the file to go back to the defaults.
 
 ### Explorer context menu
 
