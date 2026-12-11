@@ -148,18 +148,23 @@ fn prev_word() {
 
 // ---------------------------------------------------------------- Shift+Tab
 
-/// Tab (`indent`) or Shift+Tab on `s` with the selection `anchor`..`caret`: the new text and selection.
-fn sh(s: &str, anchor: usize, caret: usize, indent: bool) -> Option<(String, (usize, usize))> {
+/// Tab (`indent`, with `spaces` as `tabs_to_spaces`) or Shift+Tab on `s` with
+/// the selection `anchor`..`caret`: the new text and selection.
+fn sh(s: &str, anchor: usize, caret: usize, indent: bool, spaces: bool) -> Option<(String, (usize, usize))> {
     let t = w(s);
-    let o = shift(&t, anchor, caret, indent)?;
+    let o = shift(&t, anchor, caret, indent, spaces)?;
     let mut new = t[..o.from].to_vec();
-    shift_text(&t, &o, indent, &mut new);
+    shift_text(&t, &o, indent, spaces, &mut new);
     assert_eq!(new.len(), o.from + o.len);
     new.extend_from_slice(&t[o.to..]);
     Some((String::from_utf16(&new).unwrap(), o.sel))
 }
 
-fn od(s: &str, anchor: usize, caret: usize) -> Option<(String, (usize, usize))> { sh(s, anchor, caret, false) }
+fn od(s: &str, anchor: usize, caret: usize) -> Option<(String, (usize, usize))> {
+    let r = sh(s, anchor, caret, false, false);
+    assert_eq!(sh(s, anchor, caret, false, true), r, "Shift+Tab doesn't depend on tabs_to_spaces");
+    r
+}
 
 fn some(s: &str, sel: (usize, usize)) -> Option<(String, (usize, usize))> { Some((s.into(), sel)) }
 
@@ -196,11 +201,40 @@ fn shift_tab_outdents_every_selected_line() {
 #[test]
 fn tab_indents_every_selected_line() {
     let t = "a\r\nb\r\n\r\nc";
-    assert_eq!(sh(t, 0, 9, true), some("\ta\r\n\tb\r\n\r\n\tc", (0, 12)), "not an empty line");
-    assert_eq!(sh(t, 1, 3, true), some("\ta\r\nb\r\n\r\nc", (2, 4)), "not a line the selection only reaches the start of");
-    assert_eq!(sh(t, 4, 0, true), some("\ta\r\n\tb\r\n\r\nc", (6, 0)), "a line start stays in front of its new tab");
-    assert_eq!(sh("\r\n\r\n", 0, 4, true), None, "only empty lines");
-    assert_eq!(sh("ab", 1, 2, true), some("\tab", (2, 3)), "a selection within a line");
+    assert_eq!(sh(t, 0, 9, true, false), some("\ta\r\n\tb\r\n\r\n\tc", (0, 12)), "not an empty line");
+    assert_eq!(sh(t, 1, 3, true, false), some("\ta\r\nb\r\n\r\nc", (2, 4)), "not a line the selection only reaches the start of");
+    assert_eq!(sh(t, 4, 0, true, false), some("\ta\r\n\tb\r\n\r\nc", (6, 0)), "a line start stays in front of its new tab");
+    assert_eq!(sh("\r\n\r\n", 0, 4, true, false), None, "only empty lines");
+    assert_eq!(sh("ab", 1, 2, true, false), some("\tab", (2, 3)), "a selection within a line");
+}
+
+/// With tabs_to_spaces, Tab puts 4 spaces before each line, whatever
+/// indentation is there already (a tab stays a tab), and Shift+Tab takes them off.
+#[test]
+fn tab_indents_with_spaces() {
+    let t = "a\r\n\tb\r\n\r\n  c";
+    assert_eq!(sh(t, 0, 12, true, true), some("    a\r\n    \tb\r\n\r\n      c", (0, 24)), "4 spaces, not an empty line");
+    assert_eq!(sh(t, 4, 0, true, true), some("    a\r\n    \tb\r\n\r\n  c", (12, 0)), "a line start stays in front of its spaces");
+    assert_eq!(sh("ab", 1, 2, true, true), some("    ab", (5, 6)), "a selection within a line");
+    assert_eq!(sh("\r\n\r\n", 0, 4, true, true), None, "only empty lines");
+    let (once, _) = sh(t, 0, 12, true, true).unwrap();
+    assert_eq!(od(&once, 0, 24).map(|r| r.0), Some(t.to_owned()), "Shift+Tab undoes it");
+}
+
+/// Tab with tabs_to_spaces and nothing selected: spaces to the next tab stop.
+#[test]
+fn spaces_reach_the_next_tab_stop() {
+    let n = |s: &str, p: usize| spaces_to_tab_stop(&w(s), p);
+    assert_eq!([n("abcde", 0), n("abcde", 1), n("abcde", 2), n("abcde", 3), n("abcde", 4), n("abcde", 5)], [4, 3, 2, 1, 4, 3]);
+    assert_eq!(n("", 0), 4);
+    assert_eq!(n("a\tb", 2), 4, "a tab counts to its stop");
+    assert_eq!(n("ab\tc", 4), 3);
+    assert_eq!(n("abcd\t", 5), 4, "a tab at a stop is a whole tab stop");
+    assert_eq!(n("abcdef\r\nxy", 10), 2, "columns count from the caret's line");
+    assert_eq!(n("abcdef\nx", 8), 3);
+    assert_eq!(n("abcdef\rx", 8), 3, "a lone CR ends a line too");
+    assert_eq!(n("\u{1F600}x", 3), 2, "an emoji is one column, not two");
+    assert_eq!(n("abc", 99), 1, "a caret past the end is clamped");
 }
 
 // ---------------------------------------------------------------- zoom, URL, names
@@ -461,11 +495,13 @@ fn face_of(s: &Settings) -> String {
 fn config_file_parses_every_setting() {
     let s = Settings::parse(
         "font=Courier New\nfont_size=10.5\nfont_weight=700\nfont_italic=true\nfont_charset=0\n\
-         font_pitch_and_family=2\nword_wrap=true\nstatus_bar=false\nwindow_x=-8\nwindow_y=20\n\
+         font_pitch_and_family=2\nword_wrap=true\nstatus_bar=false\ntabs_to_spaces=off\nwindow_x=-8\nwindow_y=20\n\
          window_width=800\nwindow_height=600\nwindow_maximized=yes\nfind_up=1\nfind_wrap_around=on\nfind_match_case=TRUE\n");
     assert_eq!(face_of(&s), "Courier New");
     assert_eq!((s.point10, s.weight, s.italic, s.charset, s.pitch), (105, 700, 1, 0, 2));
-    assert!(s.wrap && !s.status_bar && s.maximized);
+    assert!(s.wrap && !s.status_bar && !s.tabs_to_spaces && s.maximized);
+    assert_eq!(s.in_file, (1 << crate::settings::NAMES.len()) - 1, "every name known");
+    assert!(Settings::default().tabs_to_spaces, "on unless the file says otherwise");
     assert_eq!((s.x, s.y, s.w, s.h), (-8, 20, 800, 600));
     assert!(s.reverse && s.wrap_around && s.match_case);
     assert!(!s.find_used, "only Find or Replace sets that");
@@ -515,7 +551,7 @@ fn config_font_sizes_and_names() {
 fn config_file_round_trips() {
     let mut s = Settings::default();
     for (i, c) in "Café".encode_utf16().enumerate() { s.face[i] = c; }
-    (s.point10, s.weight, s.italic, s.wrap, s.status_bar) = (95, 300, 1, true, false);
+    (s.point10, s.weight, s.italic, s.wrap, s.status_bar, s.tabs_to_spaces) = (95, 300, 1, true, false, false);
     (s.x, s.y, s.w, s.h, s.maximized) = (-8, 7, 640, 480, true);
     (s.reverse, s.wrap_around, s.match_case, s.find_used) = (true, false, true, true);
     let text = crate::settings::merge("", &s.changes(&Settings::default()));

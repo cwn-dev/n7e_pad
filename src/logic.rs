@@ -127,11 +127,28 @@ pub fn prev_word_start(t: &[u16], caret: usize) -> usize {
 /// Columns per tab stop: on screen and for Shift+Tab. The original's are 8.
 pub const TAB_WIDTH: usize = 4;
 
+/// How many spaces Tab types at `p` with the `tabs_to_spaces` preference:
+/// enough to reach the next tab stop, as a tab would. Columns count from the
+/// start of `p`'s line, a tab to its stop and a surrogate pair as one.
+pub fn spaces_to_tab_stop(t: &[u16], p: usize) -> usize {
+    let p = p.min(t.len());
+    let col = t[line_start(t, p)..p].iter().fold(0, |col, &c| match c {
+        TAB => col + TAB_WIDTH - col % TAB_WIDTH,
+        0xDC00..=0xDFFF => col,
+        _ => col + 1,
+    });
+    TAB_WIDTH - col % TAB_WIDTH
+}
+
+/// What Tab puts before a line: a tab, or with `spaces` (the
+/// `tabs_to_spaces` preference) a tab stop's worth of spaces.
+fn indent_text(spaces: bool) -> &'static [u16] { if spaces { &[SPACE; TAB_WIDTH] } else { &[TAB] } }
+
 /// What Tab or Shift+Tab does to the caret's line, or to every line the
 /// selection touches except one it only reaches the start of: Tab puts a tab
-/// before each non-empty line, Shift+Tab takes one tab stop's worth of
-/// indentation off each (Vim keys' `>` and `<` do the same). `shift_text`
-/// gives the new text.
+/// (with `spaces`, 4 spaces) before each non-empty line, Shift+Tab takes one
+/// tab stop's worth of indentation off each (Vim keys' `>` and `<` do the
+/// same). `shift_text` gives the new text.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Shift {
     /// `t[from..to]`, from the first changed line to the end of the last,
@@ -141,20 +158,20 @@ pub struct Shift {
     pub len: usize,
     /// The selection afterwards, ends in the order given. A position inside
     /// removed indentation moves to where it started; one at a line start
-    /// stays in front of an added tab.
+    /// stays in front of added indentation.
     pub sel: (usize, usize),
 }
 
 /// Plan Tab (`indent`) or Shift+Tab for the selection `anchor`..`caret`;
-/// `None` if no line changes.
-pub fn shift(t: &[u16], anchor: usize, caret: usize, indent: bool) -> Option<Shift> {
+/// `None` if no line changes. `spaces`: Tab indents with spaces.
+pub fn shift(t: &[u16], anchor: usize, caret: usize, indent: bool, spaces: bool) -> Option<Shift> {
     let (a, b) = (anchor.min(t.len()), caret.min(t.len()));
     let end = a.max(b);
     let mut ls = line_start(t, a.min(b));
     let (mut from, mut to, mut grow, mut da, mut db) = (None, 0, 0isize, 0isize, 0isize);
     loop {
         let le = line_end(t, ls);
-        let (cut, add) = line_edit(t, ls, le, indent);
+        let (cut, add) = line_edit(t, ls, le, indent, spaces);
         if cut + add > 0 {
             from.get_or_insert(ls);
             to = le;
@@ -172,21 +189,21 @@ pub fn shift(t: &[u16], anchor: usize, caret: usize, indent: bool) -> Option<Shi
 }
 
 /// The text that replaces `t[o.from..o.to]`, added to `out`.
-pub fn shift_text(t: &[u16], o: &Shift, indent: bool, out: &mut Vec<u16>) {
+pub fn shift_text(t: &[u16], o: &Shift, indent: bool, spaces: bool, out: &mut Vec<u16>) {
     let mut ls = o.from;
     while ls < o.to {
         let le = line_end(t, ls);
-        let (cut, add) = line_edit(t, ls, le, indent);
+        let (cut, add) = line_edit(t, ls, le, indent, spaces);
         let nx = after(t, le).map_or(o.to, |nx| nx.min(o.to));
-        if add > 0 { out.push(TAB); }
+        if add > 0 { out.extend_from_slice(indent_text(spaces)); }
         out.extend_from_slice(&t[ls + cut..nx]);
         ls = nx;
     }
 }
 
-/// (characters cut, tabs added) at the start of the line `ls..le`.
-fn line_edit(t: &[u16], ls: usize, le: usize, indent: bool) -> (usize, usize) {
-    if indent { (0, (le > ls) as usize) } else { (indent_step(t, ls), 0) }
+/// (characters cut, characters added) at the start of the line `ls..le`.
+fn line_edit(t: &[u16], ls: usize, le: usize, indent: bool, spaces: bool) -> (usize, usize) {
+    if !indent { (indent_step(t, ls), 0) } else if le > ls { (0, indent_text(spaces).len()) } else { (0, 0) }
 }
 
 /// One tab stop's worth of indentation at the line start `i`: a tab, or up

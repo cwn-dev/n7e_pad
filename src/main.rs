@@ -347,6 +347,14 @@ unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -
         WM_CHAR if w == 0x7F => { delete_prev_word(); return 0; }
         // Tab indents the selected lines rather than replacing the selection.
         WM_CHAR if w == 9 && app_has_selection() => { shift_lines(true); return 0; }
+        // With tabs_to_spaces, spaces up to the next tab stop: typing, for undo, as a tab is.
+        WM_CHAR if w == 9 && a.s.tabs_to_spaces => {
+            let p = get_sel().0;
+            let n = with_text(|t| logic::spaces_to_tab_stop(t, p));
+            let mut sp = [b' ' as u16; logic::TAB_WIDTH + 1];
+            sp[n] = 0;
+            return recorded(h, EM_REPLACESEL, 0, sp.as_ptr() as LPARAM, undo::Kind::Typing);
+        }
         // Undo is n7e pad's own (undo.rs), however it is asked for: Ctrl+Z,
         // Alt+Backspace, the control's context menu, the Edit menu, a plugin.
         WM_CHAR if w == 0x1A => { undo_redo(false); return 0; }
@@ -621,11 +629,12 @@ fn shift_lines(indent: bool) {
     let (s, e) = get_sel();
     let caret = unsafe { send(app().edit, EM_GETCARETINDEX, 0, 0) } as usize;
     let (anchor, caret) = if caret == s && s != e { (e, s) } else { (s, e) };
-    let Some(o) = with_text(|t| logic::shift(t, anchor, caret, indent)) else { return };
+    let spaces = app().s.tabs_to_spaces;
+    let Some(o) = with_text(|t| logic::shift(t, anchor, caret, indent, spaces)) else { return };
     // Select All makes this a copy of the whole document. +1: room for the NUL.
     let mut new = Vec::new();
     if new.try_reserve_exact(o.len + 1).is_err() { out_of_memory(); return; }
-    with_text(|t| logic::shift_text(t, &o, indent, &mut new));
+    with_text(|t| logic::shift_text(t, &o, indent, spaces, &mut new));
     unsafe { send(app().edit, EM_SETSEL, o.from, o.to as isize) };
     replace_sel(new);
     set_sel(o.sel.0, o.sel.1);

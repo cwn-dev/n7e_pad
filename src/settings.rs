@@ -25,6 +25,9 @@ pub struct Settings {
     pub pitch: u8,
     pub wrap: bool,
     pub status_bar: bool,
+    /// Tab and indenting put spaces up to the next tab stop instead of a tab
+    /// (v2, issue 12). No menu item: set in the file.
+    pub tabs_to_spaces: bool,
     pub x: i32, pub y: i32, pub w: i32, pub h: i32,
     pub maximized: bool,
     /// Find options: search up, wrap around, match case.
@@ -47,7 +50,7 @@ impl Default for Settings {
         for (i, c) in "Consolas".encode_utf16().enumerate() { face[i] = c; }
         Settings {
             face, point10: 110, weight: 400, italic: 0, charset: 1, pitch: 0x31,
-            wrap: false, status_bar: true,
+            wrap: false, status_bar: true, tabs_to_spaces: true,
             x: CW_USEDEFAULT, y: CW_USEDEFAULT, w: CW_USEDEFAULT, h: CW_USEDEFAULT, maximized: false,
             reverse: false, wrap_around: false, match_case: false, find_used: false, in_file: 0,
         }
@@ -56,9 +59,9 @@ impl Default for Settings {
 
 /// Every setting's name, in the order `entries` gives them and a new file
 /// lists them.
-pub const NAMES: [&str; 16] = [
+pub const NAMES: [&str; 17] = [
     "font", "font_size", "font_weight", "font_italic", "font_charset", "font_pitch_and_family",
-    "word_wrap", "status_bar", "window_x", "window_y", "window_width", "window_height", "window_maximized",
+    "word_wrap", "status_bar", "tabs_to_spaces", "window_x", "window_y", "window_width", "window_height", "window_maximized",
     "find_up", "find_wrap_around", "find_match_case",
 ];
 
@@ -115,6 +118,7 @@ impl Settings {
                 "font_pitch_and_family" => set!(s.pitch, byte()),
                 "word_wrap" => set!(s.wrap, flag()),
                 "status_bar" => set!(s.status_bar, flag()),
+                "tabs_to_spaces" => set!(s.tabs_to_spaces, flag()),
                 "window_x" => set!(s.x, int()),
                 "window_y" => set!(s.y, int()),
                 "window_width" => set!(s.w, int()),
@@ -143,6 +147,7 @@ impl Settings {
             self.pitch.to_string(),
             b(self.wrap),
             b(self.status_bar),
+            b(self.tabs_to_spaces),
             self.x.to_string(),
             self.y.to_string(),
             self.w.to_string(),

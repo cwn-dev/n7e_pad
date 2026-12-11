@@ -115,10 +115,12 @@ fn ref_replace_all(t: &[u16], p: &[u16], r: &[u16], fold: Option<&[u16]>) -> Opt
 }
 
 /// Tab (`indent`) or Shift+Tab the slow way: split into lines, give each
-/// touched non-empty line a tab or cut its indentation by columns (up to the
-/// first tab stop), and map the selection.
-fn ref_shift(t: &[u16], a: usize, b: usize, indent: bool) -> Option<(Vec<u16>, (usize, usize))> {
+/// touched non-empty line a tab (with `spaces`, a tab stop's worth of spaces)
+/// or cut its indentation by columns (up to the first tab stop), and map the
+/// selection.
+fn ref_shift(t: &[u16], a: usize, b: usize, indent: bool, spaces: bool) -> Option<(Vec<u16>, (usize, usize))> {
     let (cr, lf, sp, tab) = (b'\r' as u16, b'\n' as u16, b' ' as u16, b'\t' as u16);
+    let unit = if spaces { vec![sp; TAB_WIDTH] } else { vec![tab] };
     let (a, b) = (a.min(t.len()), b.min(t.len()));
     // Lines as (start, start of the next one), CRLF as one break.
     let mut lines = Vec::new();
@@ -142,7 +144,7 @@ fn ref_shift(t: &[u16], a: usize, b: usize, indent: bool) -> Option<(Vec<u16>, (
         let mut j = ls;
         let touched = (first..=last).contains(&k);
         if touched && indent && ls < t.len() && t[ls] != cr && t[ls] != lf {
-            out.push(tab);
+            out.extend_from_slice(&unit);
             adds.push(ls);
         }
         if touched && !indent {
@@ -156,7 +158,7 @@ fn ref_shift(t: &[u16], a: usize, b: usize, indent: bool) -> Option<(Vec<u16>, (
         out.extend_from_slice(&t[j..next]);
     }
     if cuts.is_empty() && adds.is_empty() { return None; }
-    let map = |p: usize| p + adds.iter().filter(|&&c| c < p).count()
+    let map = |p: usize| p + adds.iter().filter(|&&c| c < p).count() * unit.len()
         - cuts.iter().map(|&(c, d)| if p >= d { d - c } else if p > c { p - c } else { 0 }).sum::<usize>();
     Some((out, (map(a), map(b))))
 }
@@ -240,18 +242,18 @@ fn fuzz_shift_matches_reference() {
     for i in 0..iters() {
         let t: Vec<u16> = (0..r.below(40)).map(|_| r.pick(&alpha)).collect();
         let (a, b) = (r.below(t.len() + 3), r.below(t.len() + 3));
-        let indent = r.chance(2);
-        let want = ref_shift(&t, a, b, indent);
-        let Some(o) = shift(&t, a, b, indent) else {
-            assert_eq!(want, None, "case {i}: no change to {t:?} with {a}..{b}, indent={indent}");
+        let (indent, spaces) = (r.chance(2), r.chance(2));
+        let want = ref_shift(&t, a, b, indent, spaces);
+        let Some(o) = shift(&t, a, b, indent, spaces) else {
+            assert_eq!(want, None, "case {i}: no change to {t:?} with {a}..{b}, indent={indent}, spaces={spaces}");
             continue;
         };
         assert!(o.from < o.to && o.to <= t.len(), "case {i}: {o:?}");
         let mut new = t[..o.from].to_vec();
-        shift_text(&t, &o, indent, &mut new);
+        shift_text(&t, &o, indent, spaces, &mut new);
         assert_eq!(new.len(), o.from + o.len, "case {i}: shift_text's length");
         new.extend_from_slice(&t[o.to..]);
-        assert_eq!(Some((new, o.sel)), want, "case {i}: {t:?} with {a}..{b}, indent={indent}");
+        assert_eq!(Some((new, o.sel)), want, "case {i}: {t:?} with {a}..{b}, indent={indent}, spaces={spaces}");
     }
 }
 
@@ -368,7 +370,7 @@ fn fuzz_zoom() {
 fn fuzz_config_file() {
     use crate::settings::merge;
     let mut r = rng("config");
-    let names = ["font", "font_size", "word_wrap", "Window_X", "find_up", "find_match_case", "status_bar", "other", "#", ";", "["];
+    let names = ["font", "font_size", "word_wrap", "Window_X", "find_up", "find_match_case", "status_bar", "Tabs_To_Spaces", "other", "#", ";", "["];
     for i in 0..iters() {
         // Junk the file may hold: comments, known and unknown names with any values, odd spacing.
         let mut old = String::new();
@@ -393,7 +395,7 @@ fn fuzz_config_file() {
                 .filter(|c| !c.is_whitespace() && !c.is_control()).collect();
             s.face = Settings::parse(&format!("font={t}")).face;
         }
-        s.wrap = r.chance(2); s.status_bar = r.chance(2); s.maximized = r.chance(2);
+        s.wrap = r.chance(2); s.status_bar = r.chance(2); s.maximized = r.chance(2); s.tabs_to_spaces = r.chance(2);
         s.find_used = r.chance(2); s.match_case = r.chance(2);
 
         let list = s.changes(&loaded);

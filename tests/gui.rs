@@ -671,7 +671,7 @@ fn undo_steps_through_deletes_and_commands() {
     assert_eq!(pad.text(), "betamma");
     pad.command(IDM_SELECTALL);
     pad.type_text("\t");
-    assert_eq!(pad.text(), "\tbetamma");
+    assert_eq!(pad.text(), "    betamma");
     pad.command(IDM_UNDO);
     assert_eq!(pad.text(), "betamma");
     pad.command(IDM_UNDO);
@@ -731,10 +731,13 @@ fn shift_tab_outdents_the_line_or_the_selected_lines() {
     pad.close_discarding();
 }
 
+/// With `tabs_to_spaces=false` in the config file, Tab types a tab, as in the original.
 #[test]
 fn tab_indents_the_selected_lines() {
+    let key = new_key();
+    config_set(&key, "tabs_to_spaces", "false");
     let d = TempDir::new("indent");
-    let pad = Pad::open(&d.file("i.txt", b"one\r\ntwo\r\n\r\nthree"));
+    let pad = Pad::launch_with_key(&format!("\"{}\"", d.file("i.txt", b"one\r\ntwo\r\n\r\nthree").display()), Some(&key));
     pad.wait_visible();
     // With no selection, Tab types a tab.
     pad.set_sel(1, 1);
@@ -761,6 +764,52 @@ fn tab_indents_the_selected_lines() {
     assert_eq!(pad.text(), "one\r\ntwo\r\n\r\nthree");
     assert_eq!(pad.sel(), (0, 17));
     pad.close_discarding();
+    assert_eq!(config_get(&key, "tabs_to_spaces").as_deref(), Some("false"), "the line is kept");
+    config_delete(&key);
+}
+
+/// `tabs_to_spaces` is on unless the config file turns it off: Tab types
+/// spaces up to the next tab stop (every 4 columns), and indents lines with 4
+/// spaces. Tabs already in the file stay tabs, on open and on save.
+#[test]
+fn tab_types_spaces_to_the_next_tab_stop() {
+    let key = new_key();
+    let d = TempDir::new("tabspaces");
+    let p = d.file("s.txt", b"one\r\n\ttwo\r\n\r\nthree");
+    let pad = Pad::launch_with_key(&format!("\"{}\"", p.display()), Some(&key));
+    pad.wait_visible();
+    assert_eq!(pad.text(), "one\r\n\ttwo\r\n\r\nthree", "the file's tab is kept");
+    // From column 1, three spaces reach column 4; from there, four more.
+    pad.set_sel(1, 1);
+    pad.type_text("\t");
+    assert_eq!((pad.text().as_str(), pad.sel()), ("o   ne\r\n\ttwo\r\n\r\nthree", (4, 4)));
+    pad.type_text("\t");
+    assert_eq!(pad.text(), "o       ne\r\n\ttwo\r\n\r\nthree");
+    // Typed spaces, for undo: one step with the typing they follow, as a tab is.
+    pad.type_text("x");
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "o       ne\r\n\ttwo\r\n\r\nthree", "x after spaces starts a word of its own");
+    pad.command(IDM_UNDO);
+    assert_eq!(pad.text(), "one\r\n\ttwo\r\n\r\nthree");
+    // After a tab, columns count from its tab stop: "\tt" ends at column 5.
+    pad.set_sel(7, 7);
+    pad.type_text("\t");
+    assert_eq!(pad.text(), "one\r\n\tt   wo\r\n\r\nthree");
+    pad.command(IDM_UNDO);
+    // A selection: 4 spaces before each non-empty line, in front of the tab already there.
+    pad.command(IDM_SELECTALL);
+    pad.type_text("\t");
+    assert_eq!((pad.text().as_str(), pad.sel()), ("    one\r\n    \ttwo\r\n\r\n    three", (0, 30)));
+    pad.command(IDM_OUTDENT);
+    assert_eq!(pad.text(), "one\r\n\ttwo\r\n\r\nthree", "Shift+Tab takes them off again");
+    // Saving keeps the file's tab, and writes the typed spaces.
+    pad.set_sel(0, 0);
+    pad.type_text("\t");
+    pad.command(IDM_SAVE);
+    assert_eq!(std::fs::read(&p).unwrap(), b"    one\r\n\ttwo\r\n\r\nthree");
+    pad.close_discarding();
+    assert_eq!(config_get(&key, "tabs_to_spaces").as_deref(), Some("true"), "written to the file, to be found and changed");
+    config_delete(&key);
 }
 
 /// A tab is as wide as 4 spaces (the original's are 8), whatever the font, zoom or word wrap.
