@@ -204,6 +204,13 @@ pub struct HostApi {
     /// A file to load that is already open is shown, and its index returned,
     /// as it is; a document given its text always gets an index of its own.
     pub open_doc: extern "C" fn(ctx: *mut c_void, doc: *const OpenDoc) -> usize,
+
+    // ---- preferences (added later: check `size`)
+    /// Tab and indenting put spaces up to the next tab stop (every 4 columns)
+    /// instead of a tab: the `tabs_to_spaces` preference, on unless the
+    /// config file turns it off. A plugin that indents lines itself should
+    /// follow it; a Tab typed through `call_edit` already does.
+    pub tabs_to_spaces: extern "C" fn(ctx: *mut c_void) -> bool,
 }
 
 /// A file's last-write time (a `FILETIME` as one number) and size in bytes,

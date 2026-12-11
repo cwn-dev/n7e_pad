@@ -53,6 +53,7 @@ static HOST: HostApi = HostApi {
     doc_stamp: h_doc_stamp,
     doc_selection_top: h_doc_selection_top,
     open_doc: h_open_doc,
+    tabs_to_spaces: h_tabs_to_spaces,
 };
 
 /// The first command id of plugin menus; the k-th menu added gets 256 from
@@ -246,6 +247,8 @@ extern "C" fn h_selection(_: *mut c_void, s: *mut usize, e: *mut usize) {
 }
 
 extern "C" fn h_line_ending(_: *mut c_void) -> Utf16 { Utf16::new(eol_str()) }
+
+extern "C" fn h_tabs_to_spaces(_: *mut c_void) -> bool { app().s.tabs_to_spaces }
 
 extern "C" fn h_visible_lines(_: *mut c_void) -> usize {
     let a = app();

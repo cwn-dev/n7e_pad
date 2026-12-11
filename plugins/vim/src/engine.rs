@@ -170,6 +170,10 @@ pub struct Vim {
     relative: bool,
     ignorecase: bool,
     smartcase: bool,
+    /// Vim's 'expandtab': `>` indents with spaces. Not a `:set` option: the
+    /// adapter sets it from the host's `tabs_to_spaces` preference, which the
+    /// host's own Tab (Insert mode's) follows too.
+    pub expandtab: bool,
 }
 
 // ---------------------------------------------------------------- text helpers
@@ -533,7 +537,7 @@ impl Vim {
             regs: vec![Reg::default(); HOLE + 1], unnamed: 0, r: 0, last_find: None, search: Vec::new(), search_fwd: true,
             search_word: false, cmdline: None, cmd_op: None, msg: String::new(), rec: None,
             last_change: Vec::new(), replaying: false, last_visual: (0, 0),
-            number: false, relative: false, ignorecase: false, smartcase: false,
+            number: false, relative: false, ignorecase: false, smartcase: false, expandtab: false,
         }
     }
 
@@ -1226,11 +1230,11 @@ impl Vim {
                 Op::Indent | Op::Outdent | Op::Toggle | Op::Lower | Op::Upper => {
                     let e2 = line_end(t, last);
                     let src = &t[s..e2];
-                    let new = if matches!(op, Op::Indent | Op::Outdent) { shift(src, op == Op::Indent) } else { map_case(src, op) };
+                    let new = if matches!(op, Op::Indent | Op::Outdent) { shift(src, op == Op::Indent, self.expandtab) } else { map_case(src, op) };
                     out.effects.push(Effect::Edit(s, e2, new));
                     let p = if matches!(op, Op::Indent | Op::Outdent) {
                         // First non-blank of the first line, as it reads after the shift.
-                        let first_line = shift(&t[s..line_end(t, s)], op == Op::Indent);
+                        let first_line = shift(&t[s..line_end(t, s)], op == Op::Indent, self.expandtab);
                         let l = first_line.iter().take_while(|&&x| is_blank(x)).count();
                         s + if l >= first_line.len() && !first_line.is_empty() { first_line.len() - 1 } else { l }
                     } else {
@@ -1268,7 +1272,7 @@ impl Vim {
             Op::Indent | Op::Outdent => {
                 let ls = line_start(t, s);
                 let le = line_end(t, e.saturating_sub(1).max(s));
-                out.effects.push(Effect::Edit(ls, le, shift(&t[ls..le], op == Op::Indent)));
+                out.effects.push(Effect::Edit(ls, le, shift(&t[ls..le], op == Op::Indent, self.expandtab)));
                 out.effects.push(Effect::Select(ls, ls));
             }
             Op::Toggle | Op::Lower | Op::Upper => {
@@ -1654,8 +1658,8 @@ impl Vim {
 }
 
 /// Add or remove one level of indent (a tab, or up to 4 spaces: n7e pad's tabs
-/// are 4 columns wide) on each non-empty line.
-fn shift(src: &[u16], indent: bool) -> Vec<u16> {
+/// are 4 columns wide) on each non-empty line. `spaces`: add 4 spaces, not a tab.
+fn shift(src: &[u16], indent: bool, spaces: bool) -> Vec<u16> {
     let mut out = Vec::with_capacity(src.len() + 16);
     let mut i = 0;
     let mut at_start = true;
@@ -1665,7 +1669,7 @@ fn shift(src: &[u16], indent: bool) -> Vec<u16> {
             at_start = false;
             let empty = is_nl(ch);
             if indent {
-                if !empty { out.push(TAB); }
+                if !empty { if spaces { out.extend_from_slice(&[SP; 4]) } else { out.push(TAB) } }
             } else if ch == TAB {
                 i += 1;
                 continue;
@@ -1813,6 +1817,19 @@ mod tests {
         assert_eq!(run("\tx\n\ty", "<j").text(), "x\ny");
         assert_eq!(run("      x\n  \ty", "<j").text(), "  x\ny", "at most 4 spaces, or fewer and a tab");
         assert_eq!(run("a\r\nb\r\nc", "dd").text(), "b\r\nc");
+    }
+
+    /// With the host's tabs_to_spaces (Vim's 'expandtab'), `>` indents with 4
+    /// spaces in front of whatever is there already; `<` takes them off again.
+    #[test] fn expandtab_indents_with_spaces() {
+        let et = |text: &str, keys: &str| { let mut b = Buf::new(text); b.v.expandtab = true; b.keys(keys); b };
+        let b = et("x\n  a\nb", "j>>");
+        assert_eq!((b.text().as_str(), b.at()), ("x\n      a\nb", 8), "the cursor on the first non-blank");
+        assert_eq!(et("a\n\tb\n\nc", ">2j").text(), "    a\n    \tb\n\nc", "not an empty line; a tab stays");
+        assert_eq!(et("a\nb", "Vj>").text(), "    a\n    b");
+        assert_eq!(et("a\r\nb", ">j").text(), "    a\r\n    b");
+        assert_eq!(et("x", ">>.").text(), "        x");
+        assert_eq!(et("x", ">><<").text(), "x");
     }
 
     #[test] fn change_and_insert() {

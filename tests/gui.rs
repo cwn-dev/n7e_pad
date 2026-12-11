@@ -1463,6 +1463,34 @@ fn vim_dot_replays_ctrl_backspace() {
     pad.close_discarding();
 }
 
+/// Vim keys indent as the config file's `tabs_to_spaces` says: `>>` with 4
+/// spaces or a tab, and a Tab typed in Insert mode (again by `.`) is the
+/// editor's, spaces to the next tab stop or a tab.
+#[test]
+fn vim_indents_as_the_config_says() {
+    let vim = Install::with_vim("vimtabs");
+    let d = TempDir::new("vimtabs");
+    for (on, want) in [(true, ["    ab\r\ncd", "    ab  \r\ncd", "    ab  \r\ncd  "]),
+                       (false, ["\tab\r\ncd", "\tab\t\r\ncd", "\tab\t\r\ncd\t"])] {
+        let key = new_key();
+        if !on { config_set(&key, "tabs_to_spaces", "false"); }
+        let pad = vim.launch(&format!("\"{}\"", d.file("t.txt", b"ab\r\ncd").display()), Some(&key));
+        pad.wait_visible();
+        pad.type_text(">>");
+        assert_eq!(pad.text(), want[0], "tabs_to_spaces={on}: >>");
+        pad.type_text("A\t\u{1B}");
+        assert_eq!(pad.text(), want[1], "tabs_to_spaces={on}: Tab in Insert mode");
+        pad.type_text("j.");
+        assert_eq!(pad.text(), want[2], "tabs_to_spaces={on}: . repeats it");
+        pad.type_text("uu");
+        assert_eq!(pad.text(), want[0], "tabs_to_spaces={on}: u undoes each");
+        pad.type_text("u");
+        assert_eq!(pad.text(), "ab\r\ncd", "tabs_to_spaces={on}: u undoes >>");
+        pad.close_discarding();
+        config_delete(&key);
+    }
+}
+
 /// plugins\lines.dll keeps a strip left of the text for the line numbers, as
 /// wide as the line count and zoom need, on the control Word Wrap makes too;
 /// keys still reach Vim, whose vimrc asks for numbers (Vim's default is none).

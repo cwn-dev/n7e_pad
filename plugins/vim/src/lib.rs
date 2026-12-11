@@ -212,6 +212,7 @@ fn key(k: u16) -> bool {
         // Typing: the engine only records the key, so ask the host for nothing.
         st().vim.feed(k, &Ctx { t: &[], caret: 0, nl: &[], page: 1, clip: &clipboard })
     } else {
+        st().vim.expandtab = (h.tabs_to_spaces)(h.ctx);
         let nl = unsafe { (h.line_ending)(h.ctx).as_slice() };
         let ctx = Ctx { t: text(), caret: caret(), nl, page: (h.visible_lines)(h.ctx).max(1), clip: &clipboard };
         st().vim.feed(k, &ctx)

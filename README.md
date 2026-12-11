@@ -87,7 +87,7 @@ window_maximized=false
 
 You can edit it in any text editor, n7e pad included, even while n7e pad is open: when a window closes it writes only the settings you changed in that window, and keeps every other line, comments too. Delete a line and that setting is back at its default next time (a window may write the line again, with the default value). Names it doesn't know and values it can't read are ignored, and out-of-range values fall back to the defaults. Delete the file to go back to the defaults. A change you make in the file takes effect in windows opened after it.
 
-One setting has no menu item, so the file is the place to change it: `tabs_to_spaces`. While it is `true`, the default, Tab types spaces up to the next tab stop (tab stops are every 4 columns) instead of a tab character, and Tab with text selected indents each line with 4 spaces. Set it to `false` for tab characters, as in the original. Either way, tabs already in a file stay tabs, and Shift+Tab removes either kind of indentation.
+One setting has no menu item, so the file is the place to change it: `tabs_to_spaces`. While it is `true`, the default, Tab types spaces up to the next tab stop (tab stops are every 4 columns) instead of a tab character, and Tab with text selected, like Vim keys' `>`, indents each line with 4 spaces. Set it to `false` for tab characters, as in the original. Either way, tabs already in a file stay tabs, and Shift+Tab removes either kind of indentation.
 
 ### Explorer context menu
 
@@ -131,7 +131,7 @@ Limits, mostly set by the Windows edit control underneath:
 - `u` undoes one command at a time, as Vim does (an insert and its typing count as one), and `Ctrl+R` redoes. The history is the editor's, so Edit > Undo and Redo and `Ctrl+Z` step through the same changes. It has no branches (`g-`, `:undolist`).
 - Yanks and deletes reach the Windows clipboard only through `"+` or `"*`. In Normal and Insert mode `Ctrl+C`, `Ctrl+X`, `Ctrl+V` and `Ctrl+Z` keep their Windows meaning. In Visual mode the first three copy, cut or paste over the selection as `"+y`, `"+d` and `"+p` do, `Ctrl+Z` undoes, and each returns to Normal mode. Every Notepad shortcut (`Ctrl+F`, `Ctrl+S`, …) still works.
 - Search and `:s` match plain text, not regular expressions.
-- `:set` has only the on/off options above: no `:set nu!` toggles, `:set nu?` or values such as `tabstop=4`. In a vimrc, a `set` inside an `if` block always runs.
+- `:set` has only the on/off options above: no `:set nu!` toggles, `:set nu?` or values such as `tabstop=4`. In a vimrc, a `set` inside an `if` block always runs. There is no `expandtab` either: `>` and Tab in Insert mode follow the editor's own `tabs_to_spaces` setting (see [Settings](#settings)), spaces unless it is turned off.
 - No macros, marks, Replace mode or visual block mode. No read-only registers (`".`, `":`, `"/`, `"%`), `:registers` or `Ctrl+R` in Insert mode.
 
 ## Plugins
@@ -155,7 +155,7 @@ The Files menu is a plugin too, `files.dll`: it lists the documents open in the 
 
 Writing one: a plugin exports a single C function, `n7e_plugin_init`, and talks to the editor through two tables of function pointers, so it can be written in Rust, C, Zig or anything else that builds a DLL. The editor gives the plugin:
 
-- read access to the text, caret, selection, line ending and visible line count;
+- read access to the text, caret, selection, line ending and visible line count, and whether Tab types spaces;
 - undoable edits, selection, undo and redo (and grouping several changes into one undo step), save, close, scrolling and word wrap;
 - the first status-bar part (or the title bar for a prompt) and the caret shape;
 - a way to pass a message on to the edit control, for example to type a key;
