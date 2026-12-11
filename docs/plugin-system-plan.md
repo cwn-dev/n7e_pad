@@ -16,7 +16,7 @@ Decided so far: the user asked what this would involve and has not yet approved 
 
 ## Where things stand
 
-- Branch `vim-mode` (pushed to Forgejo `origin/vim-mode`, worktree `C:\Development\n7e_pad-vim`) holds the built-in Vim feature in commit `4c1fff1`. Build on this branch, or a branch from it.
+- Branch `vim-mode` (pushed to Forgejo `origin/vim-mode`, worktree `C:\Development\n7e_pad-vim`) holds the built-in Vim feature in commit `143a012`. Build on this branch, or a branch from it.
 - `src/vim.rs` (~1,600 lines including its unit tests) is a **pure engine with no Win32 calls**: `Vim::feed(key: u16, &Ctx { t: &[u16], caret, nl, page }) -> Out { effects: Vec<Effect>, pass: bool }`. Effects are `Edit(s, e, text)`, `Select(anchor, caret)`, `Undo`, `Save`, `Quit(force)`, `SaveQuit`, `Scroll(..)`, `Replay(keys)`, `Wrap(bool)`. Arrow keys arrive as private-use codes `K_LEFT..K_END`. It also exposes `status()`, `reset()`, `mouse_select()`, `mouse_click()`, `mode`, `cmdline`, and `pub fn clamp`.
 - The Win32 glue is in `src/main.rs`, in the "vim mode" section (about 280 lines):
   - `vim_message()` intercepts edit-control messages: `WM_CHAR`, `WM_KEYDOWN` (arrows, Home/End, Del in Normal and Visual), mouse down/up, and `WM_SETFOCUS`/`WM_SETFONT`/`EM_SETZOOM` for the caret.

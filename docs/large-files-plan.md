@@ -10,7 +10,7 @@ The user's idea: a new, modern loader streams the file and loads sections of it,
 
 Verdict: doable and realistic, and the usual way editors handle big files. The streaming loader is the easy part. Most of the work is in everything that today assumes the edit control's text *is* the document: Save, Find, Replace All, Go To, Ln/Col, undo, Select All and both plugins.
 
-## Where things stand (at `90e1c02`)
+## Where things stand (at `19c0ef0`)
 
 - **Loading** (`load_file_as` in `main.rs`): `text::stamp`, then `text::read_file` (one `ReadFile` into a buffer the size of the file, refused above `MAX_FILE_SIZE`, about 2 GB), `text::detect` over the whole buffer, `text::decode` to UTF-16, then `set_document`, which does one `WM_SETTEXT`.
 - **Memory:** the bytes and the UTF-16 text while decoding, then the UTF-16 text and the control's own copy during `WM_SETTEXT`. For ASCII or UTF-8 text that peaks at about four times the file's size (to confirm in phase 0).
