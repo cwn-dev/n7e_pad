@@ -36,10 +36,11 @@ if (-not $origin -or $origin -notmatch '^(?:ssh://)?(?:[^@/]+@)?(?:https?://)?([
     exit 2
 }
 $hostName = $Matches[1]; $owner = $Matches[2]; $repo = $Matches[3]
-$base = [Environment]::GetEnvironmentVariable('FORGEJO_URL', 'Process')
-if (-not $base) { $base = [Environment]::GetEnvironmentVariable('FORGEJO_URL', 'User') }
-if (-not $base) { $base = "https://$hostName" }
-$api = "$($base.TrimEnd('/'))/api/v1/repos/$owner/$repo"
+# Not $base: PowerShell names ignore case, so it would overwrite -Base.
+$server = [Environment]::GetEnvironmentVariable('FORGEJO_URL', 'Process')
+if (-not $server) { $server = [Environment]::GetEnvironmentVariable('FORGEJO_URL', 'User') }
+if (-not $server) { $server = "https://$hostName" }
+$api = "$($server.TrimEnd('/'))/api/v1/repos/$owner/$repo"
 
 $token = [Environment]::GetEnvironmentVariable('FORGEJO_TOKEN', 'Process')
 if (-not $token) { $token = [Environment]::GetEnvironmentVariable('FORGEJO_TOKEN', 'User') }
