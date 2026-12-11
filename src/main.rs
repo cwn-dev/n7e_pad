@@ -90,7 +90,7 @@ pub struct App {
     font: HFONT,
     pub s: settings::Settings,
     /// The settings as last read from or written to the config file, so
-    /// saving writes only what changed (`settings::save`).
+    /// saving writes only what changed (`settings::save` updates it).
     s_saved: settings::Settings,
     path: Vec<u16>, // full path without NUL; empty == Untitled
     encoding: Encoding,
@@ -1698,7 +1698,7 @@ fn save_settings() {
         a.s.x = r.left; a.s.y = r.top; a.s.w = r.right - r.left; a.s.h = r.bottom - r.top;
         a.s.maximized = wp.showCmd == SW_SHOWMAXIMIZED as u32;
     }
-    if settings::save(&a.s, &a.s_saved) { a.s_saved = a.s.clone(); }
+    settings::save(&a.s, &mut a.s_saved);
 }
 
 unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {

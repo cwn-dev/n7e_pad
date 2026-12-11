@@ -556,8 +556,46 @@ fn config_save_writes_only_what_changed() {
     assert!(merge(&with_find, &later.changes(&now)).contains("find_match_case=true"));
     assert!(!merge(&with_find, &later.changes(&now)).contains("find_match_case=false"));
 
-    // LF endings and a last line without one come out as CRLF.
-    assert_eq!(merge("a=1\nb=2", &[]), "a=1\r\nb=2\r\n");
+    // Lines end as the file's first one does, a last line without one too;
+    // a new file gets CRLF; nothing to write and no file: still no file.
+    assert_eq!(merge("a=1\nb=2", &[]), "a=1\nb=2\n");
+    assert_eq!(merge("a=1\r\nb=2", &[]), "a=1\r\nb=2\r\n");
+    assert_eq!(merge("a=1", &[("word_wrap", "true".into(), true)]), "a=1\r\nword_wrap=true\r\n");
+    assert!(merge("", &[("word_wrap", "true".into(), true)]).ends_with(".\r\nword_wrap=true\r\n"));
+    assert_eq!(merge("", &[]), "");
+    let lf = "# mine\nword_wrap=false\n";
+    let lf_loaded = Settings::parse(lf);
+    let mut lf_now = lf_loaded.clone();
+    lf_now.wrap = true;
+    let lf_new = merge(lf, &lf_now.changes(&lf_loaded));
+    assert!(lf_new.starts_with("# mine\nword_wrap=true\nfont=Consolas\n") && !lf_new.contains('\r'), "{lf_new:?}");
+}
+
+/// A line deleted (or the whole file) while the window was open stays
+/// deleted, unless that window changed the setting; a setting the file
+/// never named is still added.
+#[test]
+fn config_save_leaves_deleted_lines_deleted() {
+    use crate::settings::{merge, NAMES};
+    let full = merge("", &Settings::default().changes(&Settings::default()));
+    let mut text = full.replace("font_size=11", "font_size=14");
+    text.push_str("word_wrap=true\r\n");
+    let loaded = Settings::parse(&text);
+    assert_eq!(loaded.in_file, (1 << (NAMES.len() - 3)) - 1, "every setting but the Find options named");
+    let mut now = loaded.clone();
+
+    let without = text.replace("font_size=14\r\n", "");
+    assert_eq!(merge(&without, &now.changes(&loaded)), without, "font_size stays deleted");
+    assert_eq!(merge("", &now.changes(&loaded)), "", "so does the whole file");
+
+    now.status_bar = false;
+    let changed = merge("", &now.changes(&loaded));
+    assert!(changed.ends_with(".\r\nstatus_bar=false\r\n"), "only what changed: {changed:?}");
+
+    // Find was used: its options were never named, so they are added.
+    now.find_used = true;
+    let with_find = merge(&without, &now.changes(&loaded));
+    assert!(with_find.contains("find_up=false") && !with_find.contains("font_size="), "{with_find:?}");
 }
 
 // ---------------------------------------------------------------- misc helpers

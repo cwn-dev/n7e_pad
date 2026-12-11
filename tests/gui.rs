@@ -1092,7 +1092,7 @@ fn junk_settings_are_survivable() {
     // The position it was given instead is saved; the junk it didn't change is left.
     assert_ne!(config_get(&key, "window_x").as_deref(), Some("30000"));
     assert_eq!(config_get(&key, "font_size").as_deref(), Some("99999"));
-    assert!(std::fs::read_to_string(config_path(&key)).unwrap().contains("[section]\r\nno equals\r\n"));
+    assert!(std::fs::read_to_string(config_path(&key)).unwrap().contains("[section]\nno equals\n"));
     config_delete(&key);
 }
 
@@ -1126,6 +1126,57 @@ fn the_config_file_keeps_what_it_did_not_change() {
     config_delete(&key);
 }
 
+/// A setting deleted from the config, or the whole file, while a window is
+/// open stays deleted when the window closes: it writes only what it changed.
+#[test]
+fn a_setting_deleted_while_open_stays_deleted() {
+    let key = new_key();
+    let path = config_path(&key);
+    std::fs::write(&path, "font_size=14\r\nword_wrap=true\r\nstatus_bar=false\r\n").unwrap();
+    let pad = Pad::launch_with_key("", Some(&key));
+    pad.wait_visible();
+    std::fs::write(&path, "word_wrap=true\r\nstatus_bar=false\r\n").unwrap();
+    pad.close_discarding();
+    assert_eq!(config_get(&key, "font_size"), None, "{}", std::fs::read_to_string(&path).unwrap());
+    assert_eq!(config_get(&key, "word_wrap").as_deref(), Some("true"));
+    assert!(config_get(&key, "window_x").is_some(), "a setting the file never named is added");
+
+    let pad = Pad::launch_with_key("", Some(&key));
+    pad.wait_visible();
+    std::fs::remove_file(&path).unwrap();
+    pad.close_discarding();
+    // Back to the defaults: font_size, deleted before this window started, is
+    // the only setting the file didn't name then, so it comes back at 11.
+    for name in ["word_wrap", "status_bar", "window_x"] {
+        assert_eq!(config_get(&key, name), None, "{name}");
+    }
+    assert!(matches!(config_get(&key, "font_size").as_deref(), None | Some("11")));
+    config_delete(&key);
+}
+
+/// Windows closing together (the taskbar's Close all windows, logoff) take
+/// turns at the config, so neither loses the other's change.
+#[test]
+fn windows_closing_together_keep_each_others_changes() {
+    for round in 0..5 {
+        let key = new_key();
+        let mut a = Pad::launch_with_key("", Some(&key));
+        let mut b = Pad::launch_with_key("", Some(&key));
+        a.wait_visible();
+        b.wait_visible();
+        a.command(IDM_WRAP);
+        b.command(IDM_STATUSBAR);
+        post(a.hwnd, WM_CLOSE, 0, 0);
+        post(b.hwnd, WM_CLOSE, 0, 0);
+        assert_eq!(a.wait_exit(), 0);
+        assert_eq!(b.wait_exit(), 0);
+        let text = std::fs::read_to_string(config_path(&key)).unwrap();
+        assert_eq!(config_get(&key, "word_wrap").as_deref(), Some("true"), "round {round}:\n{text}");
+        assert_eq!(config_get(&key, "status_bar").as_deref(), Some("false"), "round {round}:\n{text}");
+        config_delete(&key);
+    }
+}
+
 /// Without N7E_PAD_CONFIG (the tests' own), the settings are in
 /// `.n7e_pad\config` in HOME, else USERPROFILE: written whole, with no temp
 /// file left beside them; and a config in another encoding (UTF-16, as
@@ -1144,7 +1195,7 @@ fn the_config_file_is_in_home() {
         pad.close_discarding();
         assert_eq!(config_get_in(&file, "word_wrap").as_deref(), Some("true"), "{env:?}");
         let names: Vec<_> = std::fs::read_dir(home.0.join(".n7e_pad")).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(names, ["config"], "nothing else left in the folder");
+        assert_eq!(names, ["config", "config.lock"], "no temp file left in the folder");
     }
 
     let utf16: Vec<u8> = [0xFEFFu16].into_iter().chain("status_bar=false\r\n".encode_utf16())

@@ -165,6 +165,7 @@ extern "system" {
     pub fn FlushFileBuffers(h: HANDLE) -> BOOL;
     pub fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> BOOL;
     pub fn DeleteFileW(name: *const u16) -> BOOL;
+    pub fn GetFullPathNameW(name: *const u16, n: u32, buf: *mut u16, file_part: *mut *mut u16) -> u32;
     pub fn CreateDirectoryW(name: *const u16, sa: *mut c_void) -> BOOL;
     pub fn GetFileSizeEx(h: HANDLE, size: *mut i64) -> BOOL;
     pub fn CloseHandle(h: HANDLE) -> BOOL;
@@ -467,6 +468,7 @@ pub const SS_NOPREFIX: u32 = 0x80;
 pub const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 pub const ERROR_FILE_NOT_FOUND: u32 = 2;
 pub const ERROR_ACCESS_DENIED: u32 = 5;
+pub const ERROR_SHARING_VIOLATION: u32 = 32;
 
 pub const CP_ACP: u32 = 0;
 pub const CP_UTF8: u32 = 65001;

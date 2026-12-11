@@ -563,6 +563,7 @@ pub fn config_set(key: &str, name: &str, value: &str) {
 
 pub fn config_delete(key: &str) {
     let _ = std::fs::remove_file(config_path(key));
+    let _ = std::fs::remove_file(std::env::temp_dir().join(format!("{key}.config.lock")));
 }
 
 /// A fresh, unique settings name for tests that relaunch: see `config_path`.

@@ -7,9 +7,10 @@
 //! ASCII case ignored, and spaces around the name and the value are trimmed.
 //!
 //! Saving rewrites only the lines of settings that changed while this window
-//! was open (and adds the ones missing), keeping every other line as it is:
-//! comments, unknown names, and a setting someone else changed meanwhile (a
-//! person editing the file, or another window closing first).
+//! was open (and adds those the file has never named), keeping every other
+//! line as it is: comments, unknown names, and a setting someone else changed
+//! or deleted meanwhile (a person editing the file, or another window closing
+//! first). Windows saving at once take turns (`save`).
 
 use crate::ffi::*;
 use core::ptr::null_mut;
@@ -33,6 +34,11 @@ pub struct Settings {
     /// Set once Find or Replace has been used. As in the original, the find
     /// options are only saved then.
     pub find_used: bool,
+    /// Which settings the config file named when it was last read or written
+    /// (bit `i` for `NAMES[i]`), whatever their values. A setting it named
+    /// then and doesn't now was deleted by someone, so `save` doesn't add it
+    /// back unless it changed.
+    pub in_file: u32,
 }
 
 impl Default for Settings {
@@ -43,17 +49,27 @@ impl Default for Settings {
             face, point10: 110, weight: 400, italic: 0, charset: 1, pitch: 0x31,
             wrap: false, status_bar: true,
             x: CW_USEDEFAULT, y: CW_USEDEFAULT, w: CW_USEDEFAULT, h: CW_USEDEFAULT, maximized: false,
-            reverse: false, wrap_around: false, match_case: false, find_used: false,
+            reverse: false, wrap_around: false, match_case: false, find_used: false, in_file: 0,
         }
     }
 }
 
+/// Every setting's name, in the order `entries` gives them and a new file
+/// lists them.
+pub const NAMES: [&str; 16] = [
+    "font", "font_size", "font_weight", "font_italic", "font_charset", "font_pitch_and_family",
+    "word_wrap", "status_bar", "window_x", "window_y", "window_width", "window_height", "window_maximized",
+    "find_up", "find_wrap_around", "find_match_case",
+];
+
 /// The names of the Find options, written only once Find or Replace was used.
 const FIND_NAMES: [&str; 3] = ["find_up", "find_wrap_around", "find_match_case"];
 
-/// What a new config file starts with.
-const HEADER: &str = "# n7e pad settings: one name=value per line. Lines starting with # are comments.\r\n\
-# n7e pad writes the settings you change in it when it closes, and keeps every other line.\r\n";
+/// What a new config file starts with (its lines end as the file's do).
+const HEADER: [&str; 2] = [
+    "# n7e pad settings: one name=value per line. Lines starting with # are comments.",
+    "# n7e pad writes the settings you change in it when it closes, and keeps every other line.",
+];
 
 /// A config file larger than this isn't one: it is neither read nor written over.
 const MAX_SIZE: i64 = 1 << 20;
@@ -85,6 +101,7 @@ impl Settings {
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
         for (name, v) in text.lines().filter_map(entry) {
+            if let Some(i) = NAMES.iter().position(|n| n.eq_ignore_ascii_case(name)) { s.in_file |= 1 << i; }
             let int = || v.parse::<i32>().ok();
             let byte = || v.parse::<u8>().ok();
             let flag = || parse_bool(v);
@@ -117,33 +134,38 @@ impl Settings {
     pub fn entries(&self) -> Vec<(&'static str, String)> {
         let n = self.face.iter().position(|&c| c == 0).unwrap_or(self.face.len());
         let b = |v: bool| String::from(if v { "true" } else { "false" });
-        vec![
-            ("font", String::from_utf16_lossy(&self.face[..n])),
-            ("font_size", format_tenths(self.point10)),
-            ("font_weight", self.weight.to_string()),
-            ("font_italic", b(self.italic != 0)),
-            ("font_charset", self.charset.to_string()),
-            ("font_pitch_and_family", self.pitch.to_string()),
-            ("word_wrap", b(self.wrap)),
-            ("status_bar", b(self.status_bar)),
-            ("window_x", self.x.to_string()),
-            ("window_y", self.y.to_string()),
-            ("window_width", self.w.to_string()),
-            ("window_height", self.h.to_string()),
-            ("window_maximized", b(self.maximized)),
-            (FIND_NAMES[0], b(self.reverse)),
-            (FIND_NAMES[1], b(self.wrap_around)),
-            (FIND_NAMES[2], b(self.match_case)),
-        ]
+        let values = [
+            String::from_utf16_lossy(&self.face[..n]),
+            format_tenths(self.point10),
+            self.weight.to_string(),
+            b(self.italic != 0),
+            self.charset.to_string(),
+            self.pitch.to_string(),
+            b(self.wrap),
+            b(self.status_bar),
+            self.x.to_string(),
+            self.y.to_string(),
+            self.w.to_string(),
+            self.h.to_string(),
+            b(self.maximized),
+            b(self.reverse),
+            b(self.wrap_around),
+            b(self.match_case),
+        ];
+        NAMES.into_iter().zip(values).collect()
     }
 
-    /// What to write, given the settings as they were loaded, for `merge`:
-    /// (name, value, changed since then). The Find options are left out
-    /// until Find or Replace has been used.
-    pub fn changes(&self, loaded: &Settings) -> Vec<Change> {
-        self.entries().into_iter().zip(loaded.entries())
-            .filter(|((name, _), _)| self.find_used || !FIND_NAMES.contains(name))
-            .map(|((name, v), (_, was))| { let changed = v != was; (name, v, changed) })
+    /// What to write, given the settings as they were last read or written,
+    /// for `merge`: (name, value, changed since then). Left out: an unchanged
+    /// setting the file named then (its line is kept as it is now, or stays
+    /// deleted), and the Find options until Find or Replace has been used.
+    pub fn changes(&self, saved: &Settings) -> Vec<Change> {
+        self.entries().into_iter().zip(saved.entries()).enumerate()
+            .filter(|(_, ((name, _), _))| self.find_used || !FIND_NAMES.contains(name))
+            .filter_map(|(i, ((name, v), (_, was)))| {
+                let changed = v != was;
+                (changed || saved.in_file & 1 << i == 0).then_some((name, v, changed))
+            })
             .collect()
     }
 }
@@ -210,11 +232,14 @@ fn face(v: &str) -> Option<[u16; 32]> {
 /// `old`, the config file's text as it is now, with every line naming a
 /// changed setting given its new value, and each setting no line names
 /// appended, in `list`'s order. Every other line is kept as it is, including
-/// those of unchanged settings. Lines end in CRLF; a new file starts with a
-/// comment saying what it is.
+/// those of unchanged settings. Lines end as the file's first one does (LF
+/// or CRLF; CRLF for a new file); a new file starts with a comment saying
+/// what it is.
 pub fn merge(old: &str, list: &[Change]) -> String {
+    if old.is_empty() && list.is_empty() { return String::new(); }
+    let eol = match old.find('\n') { Some(i) if !old[..i].ends_with('\r') => "\n", _ => "\r\n" };
     let mut out = String::with_capacity(old.len() + 512);
-    if old.is_empty() { out.push_str(HEADER); }
+    if old.is_empty() { for h in HEADER { out.push_str(h); out.push_str(eol); } }
     let mut named = vec![false; list.len()];
     for line in old.lines() {
         let i = entry(line).and_then(|(name, _)| list.iter().position(|(n, _, _)| n.eq_ignore_ascii_case(name)));
@@ -223,26 +248,42 @@ pub fn merge(old: &str, list: &[Change]) -> String {
             _ => out.push_str(line),
         }
         if let Some(i) = i { named[i] = true; }
-        out.push_str("\r\n");
+        out.push_str(eol);
     }
     for ((n, v, _), _) in list.iter().zip(&named).filter(|(_, named)| !**named) {
-        out.push_str(n); out.push('='); out.push_str(v); out.push_str("\r\n");
+        out.push_str(n); out.push('='); out.push_str(v); out.push_str(eol);
     }
     out
 }
 
-/// The config file's path, NUL-terminated: `N7E_PAD_CONFIG` if set (the
+/// The config file's full path, NUL-terminated: `N7E_PAD_CONFIG` if set (the
 /// tests give every instance a file of its own with it, so they never touch
 /// the user's), else `.n7e_pad\config` in `%HOME%`, or `%USERPROFILE%` if
-/// HOME isn't set, as for files.dll's session and Vim keys' vimrc.
-fn path() -> Option<Vec<u16>> {
-    use std::os::windows::ffi::OsStrExt;
-    let var = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty());
-    if let Some(p) = var("N7E_PAD_CONFIG") { return Some(p.encode_wide().chain(Some(0)).collect()); }
-    let mut p: Vec<u16> = var("HOME").or_else(|| var("USERPROFILE"))?.encode_wide().collect();
-    if !matches!(p.last(), Some(&c) if c == b'\\' as u16 || c == b'/' as u16) { p.push(b'\\' as u16); }
-    p.extend(".n7e_pad\\config\0".encode_utf16());
-    Some(p)
+/// HOME isn't set, as for files.dll's session and Vim keys' vimrc. Worked out
+/// once, at `load`, so a relative path means the same file at `save`, after
+/// the Open and Save As dialogs have changed the current folder.
+fn path() -> Option<&'static [u16]> {
+    static PATH: std::sync::OnceLock<Option<Vec<u16>>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        use std::os::windows::ffi::OsStrExt;
+        let var = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty());
+        let mut p: Vec<u16> = match var("N7E_PAD_CONFIG") {
+            Some(p) => p.encode_wide().chain(Some(0)).collect(),
+            None => {
+                let mut p: Vec<u16> = var("HOME").or_else(|| var("USERPROFILE"))?.encode_wide().collect();
+                if !matches!(p.last(), Some(&c) if c == b'\\' as u16 || c == b'/' as u16) { p.push(b'\\' as u16); }
+                p.extend(".n7e_pad\\config\0".encode_utf16());
+                p
+            }
+        };
+        let n = unsafe { GetFullPathNameW(p.as_ptr(), 0, null_mut(), null_mut()) };
+        if n > 0 {
+            let mut full = vec![0u16; n as usize];
+            let got = unsafe { GetFullPathNameW(p.as_ptr(), n, full.as_mut_ptr(), null_mut()) };
+            if got > 0 && got < n { full.truncate(got as usize + 1); p = full; }
+        }
+        Some(p)
+    }).as_deref()
 }
 
 /// The config file's text: `Ok("")` if there is none, `Err` if it is there
@@ -262,43 +303,69 @@ fn read(path: &[u16]) -> Result<String, ()> {
 
 /// The saved settings, clamped; the defaults where the file has none.
 pub fn load() -> Settings {
-    let text = path().and_then(|p| read(&p).ok()).unwrap_or_default();
+    let text = path().and_then(|p| read(p).ok()).unwrap_or_default();
     let mut s = Settings::parse(&text);
     s.sanitize();
     s
 }
 
-/// Write the settings that changed since `loaded` (see `Settings::changes`).
-/// Fails quietly, as the registry write did: no HOME, a folder that can't be
-/// made or written, a config file that can't be read (it is then left alone).
-/// The file is written whole to a temp file beside it, flushed, and moved
-/// over it, so a crash or power cut leaves the old file or the new one.
-/// Returns whether the file now holds `s`.
-pub fn save(s: &Settings, loaded: &Settings) -> bool {
-    let Some(path) = path() else { return false };
-    let Ok(old) = read(&path) else { return false };
-    let new = merge(&old, &s.changes(loaded));
-    if new == old { return true; }
+/// How long `save` waits for another window's save to finish.
+const LOCK_WAIT_MS: u32 = 2000;
+
+/// Write the settings that changed since `saved`, the settings as last read
+/// or written (see `Settings::changes`), and on success make `saved` the
+/// settings now written. Fails quietly, as the registry write did: no HOME, a
+/// folder that can't be made or written, a config file that can't be read
+/// (it is then left alone), another window's save not done in
+/// `LOCK_WAIT_MS`.
+///
+/// `config.lock` beside the file, opened with no sharing, is held from the
+/// read to the move, so windows closing together (Close all windows, logoff)
+/// take turns, each merging into the file the last one left. The file is
+/// written whole to a temp file beside it, flushed, and moved over it, so a
+/// crash or power cut leaves the old file or the new one.
+pub fn save(s: &Settings, saved: &mut Settings) {
+    let Some(path) = path() else { return };
     let body = &path[..path.len() - 1];
+    let beside = |ext: &str| -> Vec<u16> { body.iter().copied().chain(ext.encode_utf16()).chain(Some(0)).collect() };
     // The folder, if it isn't there yet (failure shows up below).
     if let Some(i) = body.iter().rposition(|&c| c == b'\\' as u16 || c == b'/' as u16) {
         let dir: Vec<u16> = body[..i].iter().copied().chain(Some(0)).collect();
         unsafe { CreateDirectoryW(dir.as_ptr(), null_mut()) };
     }
-    // One temp file per process, so two windows closing at once don't clash.
-    let tmp: Vec<u16> = body.iter().copied()
-        .chain(format!(".{}.tmp", std::process::id()).encode_utf16()).chain(Some(0)).collect();
+    let lock_name = beside(".lock");
+    let mut waited = 0;
+    let lock = loop {
+        let h = unsafe { CreateFileW(lock_name.as_ptr(), GENERIC_WRITE, 0, null_mut(), OPEN_ALWAYS, 0, 0) };
+        if h != INVALID_HANDLE_VALUE { break h; }
+        if unsafe { GetLastError() } != ERROR_SHARING_VIOLATION || waited >= LOCK_WAIT_MS { return; }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        waited += 10;
+    };
+    if let Some(named) = write_locked(s, saved, path, &beside(&format!(".{}.tmp", std::process::id()))) {
+        *saved = Settings { in_file: named, ..s.clone() };
+    }
+    unsafe { CloseHandle(lock) };
+}
+
+/// `save`'s read, merge and write, under the lock: on success, the
+/// settings the file now names (`Settings::in_file`).
+fn write_locked(s: &Settings, saved: &Settings, path: &[u16], tmp: &[u16]) -> Option<u32> {
+    let old = read(path).ok()?;
+    let new = merge(&old, &s.changes(saved));
+    let named = Settings::parse(&new).in_file;
+    if new == old { return Some(named); }
     unsafe {
         let h = CreateFileW(tmp.as_ptr(), GENERIC_WRITE, 0, null_mut(), CREATE_ALWAYS, 0, 0);
-        if h == INVALID_HANDLE_VALUE { return false; }
+        if h == INVALID_HANDLE_VALUE { return None; }
         let mut w = 0u32;
         let ok = WriteFile(h, new.as_ptr(), new.len() as u32, &mut w, null_mut()) != 0 && w as usize == new.len()
             && FlushFileBuffers(h) != 0;
         CloseHandle(h);
         if ok && MoveFileExW(tmp.as_ptr(), path.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0 {
-            return true;
+            return Some(named);
         }
         DeleteFileW(tmp.as_ptr());
-        false
+        None
     }
 }
