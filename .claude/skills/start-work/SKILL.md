@@ -8,7 +8,7 @@ You are picking up **$ARGUMENTS** from the Forgejo repo `craig/n7e_pad`: an issu
 
 **Running this skill is the user's go-ahead to commit, push the issue's branch and open a pull request, or, for a PR, to commit and push to that PR's branch** (the user's decisions, 2026-12-10 and 2026-12-11). It is not a go-ahead to push to `main` or `v1`, merge the PR, push tags, tag a release or force-push: never do those.
 
-The work is split in two (issue 23). **Part A** is yours, the session that ran the skill: read the issue, check that it says what "done" looks like, size the work, set up the worktree, and hand it to one agent with the model and effort that size calls for. **Part B** is the agent's: plan, work, keep the issue up to date and test. Then you have a second agent review the change, and the developer answers the review before it commits, pushes and opens the PR. A subagent can't start another agent, so you run the review between the two. Last, you check what was done and report.
+The work is split in two (issue 23). **Part A** is yours, the session that ran the skill: read the issue, check that it says what "done" looks like, size the work, set up the worktree, and hand it to one agent with the model and effort that size calls for. **Part B** is the agent's: plan, work, keep the issue up to date, test, commit, push and open the PR. Then you have a second agent review the PR and post its review on it as a comment, and hand the work back to the first agent, which fixes, pushes and answers on the PR. A subagent can't start another agent, which is why you pass the work between the two. Last, you check what was done and report.
 
 ## The Forgejo helper
 
@@ -91,32 +91,34 @@ Read C:\Development\n7e_pad\CLAUDE.md, then <this skill's base directory>\SKILL.
 - How far an earlier run got: <commits and comments, or "nothing yet">
 ```
 
-Wait for it to finish; don't poll it. While it runs, don't change the worktree or post on the issue yourself. It comes back either with a question or ready for review (B3).
+Wait for it to finish; don't poll it. While it runs, don't change the worktree or post on the issue yourself. It comes back either with a question or with the PR opened (B5).
 
 **If it comes back with a question**, it has already posted it on the issue. Ask the user the same question in the chat; when they answer, give the agent the answer with `SendMessage` (to the agent's id) so it carries on where it stopped. Don't start a new agent for it.
 
-## A5. Have the change reviewed
+## A5. Have the PR reviewed
 
-When the developer says it is ready for review, start a **second, new** agent, so the review doesn't share the developer's assumptions: `subagent_type` `general-purpose`, the reviewer's `model` and `effort` from A2, `description` `Review issue N`, and this prompt:
+When the developer comes back with the PR opened, start a **second, new** agent to review the PR and comment on it. A new agent doesn't share the developer's assumptions. Give it `subagent_type` `general-purpose`, the reviewer's `model` and `effort` from A2, `description` `Review PR <number>`, and this prompt:
 
 ```text
-You are reviewing a change to n7e pad (craig/n7e_pad) before it is committed. Report only: don't edit any file, commit, push or post anything.
+You are reviewing Forgejo pull request #<PR> of craig/n7e_pad, "<title>", and posting your review on it as a comment. Don't edit any file, commit or push.
 Read C:\Development\n7e_pad\CLAUDE.md first.
-- Worktree: <worktree>. The change is everything since <start commit>: `git -C <worktree> diff <start commit>`, plus the untracked files `git -C <worktree> status --porcelain` lists (read those whole).
-- What it is for: Forgejo issue #N (or: the requests on PR #N), read with `powershell -NoProfile -File C:\Development\n7e_pad\.claude\skills\start-work\forgejo.ps1 issue -Number N` (or `pull`). Done means: <definition of done>
-- The developer's summary: <its ready-for-review report>
+- The change: `git -C <worktree> diff <start commit>..HEAD` in the worktree <worktree> (`git -C <worktree> log <start commit>..HEAD` for its commits).
+- What it is for: Forgejo issue #N (or: the requests on PR #N). Read it, and the PR, with `powershell -NoProfile -File C:\Development\n7e_pad\.claude\skills\start-work\forgejo.ps1 issue -Number N` and `pull -Number <PR>`. Done means: <definition of done>
 - You may build and run tests with $env:CARGO_TARGET_DIR = "$env:TEMP\n7e_pad-target-issue-N-review".
 Check that the change does what "done" means and nothing it shouldn't; look for bugs (give the concrete input or sequence that goes wrong), broken CLAUDE.md conventions and invariants (§4), missing or weakened tests, startup cost not measured (§5), CLAUDE.md and README not updated, and, on a v1 base, anything that isn't a bug fix.
-Report your findings most severe first, each with file:line, what is wrong, how it goes wrong, a suggested fix, and "must fix" or "suggestion". If you found nothing worth changing, say so plainly.
+Write the review to a file in <scratchpad> (UTF-8, no BOM): a first line `**Review** (<model>, <effort> effort)`, then the findings most severe first, each with `path:line`, what is wrong, how it goes wrong, a suggested fix, and **must fix** or **suggestion**; if you found nothing worth changing, say so plainly. Post it with `forgejo.ps1 comment -Number <PR> -BodyFile <file>`. Never print the FORGEJO_TOKEN or the server's hostname.
+End with the comment's URL and the findings.
 ```
 
-Send its findings to the developer with `SendMessage`: "Review findings: <findings in full>. Answer them as in B4." When it comes back, send its answers to the **same reviewer** with `SendMessage` for one check of the fixes (`git -C <worktree> diff` shows them). Send anything still "must fix" back to the developer once more. A third round isn't needed: whatever is still open goes in the PR's "Review" section for the user. Then tell the developer: "Carry on from B5."
+Note `git -C <worktree> rev-parse HEAD` (the head before the fixes), then send the developer the review with `SendMessage`: "The review is on the PR: <url>. <findings in full>. Answer it as in B6." When it comes back, send the **same reviewer** the developer's answer with `SendMessage`: "The developer answered: <url>. Its fixes are `<head before>..HEAD`. Check them once and post a follow-up comment on the PR in the same form." Send anything still "must fix" back to the developer once more. There is no third round: whatever is still open stays on the PR, for the user. Then tell the developer: "Carry on from B7."
 
-If the reviewer finds nothing, tell the developer: "The review found nothing. Carry on from B5."
+If the review found nothing, tell the developer: "The review found nothing. Carry on from B7."
+
+The reviewer posts as `claude`, so a later `/start-work pr<number>` doesn't take its comments for requests. The developer has answered them by then.
 
 ## A6. Check and report
 
-The agent's report is its own account, not proof. Check it: `git -C <worktree> log --oneline origin/<base>..` and `git -C <worktree> log --show-signature -1` (signed, by `n7e_dev1`, no AI attribution), `git -C <worktree> status` (clean), `prs -Head issue-N-<slug>` (the PR is open), and `issue -Number N` (the plan, decisions and PR link are there). If something it said was done isn't, give it back to the agent with `SendMessage`, or say so to the user.
+The agent's report is its own account, not proof. Check it: `git -C <worktree> log --oneline origin/<base>..` and `git -C <worktree> log --show-signature -1` (signed, by `n7e_dev1`, no AI attribution), `git -C <worktree> status` (clean), `prs -Head issue-N-<slug>` (the PR is open), `issue -Number N` (the plan, decisions and PR link are there), and `pull -Number <PR>` (the review and the answer to it are there). If something it said was done isn't, give it back to the agent with `SendMessage`, or say so to the user.
 
 Then report in a few lines: the PR's URL, the branch and worktree, the commits, the size and models chosen, the decisions recorded on the issue, what the review found and what became of it, what was tested and what wasn't, and anything left for the user. Leave the worktree in place (the user may want to look at it, and review fixes go there).
 
@@ -163,26 +165,13 @@ The issue is where the user follows the work, so **post a comment on the issue**
 
 When done, build in release and run the whole suite (`cargo build --release`, then `cargo test`, in the background if it may take more than two minutes). If tests fail, fix them; if a failure is unrelated to this work (fails on `origin/<base>` too), say so on the issue and in the PR rather than hiding it. Never skip or weaken a test to get green.
 
-Then **stop for the review**: don't commit yet. End your turn with `Ready for review`, then a short summary: what changed and where, the tests run and their results, and anything you are unsure of. The session that started you has another agent review the change and sends you its findings.
-
-## B4. Answer the review
-
-Take each finding in turn: fix it, or say why not (a finding can be wrong; say what it missed). Run the tests again for what you changed, and the whole suite if you changed Rust code. Then post one comment on the issue:
-
-```markdown
-**Review** (<reviewer model>, <effort> effort)
-- <finding, in a line>: fixed / not changed, because ...
-```
-
-End your turn with the same list. The reviewer may check your fixes once and send more; answer those the same way, adding to the comment's list with a second comment. When told "Carry on from B5", go on.
-
-## B5. Commit and push
+## B4. Commit and push
 
 Commit with the `commit` skill, in the worktree, passing `push` and noting that the branch is `issue-N-<slug>` (not `main` or `v1`), so its branch check expects it. Its rules hold: signed commits by `n7e_dev1`, one change per commit, no Claude/AI attribution. Mention the issue in the commit bodies where it helps (`Part of #N`).
 
 Push only the issue's branch: `git push -u origin issue-N-<slug>`. If the push is rejected, stop and say so in your report; never force-push.
 
-## B6. Open the pull request
+## B5. Open the pull request
 
 Write the PR body:
 
@@ -194,9 +183,6 @@ Closes #N
 
 ## Decisions
 - ... (the same decisions as on the issue, in short)
-
-## Review
-- Reviewed by <model> at <effort> effort: <each finding in a line, and what was done; anything still open, said plainly>
 
 ## Testing
 - `cargo test`: passed / what failed and why
@@ -229,9 +215,22 @@ Finally post a short comment on the issue: `Pull request: <url>`, with one line 
 
 **v1 too:** if this fixes a bug `v1` also has, say so in the PR and in your report, so the user can be offered the fix on `v1` afterwards. Don't do it in this run.
 
+Then **stop for the review**: end your turn with `PR opened: <url>` and a short summary of what changed, the tests and their results, and anything you are unsure of. The session that started you has another agent review the PR and comment on it, then hands the work back to you.
+
+## B6. Answer the review
+
+The review is a comment on the PR. Take each finding in turn: fix it, or say why not (a finding can be wrong; say what it missed). Run the tests again for what you changed, and the whole suite if you changed Rust code. Commit and push the fixes as in B4, then post one comment on the PR:
+
+```markdown
+**Answer to the review**
+- <finding, in a line>: fixed in <commit> / not changed, because ...
+```
+
+End your turn with that comment's URL and the same list. The reviewer checks your fixes once and may post more; answer those the same way, in a new comment. When told "Carry on from B7", go on.
+
 ## B7. Report
 
-End with: the PR's URL, the commits, the decisions posted on the issue, the review's findings and what was done about them, what was tested and what wasn't, any screenshots posted, and anything left undone.
+End with: the PR's URL, the commits, the decisions posted on the issue, the review's findings and what was done about them (anything still open, said plainly), what was tested and what wasn't, any screenshots posted, and anything left undone.
 
 # On a pull request
 
@@ -264,7 +263,6 @@ Then `git -C <worktree> status --porcelain` must be empty and `git -C <worktree>
 
 **Part B on a PR.** Everything is posted on the PR, never on the issue it closes:
 - **B1:** the plan comment opens `Picking up the requests since <date of claude's last comment, or "the PR was opened"> (<size>: <model>, <effort> effort).` and plans each request in turn.
-- **B4:** the review comment goes on the PR.
-- **B5:** commit with the `commit` skill, passing `push` and naming `<head>` as the branch. Push only that branch, `git push origin <head>`; if it is rejected, stop and say so in your report; never force-push.
-- **B6:** don't open a PR. Post one comment on the PR that answers each request in turn: what was done and in which commit, or why it wasn't done. Answer line comments in it too, by file and line (the helper can't reply inside a review's thread). Attach screenshots to that comment, as in B6. If the PR's description has become wrong, say what changed in that comment rather than editing the description.
+- **B4:** commit with the `commit` skill, passing `push` and naming `<head>` as the branch. Push only that branch, `git push origin <head>`; if it is rejected, stop and say so in your report; never force-push.
+- **B5:** don't open a PR. Post one comment on the PR that answers each request in turn: what was done and in which commit, or why it wasn't done. Answer line comments in it too, by file and line (the helper can't reply inside a review's thread). Attach screenshots to that comment, as in B5. If the PR's description has become wrong, say what changed in that comment rather than editing the description. Then stop for the review as in B5, ending with that comment's URL.
 - **B7:** the report names the PR and the requests answered.
