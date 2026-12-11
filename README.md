@@ -53,17 +53,37 @@ If you clone the repository and build the `main` branch, you get the latest v2 f
 - **Plugins**: DLLs dropped into a `plugins` folder next to the exe add features; Vim keys is the first. See [Plugins](#plugins).
 - **Undo and redo** go back up to 10,000 steps and forward again: **Edit > Undo** (Ctrl+Z) and **Edit > Redo** (Ctrl+Y or Ctrl+Shift+Z). Typing comes back a word at a time, a run of Backspaces or Deletes as one step, and every other change (paste, cut, Replace All, Tab on lines) as one step each. Undoing back to the last save clears the `*` in the title, and Word Wrap no longer loses the history.
 - **Several files in one window**: **File > Open** and **File > New** open a document beside the others instead of replacing the one shown, and **File > Close** (Ctrl+F4) closes it. The **Files** menu (the `files.dll` plugin) lists them, with `*` on those with unsaved changes; choose one to show it. **Ctrl+Tab** goes back to the last document shown, and pressing it again returns. Each document keeps its own selection, scroll position, zoom and undo history.
+- **Settings in a text file**: preferences live in `.n7e_pad\config` in your user folder, plain `name=value` lines you can edit. See [Settings](#settings).
 - **The session**: closing n7e pad saves its documents, unsaved text and Untitled documents included, without asking, and the next start opens them all again. See [Plugins](#plugins).
 
 ## Install
 
-Download `n7e_pad-<version>-x86_64-windows.zip` from the Releases page, unzip it anywhere and run `n7e_pad.exe`. There is no installer. The zip also holds `plugins\vim.dll` (Vim keys), `plugins\lines.dll` (line numbers) and `plugins\files.dll` (the Files menu); delete any of them to turn it off, or download the bare `n7e_pad-<version>-x86_64-windows.exe` instead for a plain Notepad. Preferences are stored in `HKCU\Software\n7e_pad`.
+Download `n7e_pad-<version>-x86_64-windows.zip` from the Releases page, unzip it anywhere and run `n7e_pad.exe`. There is no installer. The zip also holds `plugins\vim.dll` (Vim keys), `plugins\lines.dll` (line numbers) and `plugins\files.dll` (the Files menu); delete any of them to turn it off, or download the bare `n7e_pad-<version>-x86_64-windows.exe` instead for a plain Notepad. Preferences are stored in a plain-text file, `.n7e_pad\config` in your user folder (see [Settings](#settings)).
 
 ```powershell
 n7e_pad.exe "C:\path\to\file.txt"
 ```
 
 To build it yourself, see [Building from source](#building-from-source).
+
+### Settings
+
+n7e pad remembers the font, Word Wrap, the status bar, the window's position and size, and the Find options in `%USERPROFILE%\.n7e_pad\config` (in `%HOME%` instead, if that is set), the folder that also holds `files.dll`'s session. It is plain text, one `name=value` per line:
+
+```ini
+# Lines starting with # or ; are comments.
+font=Consolas
+font_size=11
+word_wrap=true
+status_bar=true
+window_x=182
+window_y=182
+window_width=1207
+window_height=790
+window_maximized=false
+```
+
+You can edit it in any text editor, n7e pad included, even while n7e pad is open: when a window closes it writes only the settings you changed in that window, and keeps every other line, comments too. Delete a line and that setting is back at its default next time (a window may write the line again, with the default value). Names it doesn't know and values it can't read are ignored, and out-of-range values fall back to the defaults. Delete the file to go back to the defaults.
 
 ### Explorer context menu
 
@@ -155,6 +175,7 @@ The plugin gets the keystrokes and mouse clicks sent to the text area, a call wh
 - Undo goes back up to 10,000 steps, and Edit > Redo (Ctrl+Y, Ctrl+Shift+Z) goes forward again. Undoing back to the saved text clears the modified mark, and Word Wrap keeps the history. The original has one level of undo, where a second Undo redoes, and Word Wrap clears it.
 - When another program changes the open file, n7e pad asks whether to reload it: at once if n7e pad is in front, otherwise when you switch back to it. Yes loads the new version. No keeps your text and marks it unsaved (`*` in the title bar), so Save writes it over the other program's version. Saving over a change you haven't been asked about asks first. The original never notices.
 - One window holds several documents. File > Open, File > New and dropping a file on the window open a document beside the others, without asking to save the one shown; an empty, unchanged Untitled document is used instead. Opening a file that is already open shows it (choosing an encoding in the Open dialog reloads it in that encoding), and Save As won't save over a file another document in the window has open. File > Close (Ctrl+F4) closes the document shown, and Ctrl+Tab shows the last one shown. Closing the window asks about each document with unsaved changes (unless `files.dll` keeps them in its session, below). Opening a file from Explorer or the command line still starts a new window. The original holds one document, and Open and New replace it after asking to save it.
+- Preferences are kept in a plain-text file, `.n7e_pad\config` in your user folder (see [Settings](#settings)), not in the registry, and a window that closes writes only the settings changed in it, so one closed later doesn't undo them. The original keeps them in `HKCU\Software\Microsoft\Notepad`, and v1 in `HKCU\Software\n7e_pad`, written whole by the window closed last. Settings saved there by an older n7e pad aren't carried over.
 - The session (with `files.dll`): closing n7e pad, or logging off, doesn't ask to save its documents, because their unsaved text is saved in the session file instead, and the next start opens them all again (see [Plugins](#plugins)). If the session file can't be written, it says so and asks about each document as usual. Other windows open at the same time ask as usual. The original has no session: it asks on closing and starts empty.
 
 ---
@@ -204,7 +225,7 @@ cargo build --release
 
 The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`, with the plugins, `vim.dll`, `lines.dll` and `files.dll`, beside it. To use a plugin, make a `plugins` folder next to the exe and copy its DLL into it.
 
-`cargo test` runs the unit tests, randomised property ("fuzz") tests, and end-to-end tests that launch the app and drive it like a user would. The end-to-end tests need a normal desktop session and use their own registry key, so your settings aren't touched. See `CLAUDE.md` §6 for the details and for running longer fuzz campaigns.
+`cargo test` runs the unit tests, randomised property ("fuzz") tests, and end-to-end tests that launch the app and drive it like a user would. The end-to-end tests need a normal desktop session and give every window a config file of its own (`N7E_PAD_CONFIG`), so your settings aren't touched. See `CLAUDE.md` §6 for the details and for running longer fuzz campaigns.
 
 ### What's where
 
@@ -221,7 +242,7 @@ The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`, with the 
 | `src/text.rs` | File I/O, encoding detection and conversion |
 | `src/filedlg.rs` | Open and Save As dialogs with the Encoding box (COM, loaded on first use) |
 | `src/tests/`, `tests/` | Unit and fuzz tests; end-to-end and monkey tests of the built app |
-| `src/settings.rs` | Saved preferences (`HKCU\Software\n7e_pad`) |
+| `src/settings.rs` | Saved preferences (`~\.n7e_pad\config`) |
 | `src/ffi.rs` | Hand-written Win32 bindings |
 | `build.rs` | Embeds the app manifest (visual styles, Per-Monitor v2 DPI) and icon without `rc.exe` |
 | `assets/` | Logo, wordmark and app icon (`tools/make-icon.ps1` regenerates `n7e.ico`) |

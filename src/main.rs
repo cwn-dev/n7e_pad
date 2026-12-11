@@ -89,6 +89,9 @@ pub struct App {
     repl_buf: [u16; 256],
     font: HFONT,
     pub s: settings::Settings,
+    /// The settings as last read from or written to the config file, so
+    /// saving writes only what changed (`settings::save` updates it).
+    s_saved: settings::Settings,
     path: Vec<u16>, // full path without NUL; empty == Untitled
     encoding: Encoding,
     eol: usize,
@@ -1695,7 +1698,7 @@ fn save_settings() {
         a.s.x = r.left; a.s.y = r.top; a.s.w = r.right - r.left; a.s.h = r.bottom - r.top;
         a.s.maximized = wp.showCmd == SW_SHOWMAXIMIZED as u32;
     }
-    settings::save(&a.s);
+    settings::save(&a.s, &mut a.s_saved);
 }
 
 unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -1806,10 +1809,11 @@ fn exists(p: &[u16]) -> bool {
 fn main() {
     unsafe {
         let hinst = GetModuleHandleW(null());
+        let prefs = settings::load();
         *APP.0.get() = Some(App {
             hinst, hwnd: 0, edit: 0, status: 0, menu: 0, accel: 0, find_dlg: 0, find_is_replace: false,
             fr_msg: 0, fr: core::mem::zeroed(), find_buf: [0; 256], repl_buf: [0; 256], font: 0,
-            s: settings::load(), path: Vec::new(), encoding: Encoding::Utf8, eol: EC_ENDOFLINE_CRLF,
+            s: prefs.clone(), s_saved: prefs, path: Vec::new(), encoding: Encoding::Utf8, eol: EC_ENDOFLINE_CRLF,
             title_dirty: false, last_status: (-1, -1, 0), edit_proc: 0, caret_hook: 0,
             edit_depth: 0, plugins: Vec::new(), plugin_files: Vec::new(), in_plugin: false,
             text_lock: 0, text_ptr: null(), text_len: 0, doc_locks: Vec::new(), plugin_status: String::new(), status_title: false,

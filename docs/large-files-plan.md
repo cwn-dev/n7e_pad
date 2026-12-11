@@ -144,7 +144,7 @@ Each phase is benchmarked against the commit before it, per CLAUDE.md §5, and g
   - CRLF falling on a boundary, and bare CR line endings;
   - a double-byte ANSI line with no breaks;
   - a single line longer than the long-line limit.
-- **End-to-end tests** (`tests/gui.rs`): an environment variable that lowers the size limit, as `N7E_PAD_SETTINGS_KEY` does for settings, lets them use large-file mode on small fixtures, so CI never needs a huge file. Cover: open, scroll to the end, Go To, Find across blocks, edit at both ends, save, undo across a section move, Word Wrap, a rename-over from another program, and a refused in-place write.
+- **End-to-end tests** (`tests/gui.rs`): an environment variable that lowers the size limit, as `N7E_PAD_CONFIG` moves the config file, lets them use large-file mode on small fixtures, so CI never needs a huge file. Cover: open, scroll to the end, Go To, Find across blocks, edit at both ends, save, undo across a section move, Word Wrap, a rename-over from another program, and a refused in-place write.
 - **Monkey test:** a `monkey_large` variant with the low limit, checking as `monkey` does that Save writes exactly the on-screen text and that undoing everything gives back the starting file.
 
 ## Risks

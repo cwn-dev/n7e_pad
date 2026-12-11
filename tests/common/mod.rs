@@ -3,9 +3,9 @@
 //! between processes are used: WM_GETTEXT/WM_SETTEXT, WM_CHAR, WM_COMMAND,
 //! EM_SETSEL and EM_GETSEL with null pointers.
 //!
-//! Every instance gets its own registry key (N7E_PAD_SETTINGS_KEY), so the
-//! tests never read or overwrite the user's own settings, and they don't
-//! touch the clipboard.
+//! Every instance gets its own config file (N7E_PAD_CONFIG, see
+//! `config_path`), so the tests never read or overwrite the user's own
+//! settings, nor each other's, and they don't touch the clipboard.
 #![allow(dead_code, non_snake_case, clippy::upper_case_acronyms)]
 
 use std::os::windows::process::CommandExt;
@@ -352,8 +352,8 @@ impl Pad {
 
     pub fn empty() -> Pad { Pad::launch_raw("") }
 
-    /// `key`: use this settings key (the caller deletes it) instead of a
-    /// private one that is deleted on drop.
+    /// `key`: use these settings (`config_path(key)`; the caller deletes
+    /// them) instead of private ones that are deleted on drop.
     pub fn launch_with_key(args: &str, key: Option<&str>) -> Pad { Pad::launch_opts(args, key, None) }
 
     pub fn launch_opts(args: &str, key: Option<&str>, cwd: Option<&Path>) -> Pad {
@@ -366,7 +366,8 @@ impl Pad {
         let owns_key = key.is_none();
         let key = key.map(str::to_owned).unwrap_or_else(new_key);
         let mut cmd = Command::new(exe);
-        cmd.env("N7E_PAD_SETTINGS_KEY", &key);
+        // Settings of its own, whatever HOME is (see below and `Install`).
+        cmd.env("N7E_PAD_CONFIG", config_path(&key));
         // Vim keys read %HOME%\_vimrc: the exe's folder has none unless a test writes one.
         cmd.env("HOME", exe.parent().unwrap());
         for (k, v) in env { cmd.env(k, v); }
@@ -517,7 +518,7 @@ impl Pad {
         assert_eq!(self.wait_exit(), 0);
     }
 
-    pub fn reg_query(&self, name: &str) -> Option<u32> { reg_query(&self.key, name) }
+    pub fn config_get(&self, name: &str) -> Option<String> { config_get(&self.key, name) }
 }
 
 impl Drop for Pad {
@@ -526,7 +527,7 @@ impl Drop for Pad {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        if self.owns_key { reg_delete(&self.key); }
+        if self.owns_key { config_delete(&self.key); }
     }
 }
 
@@ -541,26 +542,31 @@ fn items_of(m: isize) -> Vec<(String, bool)> {
     }
 }
 
-pub fn reg_path(key: &str) -> String { format!(r"HKCU\Software\{key}") }
+/// The config file of the settings `key` (what `N7E_PAD_CONFIG` names).
+pub fn config_path(key: &str) -> PathBuf { std::env::temp_dir().join(format!("{key}.config")) }
 
-pub fn reg_query(key: &str, name: &str) -> Option<u32> {
-    let out = Command::new("reg").args(["query", &reg_path(key), "/v", name]).output().ok()?;
-    let s = String::from_utf8_lossy(&out.stdout);
-    let hex = s.split_whitespace().skip_while(|w| *w != "REG_DWORD").nth(1)?;
-    u32::from_str_radix(hex.trim_start_matches("0x"), 16).ok()
+/// A setting's value in a config file, as its last line naming it says.
+pub fn config_get_in(path: &Path, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().filter_map(|l| l.split_once('=')).filter(|(n, _)| n.trim().eq_ignore_ascii_case(name))
+        .last().map(|(_, v)| v.trim().to_owned())
 }
 
-pub fn reg_set_dword(key: &str, name: &str, v: u32) {
-    let ok = Command::new("reg").args(["add", &reg_path(key), "/v", name, "/t", "REG_DWORD", "/d", &v.to_string(), "/f"])
-        .output().unwrap().status.success();
-    assert!(ok, "reg add failed");
+pub fn config_get(key: &str, name: &str) -> Option<String> { config_get_in(&config_path(key), name) }
+
+/// Add a `name=value` line to the settings `key` (the last line naming a setting wins).
+pub fn config_set(key: &str, name: &str, value: &str) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(config_path(key)).unwrap();
+    writeln!(f, "{name}={value}").unwrap();
 }
 
-pub fn reg_delete(key: &str) {
-    let _ = Command::new("reg").args(["delete", &reg_path(key), "/f"]).output();
+pub fn config_delete(key: &str) {
+    let _ = std::fs::remove_file(config_path(key));
+    let _ = std::fs::remove_file(std::env::temp_dir().join(format!("{key}.config.lock")));
 }
 
-/// A fresh, unique settings key name for tests that relaunch.
+/// A fresh, unique settings name for tests that relaunch: see `config_path`.
 pub fn new_key() -> String {
     format!("n7e_pad_test_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }

@@ -205,12 +205,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\Development\n7e_pad\.clau
 
 The title reads like a commit subject (present tense, no full stop).
 
-**Screenshots**, when the change shows in the window (a menu, a dialog, the status bar, what is drawn in the text area): take them from your release build and post them on the PR as one comment, with a line on what each shows. Before and after helps when the difference is the point: build `origin/<base>` in a second worktree for the "before". Take each with `tools/snap.ps1` (`-Keys` takes `SendKeys` codes, so real Ctrl and Shift work), never against the user's own settings:
+**Screenshots**, when the change shows in the window (a menu, a dialog, the status bar, what is drawn in the text area): take them from your release build and post them on the PR as one comment, with a line on what each shows. Before and after helps when the difference is the point: build `origin/<base>` in a second worktree for the "before". Take each with `tools/snap.ps1` (`-Keys` takes `SendKeys` codes, so real Ctrl and Shift work), never against the user's own settings or session (both live in `%HOME%\.n7e_pad`; a "before" build older than issue 2 keeps its settings in the registry instead, so give it `$env:N7E_PAD_SETTINGS_KEY = 'n7e_pad_snap_issue_N'` too and delete that key afterwards):
 
 ```powershell
-$env:N7E_PAD_SETTINGS_KEY = 'n7e_pad_snap_issue_N'; $env:HOME = '<a scratch folder>'
+$env:HOME = '<a scratch folder>'
 powershell -NoProfile -ExecutionPolicy Bypass -File <worktree>\tools\snap.ps1 -Exe <exe> -File <sample file> -Out <png> -Keys "<keys>"
-Remove-Item HKCU:\Software\n7e_pad_snap_issue_N -Recurse -ErrorAction SilentlyContinue
 ```
 
 Look at every PNG with the Read tool before posting it: the window whole, the state you meant, no error box, nothing but n7e pad in it. Then `comment -Number <PR number> -BodyFile <file> -Attach before.png,after.png`. (The `screenshots` skill is for the README's images only; leave those alone unless the issue asks.)

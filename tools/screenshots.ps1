@@ -8,7 +8,8 @@ dialog) and captures each window twice, over a white and then a black backdrop.
 The pair gives every pixel's alpha, so the PNGs keep the real Windows 10 window
 shadow on a transparent background and look right on light and dark pages.
 
-The app runs with its own settings key, so the real preferences are not
+The app runs with HOME pointed at a temporary folder, so neither the real
+preferences (~\.n7e_pad\config) nor the real session (files.dll) are
 touched. It is driven with window messages, except for one mouse click that
 opens the Edit menu (the pointer is put back afterwards), so leave the mouse
 alone for the few seconds it takes.
@@ -22,8 +23,7 @@ most a 1609x1121 display offers) for sharp text on 2x screens.
 Each shot is an entry in $shots below: a name (the PNG's), the frame size in
 96-DPI pixels, the plugins it runs with (copied beside a copy of the exe from
 the exe's folder, so build them first) and a Setup block that drives the app
-into the state to capture. -Only takes just the shots named. HOME points at a
-temporary folder, so files.dll neither reads nor writes the real session.
+into the state to capture. -Only takes just the shots named.
 
 .EXAMPLE
 tools/screenshots.ps1 -Scale 175
@@ -433,9 +433,6 @@ $OutDir = (New-Item -ItemType Directory -Force $OutDir).FullName
 $dir = New-Item -ItemType Directory -Force (Join-Path $env:TEMP 'n7e_pad-screenshots')
 $file = Join-Path $dir 'notes.txt'
 [IO.File]::WriteAllText($file, $text, (New-Object Text.UTF8Encoding $false))
-$key = 'n7e_pad_screenshots'
-$oldKey = $env:N7E_PAD_SETTINGS_KEY
-$env:N7E_PAD_SETTINGS_KEY = $key
 $oldHome = $env:HOME
 $env:HOME = $dir.FullName
 $Margin = 40   # 96-DPI pixels of backdrop around the frame, room for the shadow
@@ -453,9 +450,7 @@ try {
 } finally {
     if ($backdrop) { $backdrop.Close() }
     if ([DisplayScale]::Current -ne $oldScale) { [DisplayScale]::Set($oldScale) }
-    $env:N7E_PAD_SETTINGS_KEY = $oldKey
     $env:HOME = $oldHome
-    Remove-Item "HKCU:\Software\$key" -Recurse -ErrorAction SilentlyContinue
     Remove-Item $dir -Recurse -ErrorAction SilentlyContinue
 }
 

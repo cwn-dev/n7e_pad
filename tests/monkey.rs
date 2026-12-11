@@ -130,5 +130,5 @@ fn run(vim: bool) {
     assert!(pad.text() == on_screen, "redoing what was undone doesn't give back the end (seed {seed:#x})");
     assert!(!pad.modified(), "back where it was saved (seed {seed:#x})");
     pad.close_discarding();
-    reg_delete(&key);
+    config_delete(&key);
 }
