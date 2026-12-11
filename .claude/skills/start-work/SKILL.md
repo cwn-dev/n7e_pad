@@ -34,6 +34,8 @@ Write every comment and PR body to a file in the scratchpad first (the Write too
 
 # Part A: you, the session that ran the skill
 
+**First, turn on ponytail at full** (issue 25): invoke the `ponytail:ponytail` skill with the argument `full`, the Skill tool's form of `/ponytail full`, before anything else. The developer agent does the same at B1, since it starts without this session's skills. If the skill isn't available, carry on without it and say so in the report.
+
 ## A1. Read the issue
 
 Take the issue number from the arguments (a bare number, `#42` or an issue URL); anything after it is the user's notes. Run `issue -Number N` and read the title, body, labels and **every comment**: later comments often change the spec.
@@ -82,7 +84,7 @@ Start one agent with the Agent tool: `subagent_type` `general-purpose`, the `mod
 
 ```text
 You are doing Forgejo issue #N of craig/n7e_pad, "<title>", and taking it through to a pull request.
-Read C:\Development\n7e_pad\CLAUDE.md, then <this skill's base directory>\SKILL.md, and follow its Part B. Part A is done.
+Read C:\Development\n7e_pad\CLAUDE.md, then <this skill's base directory>\SKILL.md, and follow its Part B. Part A is done. Start by invoking the ponytail:ponytail skill with `full` (B1).
 - Worktree: C:\Development\n7e_pad\.claude\worktrees\issue-N (branch issue-N-<slug>, base <base>). Work only there.
 - Cargo target folder: $env:TEMP\n7e_pad-target-issue-N
 - Done means: <A1's definition of done>
@@ -127,6 +129,8 @@ Then report in a few lines: the PR's URL, the branch and worktree, the commits, 
 You have no way to ask the user anything. When this part says to ask, post the question on the issue, then end your turn with the question as your final message; the session that started you will ask the user and send you the answer.
 
 ## B1. Plan, and say so on the issue
+
+First invoke the `ponytail:ponytail` skill with the argument `full` (`/ponytail full`), so the work follows it; if it isn't available, carry on and say so in your report.
 
 Read the code the issue touches and work out a plan. Then post **one** comment on the issue:
 
