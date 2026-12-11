@@ -163,7 +163,17 @@ The issue is where the user follows the work, so **post a comment on the issue**
 - when the plan changes from the one posted, and why;
 - when you stop on a question (above);
 - for anything found along the way that is out of this issue's scope (a bug elsewhere, a follow-up): describe it, don't fix it here;
-- for a test that fails on `origin/<base>` too (B3).
+- for a test that fails on `origin/<base>` too (B3);
+- for benchmark results (`tools/bench.ps1`, or any other timing or size you measured), as a Markdown table, when you have them (issue 28). One row per case, one column per build; each cell gives the medians of every round (`68.3 / 67.4`), with the runs and the unit in the first header; then a line on how it was measured and what it shows:
+  ```markdown
+  | Startup, median of 20 runs (ms) | before (`<commit>`) | after |
+  |---|---|---|
+  | Empty window | 69.5 / 67.8 | 68.3 / 67.4 |
+  | 22 MB file | 220 / 222 | 226 / 232 |
+
+  Release builds, two rounds, throwaway settings key. No measurable difference.
+  ```
+  Add rows for sizes (exe, plugin DLLs, in bytes) and minimums when they matter.
 
 ## B3. Test
 
@@ -190,7 +200,7 @@ Closes #N
 
 ## Testing
 - `cargo test`: passed / what failed and why
-- Measured: ... (startup numbers, if any)
+- Measured: the benchmark table posted on the issue (B2), repeated here below this list, or "nothing that touches startup or loading, not measured"
 - Not covered by automated tests: ... (checked by hand how, or not at all)
 
 ## Left out / follow-ups
