@@ -2,6 +2,7 @@
 Forgejo API helper for the start-work skill. Keep this file ASCII (CLAUDE.md section 3).
 
   forgejo.ps1 issue   -Number 42                    issue + comments, as JSON
+  forgejo.ps1 pull    -Number 42                    PR + branches, comments, reviews and their line comments, as JSON
   forgejo.ps1 comment -Number 42 -BodyFile c.md     post a comment, prints its URL
                       [-Attach a.png,b.png]         ... with these images uploaded to it, shown at its end
   forgejo.ps1 prs     -Head issue-42-foo            open PRs from that branch, as JSON
@@ -15,7 +16,7 @@ otherwise mangle non-ASCII text in a string body.
 #>
 param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('issue', 'comment', 'prs', 'pr')]
+    [ValidateSet('issue', 'pull', 'comment', 'prs', 'pr')]
     [string]$Action,
     [int]$Number,
     [string]$BodyFile,
@@ -120,6 +121,34 @@ switch ($Action) {
             comments = @($c | ForEach-Object { [ordered]@{ author = $_.user.login; created = $_.created_at; body = $_.body } })
         }
         Write-Utf8 ($result | ConvertTo-Json -Depth 5)
+    }
+    'pull' {
+        $p = Invoke-Forgejo GET "/pulls/$Number"
+        $c = @(Invoke-Forgejo GET "/issues/$Number/comments")
+        $reviews = @(Invoke-Forgejo GET "/pulls/$Number/reviews" | ForEach-Object {
+            $inline = @()
+            if ($_.comments_count) {
+                $inline = @(Invoke-Forgejo GET "/pulls/$Number/reviews/$($_.id)/comments" | ForEach-Object {
+                    [ordered]@{ path = $_.path; line = $_.position; created = $_.created_at; body = $_.body; diff_hunk = $_.diff_hunk } })
+            }
+            [ordered]@{ author = $_.user.login; state = $_.state; submitted = $_.submitted_at; body = $_.body; comments = $inline }
+        })
+        $result = [ordered]@{
+            number    = $p.number
+            title     = $p.title
+            state     = $p.state
+            merged    = [bool]$p.merged
+            author    = $p.user.login
+            head      = $p.head.ref
+            head_repo = $p.head.repo.full_name
+            base      = $p.base.ref
+            base_repo = $p.base.repo.full_name
+            url       = $p.html_url
+            body      = $p.body
+            comments  = @($c | ForEach-Object { [ordered]@{ author = $_.user.login; created = $_.created_at; body = $_.body } })
+            reviews   = $reviews
+        }
+        Write-Utf8 ($result | ConvertTo-Json -Depth 6)
     }
     'comment' {
         $body = Read-Body

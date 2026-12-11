@@ -1,12 +1,12 @@
 ---
 name: start-work
-description: Pick up an issue from the n7e pad Forgejo repo (craig/n7e_pad) by its number, read its spec, size the work and hand it to an agent of the matching model and effort, which does it on a branch of its own in a worktree, keeps the issue up to date with comments, then commits, pushes and opens a pull request without stopping to ask. Use whenever the user runs /start-work <number>, or asks to start, pick up, work on or implement Forgejo issue N.
-argument-hint: "<issue number> [notes]"
+description: Pick up an issue from the n7e pad Forgejo repo (craig/n7e_pad) by its number, read its spec, size the work and hand it to an agent of the matching model and effort, which does it on a branch of its own in a worktree, keeps the issue up to date with comments, then commits, pushes and opens a pull request without stopping to ask. With `pr<number>` it instead makes the further changes asked for in a pull request's comments and reviews, pushing them to that PR. Use whenever the user runs /start-work <number> or /start-work pr<number>, or asks to start, pick up, work on or implement Forgejo issue N, or to make the changes asked for on PR N.
+argument-hint: "<issue number> | pr<PR number> [notes]"
 ---
 
-You are picking up issue **$ARGUMENTS** from the Forgejo repo `craig/n7e_pad` and taking it through to a pull request. Read `CLAUDE.md` first if it isn't already in context; where it differs from this skill, `CLAUDE.md` wins, except for the push rule below.
+You are picking up **$ARGUMENTS** from the Forgejo repo `craig/n7e_pad`: an issue, taken through to a pull request, or, when the number has `pr` before it, the further changes asked for on an open pull request (follow "On a pull request" at the end as well). Read `CLAUDE.md` first if it isn't already in context; where it differs from this skill, `CLAUDE.md` wins, except for the push rule below.
 
-**Running this skill is the user's go-ahead to commit, push the issue's branch and open a pull request** (the user's decision, 2026-12-10). It is not a go-ahead to push to `main` or `v1`, merge the PR, push tags, tag a release or force-push: never do those.
+**Running this skill is the user's go-ahead to commit, push the issue's branch and open a pull request, or, for a PR, to commit and push to that PR's branch** (the user's decisions, 2026-12-10 and 2026-12-11). It is not a go-ahead to push to `main` or `v1`, merge the PR, push tags, tag a release or force-push: never do those.
 
 The work is split in two (issue 23). **Part A** is yours, the session that ran the skill: read the issue, check that it says what "done" looks like, size the work, set up the worktree, and hand it to one agent with the model and effort that size calls for. **Part B** is the agent's: plan, work, keep the issue up to date, test, commit, push and open the PR. Then you check what it did and report.
 
@@ -17,6 +17,7 @@ All API calls go through `.claude/skills/start-work/forgejo.ps1` (PowerShell; ru
 | Call | Does |
 |---|---|
 | `issue -Number N` | The issue and its comments, as JSON |
+| `pull -Number N` | The PR (state, `merged`, `head` and `base` branches and repos), its comments, and its reviews with their line comments (`path`, `line`, `diff_hunk`), as JSON |
 | `comment -Number N -BodyFile <file> [-Attach a.png,b.png]` | Posts a comment, with the images uploaded to it and shown at its end; prints its URL. A PR is an issue too, so `-Number` can be a PR's number |
 | `prs -Head <branch>` | Open PRs from that branch, as JSON |
 | `pr -Head <branch> -Base main -Title "..." -BodyFile <file>` | Opens a PR; prints its URL, which ends in its number |
@@ -38,7 +39,7 @@ Write every comment and PR body to a file in the scratchpad first (the Write too
 Take the issue number from the arguments (a bare number, `#42` or an issue URL); anything after it is the user's notes. Run `issue -Number N` and read the title, body, labels and **every comment**: later comments often change the spec.
 
 Stop and tell the user, without changing anything, if:
-- the issue is closed, or is actually a pull request (`is_pr`);
+- the issue is closed, or is actually a pull request (`is_pr`; the user may have meant `pr<number>`: ask);
 - `prs -Head` finds an open PR for this issue's branch (see A3 for its name), or a comment links one: say so and ask whether to carry on with it;
 - it is assigned to someone other than `claude` or `craig`.
 
@@ -193,3 +194,36 @@ Finally post a short comment on the issue: `Pull request: <url>`, with one line 
 ## B6. Report
 
 End with: the PR's URL, the commits, the decisions posted on the issue, what was tested and what wasn't, any screenshots posted, and anything left undone.
+
+# On a pull request
+
+`/start-work pr24` (also `pr 24`, `PR #24` or a `/pulls/24` link) makes the further changes asked for on open PR 24. Parts A and B hold, with these differences.
+
+**A1: read the PR, not an issue.** Run `pull -Number N`. Stop and tell the user, without changing anything, if:
+- it is closed or merged;
+- `head_repo` isn't `base_repo` (a fork's branch isn't ours to push), or `head` is `main` or `v1`.
+
+**The requests** are the comments, reviews and line comments by anyone but `claude` posted after `claude`'s last comment or review on the PR (all of them, if `claude` hasn't posted there yet), plus the user's notes after the number. Earlier ones, the PR's description and the issue it closes are context. If there are no requests, say so and stop. "Done" means each request carried out. If one can be read two ways, or asks for work beyond the PR's purpose (that may belong in an issue of its own), ask, on the PR and in the chat, as in A1.
+
+**A2** sizes the requested changes, not the whole PR.
+
+**A3: the PR's branch.** If `git -C C:\Development\n7e_pad worktree list` shows a worktree under `.claude\worktrees` with the `head` branch, use it. If the main checkout itself has it, stop and tell the user (other sessions switch that checkout's branch). Otherwise:
+
+```sh
+cd /c/Development/n7e_pad
+git fetch origin
+git worktree add .claude/worktrees/pr-N <head>                    # the branch exists here
+git worktree add -b <head> .claude/worktrees/pr-N origin/<head>   # it doesn't
+```
+
+Then `git -C <worktree> status --porcelain` must be empty and `git -C <worktree> pull --ff-only` must succeed; otherwise stop and tell the user (uncommitted work, or commits here the remote doesn't have).
+
+**A4: the prompt** starts `You are making further changes to Forgejo pull request #N of craig/n7e_pad, "<title>" (branch <head>, base <base>).`, tells the agent to follow Part B with the differences in "On a pull request", and gives the requests in full, each with its author and where it is (a comment, a review, or `path` line `line` of a line comment), as its definition of done.
+
+**A5** also checks that the new commits are on `origin/<head>` and that the PR has the agent's comments.
+
+**Part B on a PR.** Everything is posted on the PR, never on the issue it closes:
+- **B1:** the plan comment opens `Picking up the requests since <date of claude's last comment, or "the PR was opened"> (<size>: <model>, <effort> effort).` and plans each request in turn.
+- **B4:** commit with the `commit` skill, passing `push` and naming `<head>` as the branch. Push only that branch, `git push origin <head>`; if it is rejected, stop and say so in your report; never force-push.
+- **B5:** don't open a PR. Post one comment on the PR that answers each request in turn: what was done and in which commit, or why it wasn't done. Answer line comments in it too, by file and line (the helper can't reply inside a review's thread). Attach screenshots to that comment, as in B5. If the PR's description has become wrong, say what changed in that comment rather than editing the description.
+- **B6:** the report names the PR and the requests answered.
