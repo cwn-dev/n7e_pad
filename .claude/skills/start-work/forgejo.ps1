@@ -67,7 +67,9 @@ function Invoke-Forgejo([string]$Method, [string]$Path, $Body) {
     }
     # Decode as UTF-8 ourselves: 5.1 may guess another charset.
     $text = [Text.Encoding]::UTF8.GetString($r.RawContentStream.ToArray())
-    if ($text) { return $text | ConvertFrom-Json }
+    # 5.1's ConvertFrom-Json emits a JSON array as one object; returning it from a variable unrolls it,
+    # so a list comes back as its items (and an empty one as nothing, not one $null).
+    if ($text) { $o = $text | ConvertFrom-Json; return $o }
 }
 
 function Read-Body {
