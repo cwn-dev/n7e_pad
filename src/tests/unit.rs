@@ -427,7 +427,7 @@ fn settings_defaults_are_sane() {
 }
 
 #[test]
-fn settings_sanitize_clamps_registry_junk() {
+fn settings_sanitize_clamps_junk() {
     let mut s = Settings::default();
     s.point10 = -5;
     s.weight = 99_999;
@@ -450,6 +450,114 @@ fn settings_sanitize_clamps_registry_junk() {
     (s.x, s.y, s.w, s.h) = (-8, -8, 1000, 700);
     s.sanitize();
     assert_eq!((s.x, s.y, s.w, s.h), (-8, -8, 1000, 700), "a maximised-style negative origin is kept");
+}
+
+fn face_of(s: &Settings) -> String {
+    let n = s.face.iter().position(|&c| c == 0).unwrap();
+    String::from_utf16_lossy(&s.face[..n])
+}
+
+#[test]
+fn config_file_parses_every_setting() {
+    let s = Settings::parse(
+        "font=Courier New\nfont_size=10.5\nfont_weight=700\nfont_italic=true\nfont_charset=0\n\
+         font_pitch_and_family=2\nword_wrap=true\nstatus_bar=false\nwindow_x=-8\nwindow_y=20\n\
+         window_width=800\nwindow_height=600\nwindow_maximized=yes\nfind_up=1\nfind_wrap_around=on\nfind_match_case=TRUE\n");
+    assert_eq!(face_of(&s), "Courier New");
+    assert_eq!((s.point10, s.weight, s.italic, s.charset, s.pitch), (105, 700, 1, 0, 2));
+    assert!(s.wrap && !s.status_bar && s.maximized);
+    assert_eq!((s.x, s.y, s.w, s.h), (-8, 20, 800, 600));
+    assert!(s.reverse && s.wrap_around && s.match_case);
+    assert!(!s.find_used, "only Find or Replace sets that");
+}
+
+#[test]
+fn config_file_skips_what_it_does_not_understand() {
+    let d = Settings::default();
+    let s = Settings::parse(
+        "# a comment: word_wrap=true\n  ; another=1\n\n[section]\nno equals sign\n=no name\n\
+         VimMode=1\nfont=\nfont_size=big\nfont_size=--5\nfont_size=10.\nfont_size=.5\nfont_weight=1e3\n\
+         word_wrap=7\nfont_charset=256\nwindow_x=99999999999\n");
+    assert_eq!(s.face, d.face, "an empty font name is ignored");
+    assert_eq!((s.point10, s.weight, s.charset, s.wrap, s.x), (d.point10, d.weight, d.charset, d.wrap, d.x));
+
+    // Spaces around names and values, any ASCII case, CRLF, and the last line wins.
+    let s = Settings::parse("  Word_Wrap =  true \r\nFONT_SIZE= 12\r\nfont_size=14\r\n font = Lucida Console \r\n");
+    assert!(s.wrap);
+    assert_eq!(s.point10, 140);
+    assert_eq!(face_of(&s), "Lucida Console");
+    // A value may hold '=' and '#'.
+    assert_eq!(face_of(&Settings::parse("font=A=B #1")), "A=B #1");
+}
+
+#[test]
+fn config_font_sizes_and_names() {
+    use crate::settings::{format_tenths, parse_tenths};
+    for (t, s) in [(110, "11"), (105, "10.5"), (10, "1"), (7200, "720"), (-55, "-5.5"), (-5, "-0.5")] {
+        assert_eq!(format_tenths(t), s);
+        assert_eq!(parse_tenths(s), Some(t));
+    }
+    assert_eq!(parse_tenths("10.25"), Some(102), "only the first decimal counts");
+    assert_eq!(parse_tenths("+11"), None);
+    assert_eq!(parse_tenths("999999999"), None, "overflow");
+    assert_eq!(parse_tenths(&format_tenths(i32::MIN)), Some(i32::MIN));
+
+    // Cut to 31 UTF-16 units, never through a surrogate pair.
+    let long = format!("{}\u{1F600}x", "a".repeat(30));
+    let s = Settings::parse(&format!("font={long}"));
+    assert_eq!(face_of(&s), "a".repeat(30), "the emoji would need units 31 and 32");
+    assert_eq!(s.face[31], 0);
+    let s = Settings::parse("font=Café 中文 \u{1F600}");
+    assert_eq!(face_of(&s), "Café 中文 \u{1F600}");
+}
+
+#[test]
+fn config_file_round_trips() {
+    let mut s = Settings::default();
+    for (i, c) in "Café".encode_utf16().enumerate() { s.face[i] = c; }
+    (s.point10, s.weight, s.italic, s.wrap, s.status_bar) = (95, 300, 1, true, false);
+    (s.x, s.y, s.w, s.h, s.maximized) = (-8, 7, 640, 480, true);
+    (s.reverse, s.wrap_around, s.match_case, s.find_used) = (true, false, true, true);
+    let text = crate::settings::merge("", &s.changes(&Settings::default()));
+    assert!(text.starts_with("# n7e pad settings"), "a new file says what it is:\n{text}");
+    let back = Settings::parse(&text);
+    assert_eq!(back.entries(), s.entries());
+    let names: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).map(|l| l.split('=').next().unwrap()).collect();
+    assert_eq!(names, s.entries().iter().map(|e| e.0).collect::<Vec<_>>(), "every setting, in order");
+}
+
+#[test]
+fn config_save_writes_only_what_changed() {
+    use crate::settings::merge;
+    let loaded = Settings::parse("word_wrap=false\nstatus_bar=true\n");
+    let mut now = loaded.clone();
+    now.wrap = true;
+    // Someone changed status_bar in the file meanwhile, and added a comment
+    // and an unknown name: all kept, and word_wrap rewritten in place.
+    let old = "# mine\r\nword_wrap=false\r\nstatus_bar=false\r\nwhatever=1\r\nWORD_WRAP=false\r\n";
+    let new = merge(old, &now.changes(&loaded));
+    let lines: Vec<&str> = new.lines().collect();
+    assert_eq!(&lines[..5], ["# mine", "word_wrap=true", "status_bar=false", "whatever=1", "word_wrap=true"]);
+    assert!(lines[5..].iter().all(|l| !l.starts_with("word_wrap") && !l.starts_with("status_bar")));
+    assert!(lines.contains(&"font=Consolas"), "missing settings are added");
+    assert!(!new.contains("find_"), "Find options only once Find was used");
+    assert!(!new.starts_with("# n7e pad"), "the header only starts a new file");
+
+    // Nothing changed and nothing missing: the same text, so nothing is written.
+    let again = merge(&new, &now.changes(&now));
+    assert_eq!(again, new);
+
+    // Once Find was used, its options are added, and a changed one rewritten.
+    now.find_used = true;
+    let with_find = merge(&new, &now.changes(&now));
+    assert!(with_find.contains("find_match_case=false"));
+    let mut later = now.clone();
+    later.match_case = true;
+    assert!(merge(&with_find, &later.changes(&now)).contains("find_match_case=true"));
+    assert!(!merge(&with_find, &later.changes(&now)).contains("find_match_case=false"));
+
+    // LF endings and a last line without one come out as CRLF.
+    assert_eq!(merge("a=1\nb=2", &[]), "a=1\r\nb=2\r\n");
 }
 
 // ---------------------------------------------------------------- misc helpers

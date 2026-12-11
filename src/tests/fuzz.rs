@@ -361,6 +361,65 @@ fn fuzz_zoom() {
     }
 }
 
+/// Any settings written to a config file, over any text already there, read
+/// back as written; every line that isn't a changed setting's is kept; and
+/// saving again with nothing changed writes the same text.
+#[test]
+fn fuzz_config_file() {
+    use crate::settings::merge;
+    let mut r = rng("config");
+    let names = ["font", "font_size", "word_wrap", "Window_X", "find_up", "find_match_case", "status_bar", "other", "#", ";", "["];
+    for i in 0..iters() {
+        // Junk the file may hold: comments, known and unknown names with any values, odd spacing.
+        let mut old = String::new();
+        for _ in 0..r.below(8) {
+            let line = String::from_utf16_lossy(&units(&mut r, 12)).replace(['\r', '\n'], "");
+            let pad = if r.chance(3) { " " } else { "" };
+            match r.below(3) {
+                0 => old.push_str(&line),
+                _ => { old.push_str(pad); old.push_str(r.pick(&names)); old.push_str(pad); old.push('='); old.push_str(&line); }
+            }
+            old.push_str(r.pick(&["\r\n", "\n"]));
+        }
+        let loaded = Settings::parse(&old);
+        let mut s = loaded.clone();
+        let any = |r: &mut Rng| if r.chance(3) { r.next() as i32 } else { r.below(3000) as i32 - 1000 };
+        if r.chance(2) { s.point10 = any(&mut r); }
+        if r.chance(2) { s.x = any(&mut r); s.w = any(&mut r); }
+        if r.chance(2) { s.weight = any(&mut r); }
+        if r.chance(2) {
+            // A face name of any characters but line breaks, and not starting or ending in a space.
+            let t: String = String::from_utf16_lossy(&valid_text(&mut r, 20)).chars()
+                .filter(|c| !c.is_whitespace() && !c.is_control()).collect();
+            s.face = Settings::parse(&format!("font={t}")).face;
+        }
+        s.wrap = r.chance(2); s.status_bar = r.chance(2); s.maximized = r.chance(2);
+        s.find_used = r.chance(2); s.match_case = r.chance(2);
+
+        let list = s.changes(&loaded);
+        let new = merge(&old, &list);
+        let back = Settings::parse(&new);
+        let (got, want) = (back.entries(), s.entries());
+        for ((name, v), (_, w)) in got.iter().zip(&want) {
+            let in_list = list.iter().find(|c| c.0 == *name);
+            match in_list {
+                Some((_, _, true)) => assert_eq!(v, w, "case {i}: changed {name} reads back\n{old:?}\n{new:?}"),
+                // Unchanged: whatever the file said, or the value if it said nothing.
+                Some((_, _, false)) => assert_eq!(v, &loaded.entries().iter().find(|e| e.0 == *name).unwrap().1, "case {i}: {name}"),
+                None => {}
+            }
+        }
+        for line in old.lines() {
+            let t = line.trim();
+            let owned = t.split_once('=').map(|(n, _)| n.trim()).is_some_and(|n| {
+                !t.starts_with('#') && !t.starts_with(';') && list.iter().any(|c| c.2 && c.0.eq_ignore_ascii_case(n))
+            });
+            if !owned { assert!(new.lines().any(|l| l == line), "case {i}: kept {line:?}\n{new:?}"); }
+        }
+        assert_eq!(merge(&new, &s.changes(&s)), new, "case {i}: saving again changes nothing");
+    }
+}
+
 #[test]
 fn fuzz_settings_sanitize() {
     let mut r = rng("settings");

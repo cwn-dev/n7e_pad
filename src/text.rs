@@ -28,7 +28,10 @@ pub enum LoadError { NotFound, AccessDenied, Other, TooLarge }
 /// Largest file we will open, in bytes.
 pub const MAX_FILE_SIZE: i64 = 0x7FFF_FFFE;
 
-pub fn read_file(path: &[u16]) -> Result<Vec<u8>, LoadError> {
+pub fn read_file(path: &[u16]) -> Result<Vec<u8>, LoadError> { read_file_max(path, MAX_FILE_SIZE) }
+
+/// `read_file`, refusing a file larger than `max` bytes as `TooLarge`.
+pub fn read_file_max(path: &[u16], max: i64) -> Result<Vec<u8>, LoadError> {
     unsafe {
         let h = CreateFileW(path.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             null_mut(), OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, 0);
@@ -48,7 +51,7 @@ pub fn read_file(path: &[u16]) -> Result<Vec<u8>, LoadError> {
         // The edit control tops out around 2^31 chars; refuse anything larger,
         // or anything there isn't memory for.
         let mut buf: Vec<u8> = Vec::new();
-        if size > MAX_FILE_SIZE || buf.try_reserve_exact(size as usize).is_err() {
+        if size > max || buf.try_reserve_exact(size as usize).is_err() {
             CloseHandle(h);
             return Err(LoadError::TooLarge);
         }

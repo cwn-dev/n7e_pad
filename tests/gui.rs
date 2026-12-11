@@ -768,7 +768,7 @@ fn tab_indents_the_selected_lines() {
 fn tabs_are_four_characters_wide() {
     let key = new_key();
     // Far from the system font the control has before n7e pad sets its font.
-    reg_set_dword(&key, "iPointSize", 300);
+    config_set(&key, "font_size", "30");
     let d = TempDir::new("tabs");
     let pad = Pad::launch_with_key(&format!("\"{}\"", d.file("t.txt", b"\tx\r\n    x").display()), Some(&key));
     pad.wait_visible();
@@ -787,7 +787,7 @@ fn tabs_are_four_characters_wide() {
     pad.command(IDM_WRAP);
     check("after Word Wrap rebuilt the control");
     pad.close_discarding();
-    reg_delete(&key);
+    config_delete(&key);
 }
 
 #[test]
@@ -956,7 +956,7 @@ fn find_next_previous_and_not_found() {
 #[test]
 fn find_wraps_around_when_enabled() {
     let key = new_key();
-    reg_set_dword(&key, "fWrapAround", 1);
+    config_set(&key, "find_wrap_around", "true");
     let d = TempDir::new("wrap_find");
     let pad = Pad::launch_with_key(&format!("\"{}\"", d.file("f.txt", b"ab xx ab xx ab").display()), Some(&key));
     pad.wait_visible();
@@ -988,10 +988,10 @@ fn find_wraps_around_when_enabled() {
     assert_eq!(pad.sel(), (12, 14), "wrapped to the bottom");
     assert_eq!(part0_len(), " Found next from the bottom".len());
     pad.close_discarding();
-    assert_eq!(reg_query(&key, "fWrapAround"), Some(1), "saved after Find was used");
-    assert_eq!(reg_query(&key, "fMatchCase"), Some(0));
-    assert_eq!(reg_query(&key, "fReverse"), Some(0));
-    reg_delete(&key);
+    assert_eq!(config_get(&key, "find_wrap_around").as_deref(), Some("true"), "kept after Find was used");
+    assert_eq!(config_get(&key, "find_match_case").as_deref(), Some("false"), "saved after Find was used");
+    assert_eq!(config_get(&key, "find_up").as_deref(), Some("false"));
+    config_delete(&key);
 }
 
 #[test]
@@ -1031,15 +1031,15 @@ fn settings_persist_between_runs() {
     pad.command(IDM_WRAP);
     pad.command(IDM_STATUSBAR);
     pad.close_discarding();
-    assert_eq!(reg_query(&key, "fWrap"), Some(1));
-    assert_eq!(reg_query(&key, "StatusBar"), Some(0));
+    assert_eq!(config_get(&key, "word_wrap").as_deref(), Some("true"));
+    assert_eq!(config_get(&key, "status_bar").as_deref(), Some("false"));
 
     let pad = Pad::launch_with_key("", Some(&key));
     pad.wait_visible();
     assert!(style(pad.edit()) & WS_HSCROLL == 0, "word wrap restored");
     assert!(child_of_class(pad.hwnd, "msctls_statusbar32").is_none(), "status bar stays hidden");
     pad.close_discarding();
-    reg_delete(&key);
+    config_delete(&key);
 }
 
 /// Logoff and shutdown end the process without a WM_CLOSE, so the settings
@@ -1050,39 +1050,38 @@ fn settings_are_saved_when_the_session_ends() {
     let pad = Pad::launch_with_key("", Some(&key));
     pad.wait_visible();
     pad.command(IDM_WRAP);
-    assert_eq!(reg_query(&key, "fWrap"), None, "nothing saved yet");
+    assert_eq!(config_get(&key, "word_wrap"), None, "nothing saved yet");
     send(pad.hwnd, WM_ENDSESSION, 1, 0);
-    assert_eq!(reg_query(&key, "fWrap"), Some(1));
+    assert_eq!(config_get(&key, "word_wrap").as_deref(), Some("true"));
     pad.close_discarding();
-    reg_delete(&key);
+    config_delete(&key);
 }
 
 #[test]
 fn window_position_is_restored_exactly() {
-    let pos = [("iWindowPosX", 100), ("iWindowPosY", 120), ("iWindowPosDX", 640), ("iWindowPosDY", 480)];
-    for maximized in [0, 1] {
+    let pos = [("window_x", "100"), ("window_y", "120"), ("window_width", "640"), ("window_height", "480")];
+    for maximized in ["false", "true"] {
         let key = new_key();
-        for (name, v) in pos { reg_set_dword(&key, name, v); }
-        reg_set_dword(&key, "fMaximized", maximized);
+        for (name, v) in pos { config_set(&key, name, v); }
+        config_set(&key, "window_maximized", maximized);
         let pad = Pad::launch_with_key("", Some(&key));
         pad.wait_visible();
         pad.close_discarding();
         // Saved back unchanged, so the window opened where it was saved. (It
         // would creep by the taskbar's size if that were at the top or left.)
-        for (name, v) in pos { assert_eq!(reg_query(&key, name), Some(v), "{name}, maximized {maximized}"); }
-        assert_eq!(reg_query(&key, "fMaximized"), Some(maximized));
-        reg_delete(&key);
+        for (name, v) in pos { assert_eq!(config_get(&key, name).as_deref(), Some(v), "{name}, maximized {maximized}"); }
+        assert_eq!(config_get(&key, "window_maximized").as_deref(), Some(maximized));
+        config_delete(&key);
     }
 }
 
 #[test]
 fn junk_settings_are_survivable() {
     let key = new_key();
-    // A window position on a monitor that doesn't exist, and nonsense values.
-    for (name, v) in [("iWindowPosX", 30000), ("iWindowPosY", 30000), ("iWindowPosDX", 800), ("iWindowPosDY", 600),
-                      ("iPointSize", u32::MAX), ("lfWeight", 123_456), ("fWrap", 7)] {
-        reg_set_dword(&key, name, v);
-    }
+    // A window position on a monitor that doesn't exist, nonsense values and lines.
+    // (Not UTF-8, so read as ANSI.)
+    std::fs::write(config_path(&key), b"window_x=30000\nwindow_y=30000\nwindow_width=800\nwindow_height=600\n\
+        font_size=99999\nfont_weight=123456\nword_wrap=7\nfont_charset=-1\n[section]\nno equals\n=\n\xff\n").unwrap();
     let pad = Pad::launch_with_key("", Some(&key));
     pad.wait_visible();
     assert!(pad.on_a_monitor(), "window was moved onto a monitor: {:?}", pad.rect());
@@ -1090,7 +1089,105 @@ fn junk_settings_are_survivable() {
     pad.type_text("still works");
     assert_eq!(pad.text(), "still works");
     pad.close_discarding();
-    reg_delete(&key);
+    // The position it was given instead is saved; the junk it didn't change is left.
+    assert_ne!(config_get(&key, "window_x").as_deref(), Some("30000"));
+    assert_eq!(config_get(&key, "font_size").as_deref(), Some("99999"));
+    assert!(std::fs::read_to_string(config_path(&key)).unwrap().contains("[section]\r\nno equals\r\n"));
+    config_delete(&key);
+}
+
+/// The config file is plain text a person can edit: comments and lines
+/// n7e pad doesn't know are kept, and only the settings changed while it
+/// ran are written, so an edit made meanwhile (in n7e pad itself, say) stays.
+#[test]
+fn the_config_file_keeps_what_it_did_not_change() {
+    let key = new_key();
+    std::fs::write(config_path(&key), "# my settings\r\n; ini-style comment\r\nWord_Wrap = false\r\nmy_own_thing=42\r\n").unwrap();
+    let pad = Pad::launch_with_key("", Some(&key));
+    pad.wait_visible();
+    pad.command(IDM_WRAP);
+    // Someone edits the file while the window is open.
+    config_set(&key, "status_bar", "false");
+    config_set(&key, "font", "Courier New");
+    pad.close_discarding();
+    let text = std::fs::read_to_string(config_path(&key)).unwrap();
+    assert!(text.starts_with("# my settings\r\n; ini-style comment\r\nword_wrap=true\r\nmy_own_thing=42\r\n"), "{text}");
+    assert_eq!(config_get(&key, "status_bar").as_deref(), Some("false"), "the edit made meanwhile stays:\n{text}");
+    assert_eq!(config_get(&key, "font").as_deref(), Some("Courier New"));
+    assert!(config_get(&key, "window_width").is_some(), "settings it didn't list are added");
+    assert_eq!(config_get(&key, "find_up"), None, "Find options only once Find was used");
+
+    // And the next start reads them.
+    let pad = Pad::launch_with_key("", Some(&key));
+    pad.wait_visible();
+    assert!(style(pad.edit()) & WS_HSCROLL == 0, "word wrap");
+    assert!(child_of_class(pad.hwnd, "msctls_statusbar32").is_none(), "status bar hidden");
+    pad.close_discarding();
+    config_delete(&key);
+}
+
+/// Without N7E_PAD_CONFIG (the tests' own), the settings are in
+/// `.n7e_pad\config` in HOME, else USERPROFILE: written whole, with no temp
+/// file left beside them; and a config in another encoding (UTF-16, as
+/// Notepad might save it) is read too.
+#[test]
+fn the_config_file_is_in_home() {
+    let home = TempDir::new("cfghome");
+    let file = home.0.join(".n7e_pad").join("config");
+    let h = home.0.display().to_string();
+    for env in [[("HOME", h.as_str()), ("USERPROFILE", "")], [("HOME", ""), ("USERPROFILE", h.as_str())]] {
+        let _ = std::fs::remove_dir_all(home.0.join(".n7e_pad"));
+        let env = [("N7E_PAD_CONFIG", ""), env[0], env[1]];
+        let pad = Pad::launch_exe(Path::new(env!("CARGO_BIN_EXE_n7e_pad")), "", None, None, &env);
+        pad.wait_visible();
+        pad.command(IDM_WRAP);
+        pad.close_discarding();
+        assert_eq!(config_get_in(&file, "word_wrap").as_deref(), Some("true"), "{env:?}");
+        let names: Vec<_> = std::fs::read_dir(home.0.join(".n7e_pad")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["config"], "nothing else left in the folder");
+    }
+
+    let utf16: Vec<u8> = [0xFEFFu16].into_iter().chain("status_bar=false\r\n".encode_utf16())
+        .flat_map(u16::to_le_bytes).collect();
+    std::fs::write(&file, utf16).unwrap();
+    let pad = Pad::launch_exe(Path::new(env!("CARGO_BIN_EXE_n7e_pad")), "", None, None, &[("N7E_PAD_CONFIG", ""), ("HOME", &h)]);
+    pad.wait_visible();
+    assert!(child_of_class(pad.hwnd, "msctls_statusbar32").is_none(), "read from a UTF-16 file");
+    assert!(style(pad.edit()) & WS_HSCROLL != 0, "no word wrap: the file doesn't say so");
+    pad.close_discarding();
+}
+
+/// A config that can't be written (its folder can't be made) or can't be
+/// read is given up on quietly, as the registry's was: no message, a clean
+/// exit, and a config that couldn't be read is left as it was.
+#[test]
+fn a_config_that_cannot_be_saved_fails_quietly() {
+    let home = TempDir::new("cfgbad");
+    // A file where the folder should be.
+    home.file(".n7e_pad", b"not a folder");
+    let h = home.0.display().to_string();
+    let mut pad = Pad::launch_exe(Path::new(env!("CARGO_BIN_EXE_n7e_pad")), "", None, None, &[("N7E_PAD_CONFIG", ""), ("HOME", &h)]);
+    pad.wait_visible();
+    pad.command(IDM_WRAP);
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    assert_eq!(pad.wait_exit(), 0);
+    assert_eq!(std::fs::read(home.0.join(".n7e_pad")).unwrap(), b"not a folder");
+
+    // Locked with no sharing by another program: not read, so not written over.
+    let key = new_key();
+    let path = config_path(&key);
+    std::fs::write(&path, "word_wrap=true\r\n").unwrap();
+    use std::os::windows::fs::OpenOptionsExt;
+    let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    let mut pad = Pad::launch_with_key("", Some(&key));
+    pad.wait_visible();
+    assert!(style(pad.edit()) & WS_HSCROLL != 0, "the defaults");
+    pad.command(IDM_STATUSBAR);
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    assert_eq!(pad.wait_exit(), 0);
+    drop(lock);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "word_wrap=true\r\n");
+    config_delete(&key);
 }
 
 // ---------------------------------------------------------------- plugins and vim keys
@@ -1111,7 +1208,7 @@ fn about_plugins(pad: &Pad) -> String {
 fn vim_keys_come_from_the_plugin() {
     // No plugins folder: plain typing, even with the old VimMode setting on.
     let key = new_key();
-    reg_set_dword(&key, "VimMode", 1);
+    config_set(&key, "VimMode", "1");
     let plain = Install::new("noplug", &[]);
     let pad = plain.launch("", Some(&key));
     pad.wait_visible();
@@ -1132,7 +1229,7 @@ fn vim_keys_come_from_the_plugin() {
     assert_eq!(pad.text(), "hend");
     assert_eq!(about_plugins(&pad), "Plugins:\n    Vim keys (vim.dll)");
     pad.close_discarding();
-    reg_delete(&key);
+    config_delete(&key);
 }
 
 #[test]

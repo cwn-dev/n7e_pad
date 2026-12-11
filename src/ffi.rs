@@ -16,7 +16,6 @@ pub type HINSTANCE = isize;
 pub type HFONT = isize;
 pub type HDC = isize;
 pub type HACCEL = isize;
-pub type HKEY = isize;
 pub type WPARAM = usize;
 pub type LPARAM = isize;
 pub type LRESULT = isize;
@@ -163,6 +162,10 @@ extern "system" {
     pub fn ReadFile(h: HANDLE, buf: *mut u8, n: u32, read: *mut u32, ov: *mut c_void) -> BOOL;
     pub fn WriteFile(h: HANDLE, buf: *const u8, n: u32, written: *mut u32, ov: *mut c_void) -> BOOL;
     pub fn SetEndOfFile(h: HANDLE) -> BOOL;
+    pub fn FlushFileBuffers(h: HANDLE) -> BOOL;
+    pub fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> BOOL;
+    pub fn DeleteFileW(name: *const u16) -> BOOL;
+    pub fn CreateDirectoryW(name: *const u16, sa: *mut c_void) -> BOOL;
     pub fn GetFileSizeEx(h: HANDLE, size: *mut i64) -> BOOL;
     pub fn CloseHandle(h: HANDLE) -> BOOL;
     pub fn GetLastError() -> u32;
@@ -276,11 +279,6 @@ extern "system" {
 
 #[link(name = "advapi32")]
 extern "system" {
-    pub fn RegCreateKeyExW(k: HKEY, sub: *const u16, r: u32, class: *const u16, opt: u32, sam: u32, sa: *mut c_void, out: *mut HKEY, disp: *mut u32) -> i32;
-    pub fn RegOpenKeyExW(k: HKEY, sub: *const u16, opt: u32, sam: u32, out: *mut HKEY) -> i32;
-    pub fn RegQueryValueExW(k: HKEY, name: *const u16, r: *mut u32, ty: *mut u32, data: *mut u8, len: *mut u32) -> i32;
-    pub fn RegSetValueExW(k: HKEY, name: *const u16, r: u32, ty: u32, data: *const u8, len: u32) -> i32;
-    pub fn RegCloseKey(k: HKEY) -> i32;
     pub fn IsTextUnicode(buf: *const c_void, len: i32, res: *mut i32) -> BOOL;
 }
 
@@ -455,6 +453,9 @@ pub const FILE_SHARE_WRITE: u32 = 2;
 pub const FILE_SHARE_DELETE: u32 = 4;
 pub const OPEN_EXISTING: u32 = 3;
 pub const OPEN_ALWAYS: u32 = 4;
+pub const CREATE_ALWAYS: u32 = 2;
+pub const MOVEFILE_REPLACE_EXISTING: u32 = 1;
+pub const MOVEFILE_WRITE_THROUGH: u32 = 8;
 pub const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
 pub const INVALID_HANDLE_VALUE: HANDLE = -1;
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
@@ -471,12 +472,6 @@ pub const CP_ACP: u32 = 0;
 pub const CP_UTF8: u32 = 65001;
 pub const MB_ERR_INVALID_CHARS: u32 = 8;
 pub const WC_NO_BEST_FIT_CHARS: u32 = 0x400;
-
-pub const HKEY_CURRENT_USER: HKEY = 0x8000_0001u32 as i32 as isize;
-pub const KEY_READ: u32 = 0x20019;
-pub const KEY_WRITE: u32 = 0x20006;
-pub const REG_DWORD: u32 = 4;
-pub const REG_SZ: u32 = 1;
 
 pub const OFN_OVERWRITEPROMPT: u32 = 0x2;
 pub const OFN_HIDEREADONLY: u32 = 0x4;
