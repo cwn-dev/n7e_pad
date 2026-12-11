@@ -12,7 +12,7 @@ The work is split in two (issue 23). **Part A** is yours, the session that ran t
 
 ## The Forgejo helper
 
-All API calls go through `.claude/skills/start-work/forgejo.ps1` (PowerShell; run it with `powershell -NoProfile -File C:\Development\n7e_pad\.claude\skills\start-work\forgejo.ps1 ...`):
+All API calls go through `.claude/skills/start-work/forgejo.ps1` (PowerShell; run it with `powershell -NoProfile -ExecutionPolicy Bypass -File C:\Development\n7e_pad\.claude\skills\start-work\forgejo.ps1 ...`; `-ExecutionPolicy Bypass` because this machine's policy blocks scripts):
 
 | Call | Does |
 |---|---|
@@ -105,7 +105,7 @@ When the developer comes back with the PR opened, start a **second, new** agent 
 You are reviewing Forgejo pull request #<PR> of craig/n7e_pad, "<title>", and posting your review on it as a comment. Don't edit any file, commit or push.
 Read C:\Development\n7e_pad\CLAUDE.md first.
 - The change: `git -C <worktree> diff <start commit>..HEAD` in the worktree <worktree> (`git -C <worktree> log <start commit>..HEAD` for its commits).
-- What it is for: Forgejo issue #N (or: the requests on PR #N). Read it, and the PR, with `powershell -NoProfile -File C:\Development\n7e_pad\.claude\skills\start-work\forgejo.ps1 issue -Number N` and `pull -Number <PR>`. Done means: <definition of done>
+- What it is for: Forgejo issue #N (or: the requests on PR #N). Read it, and the PR, with `powershell -NoProfile -ExecutionPolicy Bypass -File C:\Development\n7e_pad\.claude\skills\start-work\forgejo.ps1 issue -Number N` and `pull -Number <PR>`. Done means: <definition of done>
 - You may build and run tests with $env:CARGO_TARGET_DIR = "$env:TEMP\n7e_pad-target-issue-N-review".
 Check that the change does what "done" means and nothing it shouldn't; look for bugs (give the concrete input or sequence that goes wrong), broken CLAUDE.md conventions and invariants (§4), missing or weakened tests, startup cost not measured (§5), CLAUDE.md and README not updated, and, on a v1 base, anything that isn't a bug fix.
 Write the review to a file in <scratchpad> (UTF-8, no BOM): a first line `**Review** (<model>, <effort> effort)`, then the findings most severe first, each with `path:line`, what is wrong, how it goes wrong, a suggested fix, and **must fix** or **suggestion**; if you found nothing worth changing, say so plainly. Post it with `forgejo.ps1 comment -Number <PR> -BodyFile <file>`. Never print the FORGEJO_TOKEN or the server's hostname.
@@ -200,7 +200,7 @@ Closes #N
 Use `Closes #N` only if the PR does all the issue asks; otherwise `Part of #N` and say what is left. Then:
 
 ```powershell
-powershell -NoProfile -File C:\Development\n7e_pad\.claude\skills\start-work\forgejo.ps1 pr -Head issue-N-<slug> -Base <base> -Title "<subject>" -BodyFile <file>
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\Development\n7e_pad\.claude\skills\start-work\forgejo.ps1 pr -Head issue-N-<slug> -Base <base> -Title "<subject>" -BodyFile <file>
 ```
 
 The title reads like a commit subject (present tense, no full stop).
