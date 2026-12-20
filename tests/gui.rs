@@ -1051,6 +1051,9 @@ fn tabs_are_four_characters_wide() {
         check(&format!("at zoom step {step}"));
         pad.command(IDM_ZOOMIN);
     }
+    // Back to 150%: at 500% and 30 pt the line is wider than a small window, so wrapping would split it after the tab.
+    pad.command(IDM_ZOOMRESET);
+    for _ in 0..5 { pad.command(IDM_ZOOMIN); }
     pad.command(IDM_WRAP);
     check("after Word Wrap rebuilt the control");
     pad.close_discarding();
