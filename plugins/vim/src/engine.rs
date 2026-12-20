@@ -1508,6 +1508,31 @@ impl Vim {
         out.effects.push(Effect::Select(p, p));
     }
 
+    /// `>` or `<`: shift the selection's lines and, unlike Vim, stay in Visual
+    /// mode with the same text selected, so the key can be repeated.
+    fn shift_visual(&mut self, indent: bool, t: &[u16], out: &mut Out) {
+        let (a, b) = (self.anchor.min(self.cur), self.anchor.max(self.cur));
+        let (s, e) = (line_start(t, a), next_line(t, b).unwrap_or(t.len()));
+        let spaces = self.expandtab;
+        // Only a line's start changes, so a position keeps its distance from the
+        // line's end, or goes to the line's start if its character was removed.
+        let moved = |p: usize| {
+            let le = line_end(t, p);
+            let start = shift(&t[s..line_start(t, p)], indent, spaces).len();
+            shift(&t[s..le], indent, spaces).len().saturating_sub(le - p).max(start)
+        };
+        let new = shift(&t[s..e], indent, spaces);
+        (self.anchor, self.cur) = (moved(self.anchor), moved(self.cur));
+        // Whole lines, so they are all `vrange` needs to see.
+        let (x, y) = self.vrange(&new);
+        self.anchor += s;
+        self.cur += s;
+        self.want_col = None;
+        self.last_visual = (self.anchor.min(self.cur), self.anchor.max(self.cur));
+        out.effects.push(Effect::Edit(s, e, new));
+        out.effects.push(if self.cur >= self.anchor { Effect::Select(s + x, s + y) } else { Effect::Select(s + y, s + x) });
+    }
+
     fn visual(&mut self, k: &[u16], c: &Ctx, out: &mut Out) -> Option<bool> {
         let t = c.t;
         let mut i = 0;
@@ -1545,8 +1570,6 @@ impl Vim {
             b'd' | b'x' => Some(Op::Delete),
             b'c' | b's' => Some(Op::Change),
             b'y' => Some(Op::Yank),
-            b'>' => Some(Op::Indent),
-            b'<' => Some(Op::Outdent),
             b'~' => Some(Op::Toggle),
             b'u' => Some(Op::Lower),
             b'U' => Some(Op::Upper),
@@ -1565,6 +1588,7 @@ impl Vim {
                 self.mode = Mode::Normal;
                 self.apply(op, a, b, Kind::Line, c, out);
             }
+            b'>' | b'<' => self.shift_visual(key == b'>' as u16, t, out),
             b'o' | b'O' => { core::mem::swap(&mut self.anchor, &mut self.cur); self.show_visual(t, out); }
             b'v' | b'V' => {
                 let want = if key == b'v' as u16 { Mode::Visual } else { Mode::VisualLine };
@@ -1987,6 +2011,35 @@ mod tests {
         assert_eq!(et("abcd", "lr\tl.").text(), "a       d");
         assert_eq!(et("ab", "vr\t").text(), "\tb", "Visual r writes a tab, as in Vim");
         assert_eq!(run("abcd", "r\t").text(), "\tbcd", "without expandtab, a tab");
+    }
+
+    /// `>` and `<` in Visual mode keep the lines selected, so they repeat (#1).
+    #[test] fn visual_indent_keeps_the_selection() {
+        let sel = |b: &Buf| (b.text(), b.anchor, b.caret, b.v.mode);
+        // Linewise: the whole lines, indent included, also backwards and with CRLF.
+        assert_eq!(sel(&run("a\nb\nc", "Vj>")), ("\ta\n\tb\nc".into(), 0, 6, Mode::VisualLine));
+        assert_eq!(sel(&run("a\nb\nc", "Vj>>")), ("\t\ta\n\t\tb\nc".into(), 0, 8, Mode::VisualLine));
+        assert_eq!(sel(&run("a\r\nb\r\nc", "jVk><")), ("a\r\nb\r\nc".into(), 6, 0, Mode::VisualLine));
+        assert_eq!(sel(&run("x\na\nb", "jVj>")), ("x\n\ta\n\tb".into(), 2, 7, Mode::VisualLine), "the last line, with no break");
+        // Characterwise: the same characters, moved with the text.
+        assert_eq!(sel(&run("abc\ndef", "lvj>")), ("\tabc\n\tdef".into(), 2, 8, Mode::Visual));
+        assert_eq!(sel(&run("abc\ndef", "jlvk>")), ("\tabc\n\tdef".into(), 8, 2, Mode::Visual));
+        // On indentation that goes: the line's first character, a pair whole.
+        assert_eq!(sel(&run("\t😀\n\tb", "jvk<")), ("😀\nb".into(), 4, 0, Mode::Visual));
+        assert_eq!(sel(&run("\t😀b", "v<")), ("😀b".into(), 0, 2, Mode::Visual));
+        // A mouse selection of "a\r\n": its last character is the LF.
+        let mut b = Buf::new("a\r\nb");
+        (b.anchor, b.caret) = (0, 3);
+        b.v.mouse_select(0, 3);
+        b.keys(">>");
+        assert_eq!(sel(&b), ("\t\ta\r\nb".into(), 2, 5, Mode::Visual));
+        // What follows acts on the lines as they are now.
+        assert_eq!(run("a\nb\nc", "Vj>d").text(), "c");
+        assert_eq!(run("a\nb\nc", "Vj><Esc>:'<,'>d<CR>").text(), "c");
+        let b = run("abc\ndef\nghi", "lv>j");
+        assert_eq!((b.anchor, b.caret), (2, 8), "j keeps the column the cursor moved to");
+        // Still not a change for `.`, which repeats the last Normal mode one.
+        assert_eq!(run("abc\nd", "xV><Esc>.").text(), "\tc\nd");
     }
 
     #[test] fn change_and_insert() {

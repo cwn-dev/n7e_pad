@@ -3078,6 +3078,38 @@ fn vim_shift_tab_does_nothing_in_visual_mode() {
     pad.close_discarding();
 }
 
+/// `>` and `<` in Visual mode keep the lines selected, however they were
+/// selected, so the key can be repeated; undo gives back each selection in
+/// turn (#1).
+#[test]
+fn vim_visual_indent_keeps_the_selection() {
+    let inst = Install::with_vim("vimvisualindent");
+    let pad = inst.launch("", None);
+    pad.wait_visible();
+    let text = ["a\r\nb\r\nc\r\nd", "a\r\n    b\r\n    c\r\nd", "a\r\n        b\r\n        c\r\nd"];
+    for (how, sels) in [("vj", [(3, 7), (7, 15), (11, 23)]), ("Vj", [(3, 9), (3, 17), (3, 25)]), ("mouse", [(3, 7), (7, 15), (11, 23)])] {
+        set_text(pad.edit(), text[0]);
+        pad.type_text("\u{1B}");
+        pad.set_sel(3, 3);
+        if how == "mouse" {
+            post(pad.edit(), 0x0201, 1, point(&pad, 3));
+            post(pad.edit(), 0x0200, 1, point(&pad, 7));
+            post(pad.edit(), 0x0202, 0, point(&pad, 7));
+            // The button-up, posted, starts Visual mode; a key, sent, could overtake it.
+            wait_for("Visual mode", || (send(status_of(&pad), 0x40C /* SB_GETTEXTLENGTHW */, 0, 0) & 0xFFFF == " -- VISUAL --".len()).then_some(()));
+        } else {
+            pad.type_text(how);
+        }
+        let is = |n: usize, what: &str| assert_eq!((pad.text().as_str(), pad.sel()), (text[n], sels[n]), "{how}: {what}");
+        is(0, "selected");
+        for (keys, n) in [(">", 1), (">", 2), ("<", 1), ("\u{1A}", 2), ("u", 1), ("u", 0)] {
+            pad.type_text(keys);
+            is(n, &format!("after {keys:?}"));
+        }
+    }
+    pad.close_discarding();
+}
+
 #[test]
 fn double_click_selects_a_word_for_vim_keys() {
     let inst = Install::with_vim("dblclickvim");
