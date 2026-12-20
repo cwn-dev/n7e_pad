@@ -58,6 +58,7 @@ const IDM_REDO: u16 = 1002; // Edit > Redo
 const IDM_CLOSE: u16 = n7e_plugin_api::CMD_CLOSE as u16; // File > Close, Ctrl+F4
 const IDM_LASTDOC: u16 = n7e_plugin_api::CMD_LAST_DOC as u16; // Ctrl+Tab
 const IDM_CLOSE_LAST: u16 = 1005; // Ctrl+W: Close, or the window on the last document
+const IDM_PREFERENCES: u16 = 1006; // Edit > Preferences: open the config file
 use n7e_plugin_api::{CARET_BAR, CARET_BLOCK, CARET_UNDERLINE};
 
 /// n7e pad's own messages to the edit control, which the control itself
@@ -1387,6 +1388,16 @@ fn open_path(path: Vec<u16>, forced: Option<Encoding>) {
     if !load_file_as(path, forced) && fresh && reusable() { close_doc(false); }
 }
 
+/// Edit > Preferences: open the config file this window reads and writes.
+/// One not there yet is written first with every setting's current value
+/// (and its folder made), so the user sees the names to edit.
+fn open_preferences() {
+    let Some(p) = settings::path() else { return };
+    let p = p[..p.len() - 1].to_vec();
+    if !exists(&p) { save_settings(); }
+    open_path(p, None);
+}
+
 /// File > Close: close the current document (asking to save it, if `ask`) and
 /// show the last one shown, or a neighbour. The last one left is emptied instead.
 fn close_doc(ask: bool) {
@@ -1939,6 +1950,7 @@ fn command(id: u16) {
         IDM_GOTO => goto_line(),
         IDM_SELECTALL => unsafe { send(a.edit, EM_SETSEL, 0, -1); }
         IDM_TIMEDATE => insert_time_date(),
+        IDM_PREFERENCES => open_preferences(),
         // Offered to the plugins first: Vim keys refuse it in Visual mode (#87).
         IDM_OUTDENT => if plugins::dispatch(WM_COMMAND, IDM_OUTDENT as usize, 0).is_none() { shift_lines(false) },
         IDM_WRAP => toggle_wrap(),
@@ -1992,6 +2004,8 @@ fn build_menu() -> HMENU {
         sep(e);
         add(e, IDM_SELECTALL, "Select &All\tCtrl+A");
         add(e, IDM_TIMEDATE, "Time/&Date\tF5");
+        sep(e);
+        add(e, IDM_PREFERENCES, "Pr&eferences");
         pop(bar, e, "&Edit");
 
         let o = CreatePopupMenu();
