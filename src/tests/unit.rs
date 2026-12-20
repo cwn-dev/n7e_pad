@@ -296,6 +296,25 @@ fn spaces_reach_the_next_tab_stop() {
     assert_eq!(n("abc", 99), 1, "a caret past the end is clamped");
 }
 
+/// Backspace with tabs_to_spaces and nothing selected: spaces back to the previous tab stop.
+#[test]
+fn backspace_takes_spaces_back_to_the_tab_stop() {
+    let n = |s: &str| spaces_back_to_tab_stop(&w(s), s.encode_utf16().count());
+    assert_eq!(n("ab      "), 4, "a whole stop from column 8");
+    assert_eq!(n("ab    "), 2, "from column 6 to 4");
+    assert_eq!(n("ab  "), 2, "fewer spaces than to the stop");
+    assert_eq!(n("x "), 1);
+    assert_eq!([n(""), n("ab"), n("  ab"), n("\t"), n("  \t")], [0; 5], "no space before the caret");
+    assert_eq!([n(" "), n("  "), n("   "), n("    "), n("     "), n("        ")], [1, 2, 3, 4, 1, 4], "at the line's start");
+    assert_eq!([n("\t  "), n("\t    "), n("\t     "), n("a\t ")], [2, 4, 1, 1], "a tab counts to its stop, and stays");
+    assert_eq!([n("中  "), n("中   "), n("\u{1F600}   ")], [2, 1, 1], "wide characters are two columns");
+    assert_eq!([n("abc\r\n     "), n("abc\n     "), n("abc\r     ")], [1; 3], "columns count from the caret's line");
+    assert_eq!([n("    \r\n"), n("    \n"), n("    \r")], [0; 3], "a line break isn't a space");
+    assert_eq!([n("    \r\n  "), n("    \n  "), n("    \r  ")], [2; 3], "never past the line's start");
+    assert_eq!(spaces_back_to_tab_stop(&w("      ab"), 6), 2, "the text after the caret doesn't count");
+    assert_eq!(spaces_back_to_tab_stop(&w("a  "), 99), 2, "a caret past the end is clamped");
+}
+
 /// The lines the horizontal bar may still be needed for (Word Wrap off).
 #[test]
 fn maybe_wide_line_bounds_each_line() {

@@ -194,6 +194,18 @@ pub fn spaces_to_tab_stop(t: &[u16], p: usize) -> usize {
     TAB_WIDTH - col % TAB_WIDTH
 }
 
+/// How many spaces Backspace deletes before `p` with the `tabs_to_spaces`
+/// preference: back to the previous tab stop, but never past a character
+/// that isn't a space. 0 if there is no space before `p`.
+pub fn spaces_back_to_tab_stop(t: &[u16], p: usize) -> usize {
+    let p = p.min(t.len());
+    let spaces = t[..p].iter().rev().take(TAB_WIDTH).take_while(|&&c| c == SPACE).count();
+    if spaces == 0 { return 0; }
+    // Columns past the last stop; at a stop, a whole one.
+    let past = TAB_WIDTH - spaces_to_tab_stop(t, p);
+    spaces.min(if past == 0 { TAB_WIDTH } else { past })
+}
+
 pub use crate::columns::columns;
 
 /// What Tab puts before a line: a tab, or with `spaces` (the

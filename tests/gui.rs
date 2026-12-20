@@ -1030,6 +1030,48 @@ fn tab_types_spaces_to_the_next_tab_stop() {
     config_delete(&key);
 }
 
+/// With `tabs_to_spaces` on, Backspace takes spaces back to the previous tab
+/// stop, and a run of them is one undo step; off, it takes one, as in the original.
+#[test]
+fn backspace_takes_spaces_back_to_the_tab_stop() {
+    let d = TempDir::new("backspaces");
+    for on in [true, false] {
+        let key = new_key();
+        if !on { config_set(&key, "tabs_to_spaces", "false"); }
+        let pad = Pad::launch_with_key(&format!("\"{}\"", d.file("b.txt", b"one\r\nab      cd\r\n\t  x").display()), Some(&key));
+        pad.wait_visible();
+        // Between the spaces and "cd", at column 8.
+        let want = if on { ["ab  cd", "abcd", "acd"] } else { ["ab     cd", "ab    cd", "ab   cd"] };
+        let text = |line: &str| format!("one\r\n{line}\r\n\t  x");
+        pad.set_sel(13, 13);
+        for (i, line) in want.iter().enumerate() {
+            pad.type_text("\u{8}");
+            let caret = 13 - ("ab      cd".len() - line.len());
+            assert_eq!((pad.text(), pad.sel()), (text(line), (caret, caret)), "tabs_to_spaces={on}: Backspace {}", i + 1);
+        }
+        let after = pad.sel();
+        pad.command(IDM_UNDO);
+        assert_eq!((pad.text(), pad.sel()), (text("ab      cd"), (13, 13)), "tabs_to_spaces={on}: one step, the caret back where it was");
+        assert!(!pad.can_undo());
+        assert_eq!(send(pad.edit(), EM_REDO, 0, 0), 1);
+        assert_eq!((pad.text(), pad.sel()), (text(want[2]), after), "tabs_to_spaces={on}: redo");
+        pad.command(IDM_UNDO);
+        // A selection goes as it is, whatever spaces come before it.
+        pad.set_sel(12, 14);
+        pad.type_text("\u{8}");
+        assert_eq!((pad.text(), pad.sel()), (text("ab     d"), (12, 12)), "tabs_to_spaces={on}: a selection");
+        pad.command(IDM_UNDO);
+        // After a tab: the spaces, then the tab, then the line break.
+        pad.set_sel(20, 20);
+        pad.type_text(if on { "\u{8}" } else { "\u{8}\u{8}" });
+        assert_eq!(pad.text(), "one\r\nab      cd\r\n\tx", "tabs_to_spaces={on}: the tab stays");
+        pad.type_text("\u{8}\u{8}");
+        assert_eq!(pad.text(), "one\r\nab      cdx", "tabs_to_spaces={on}");
+        pad.close_discarding();
+        config_delete(&key);
+    }
+}
+
 /// A tab is as wide as 4 spaces (the original's are 8), whatever the font, zoom or word wrap.
 #[test]
 fn tabs_are_four_characters_wide() {
@@ -1983,6 +2025,30 @@ fn vim_indents_as_the_config_says() {
         assert_eq!(pad.text(), want[0], "tabs_to_spaces={on}: u undoes each");
         pad.type_text("u");
         assert_eq!(pad.text(), "ab\r\ncd", "tabs_to_spaces={on}: u undoes >>");
+        pad.close_discarding();
+        config_delete(&key);
+    }
+}
+
+/// Backspace in Insert mode is the editor's too: with `tabs_to_spaces` on it
+/// takes spaces back to the tab stop, also when `.` repeats it.
+#[test]
+fn vim_backspace_takes_spaces_back_to_the_tab_stop() {
+    let vim = Install::with_vim("vimbacksp");
+    let d = TempDir::new("vimbacksp");
+    for (on, want) in [(true, ["a   x\r\nb       ", "a   x\r\nb   x"]), (false, ["a      x\r\nb       ", "a      x\r\nb      x"])] {
+        let key = new_key();
+        if !on { config_set(&key, "tabs_to_spaces", "false"); }
+        let pad = vim.launch(&format!("\"{}\"", d.file("t.txt", b"a       \r\nb       ").display()), Some(&key));
+        pad.wait_visible();
+        pad.type_text("A\u{8}x\u{1B}");
+        assert_eq!(pad.text(), want[0], "tabs_to_spaces={on}: Backspace in Insert mode");
+        pad.type_text("j.");
+        assert_eq!(pad.text(), want[1], "tabs_to_spaces={on}: . repeats it");
+        pad.type_text("u");
+        assert_eq!(pad.text(), want[0], "tabs_to_spaces={on}: u undoes the repeat as one step");
+        pad.type_text("u");
+        assert_eq!(pad.text(), "a       \r\nb       ", "tabs_to_spaces={on}: u undoes the insert as one step");
         pad.close_discarding();
         config_delete(&key);
     }

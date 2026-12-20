@@ -520,6 +520,19 @@ unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -
             sp[n] = 0;
             return recorded(h, EM_REPLACESEL, 0, sp.as_ptr() as LPARAM, undo::Kind::Typing);
         }
+        // Backspace takes spaces back to the previous tab stop. Selected with `edit_call`,
+        // as `send` would end the run of Backspaces that undo takes as one step.
+        WM_CHAR if w == VK_BACK && a.s.tabs_to_spaces && !app_has_selection() => {
+            let p = get_sel().0;
+            let n = with_text(|t| logic::spaces_back_to_tab_stop(t, p));
+            if n > 1 {
+                edit_call(h, EM_SETSEL, p - n, p as LPARAM);
+                app().sel_before = Some((p, p));
+                let r = recorded(h, m, w, l, undo::Kind::Backspace);
+                app().sel_before = None;
+                return r;
+            }
+        }
         // Undo is n7e pad's own (undo.rs), however it is asked for: Ctrl+Z,
         // Alt+Backspace, the control's context menu, the Edit menu, a plugin.
         WM_CHAR if w == 0x1A => { undo_redo(false); return 0; }

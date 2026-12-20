@@ -233,6 +233,23 @@ fn fuzz_prev_word_start() {
     }
 }
 
+/// Against taking one space at a time until a tab stop.
+#[test]
+fn fuzz_spaces_back_to_tab_stop() {
+    let mut r = rng("spaces_back");
+    for i in 0..iters() {
+        let t: Vec<u16> = units(&mut r, 20).into_iter().flat_map(|u| vec![u; if u == b' ' as u16 { 1 + r.below(9) } else { 1 }]).collect();
+        let p = r.below(t.len() + 3);
+        let end = p.min(t.len());
+        let mut q = end;
+        while q > 0 && t[q - 1] == b' ' as u16 {
+            q -= 1;
+            if spaces_to_tab_stop(&t, q) == TAB_WIDTH { break; }
+        }
+        assert_eq!(spaces_back_to_tab_stop(&t, p), end - q, "case {i}: {t:?} at {p}");
+    }
+}
+
 #[test]
 fn fuzz_word_and_line_at() {
     let mut r = rng("word_line_at");
