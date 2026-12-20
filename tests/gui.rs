@@ -1622,6 +1622,45 @@ fn the_config_file_keeps_what_it_did_not_change() {
     config_delete(&key);
 }
 
+/// Edit > Preferences opens the config file this window uses, writing it
+/// first if it isn't there yet, in the empty Untitled document; choosing it
+/// again shows it rather than opening it twice, and an edit saved there
+/// survives the window's own save of its settings on closing (issue 10).
+#[test]
+fn preferences_opens_the_config_file() {
+    let key = new_key();
+    let path = config_path(&key);
+    let _ = std::fs::remove_file(&path);
+    let pad = Pad::launch_with_key("", Some(&key));
+    pad.wait_visible();
+    let items = pad.menu_items(1);
+    assert_eq!(items[items.len() - 2..], [("".to_string(), false), ("Pr&eferences".to_string(), false)], "{items:?}");
+    assert_eq!(items[items.len() - 3].0, "Time/&Date\tF5");
+
+    pad.command(IDM_PREFERENCES);
+    let name = format!("{key}.config - ");
+    assert!(pad.title().starts_with(&name), "{}", pad.title());
+    assert!(path.exists(), "a missing config is written first");
+    assert!(pad.text().contains("word_wrap=false"), "{}", pad.text());
+    assert!(!pad.modified());
+
+    pad.set_sel(0, 0);
+    pad.type_text("# mine\r");
+    pad.command(IDM_PREFERENCES);
+    assert!(pad.title().starts_with(&format!("*{name}")), "shown as it is, not opened again: {}", pad.title());
+    assert!(pad.text().starts_with("# mine\r\n"));
+    pad.command(IDM_LASTDOC);
+    assert!(pad.title().starts_with(&format!("*{name}")), "the Untitled document was reused: {}", pad.title());
+
+    pad.command(IDM_SAVE);
+    pad.command(IDM_WRAP);
+    pad.close_discarding();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("# mine\r\n"), "the user's edit stays:\n{text}");
+    assert_eq!(config_get(&key, "word_wrap").as_deref(), Some("true"), "{text}");
+    config_delete(&key);
+}
+
 /// A setting deleted from the config, or the whole file, while a window is
 /// open stays deleted when the window closes: it writes only what it changed.
 #[test]
