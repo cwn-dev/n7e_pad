@@ -2007,6 +2007,12 @@ mod tests {
         assert_eq!((b.text().as_str(), b.at()), ("a   cd", 3));
         assert_eq!(et("abcdef", "l2r\t").text(), "a       def", "a whole stop for each further character");
         assert_eq!(et("中ab", "lr\t").text(), "中  b", "a wide character is two columns");
+        for c in ["✅", "⚡", "🟢", "🆗"] {
+            assert_eq!(et(&format!("{c}ab"), "lr\t").text(), format!("{c}  b"), "so is {c}");
+        }
+        for c in ["\u{2704}", "\u{26A2}", "\u{1F7EC}", "\u{1F19B}"] {
+            assert_eq!(et(&format!("{c}ab"), "lr\t").text(), format!("{c}   b"), "{c}, next to one, is not");
+        }
         assert_eq!(et("\tab", "lr\t").text(), "\t    b", "a tab to its stop");
         assert_eq!(et("abcd", "lr\tl.").text(), "a       d");
         assert_eq!(et("ab", "vr\t").text(), "\tb", "Visual r writes a tab, as in Vim");

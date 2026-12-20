@@ -291,6 +291,12 @@ fn spaces_reach_the_next_tab_stop() {
     assert_eq!(n("中x", 2), 1, "so is a CJK character");
     assert_eq!(n("中", 1), 2);
     assert_eq!(n("\u{FF21}\u{AC00}\u{20000}", 4), 2, "fullwidth, Hangul, a CJK extension pair");
+    for c in "✅❌✨☕⚡🟢🆗⌚⌛⭐🀄\u{1F191}\u{1F19A}\u{1F202}\u{1F7EB}\u{16FE0}\u{18D08}\u{1B2FB}".chars() {
+        assert_eq!(n(&c.to_string(), c.len_utf16()), 2, "U+{:X} is wide", c as u32);
+    }
+    for c in "\u{2319}\u{231C}\u{2613}\u{2616}\u{2704}\u{2706}\u{1F190}\u{1F19B}\u{1F203}\u{1F7DF}\u{1F7EC}\u{16FDF}\u{1B2FC}".chars() {
+        assert_eq!(n(&c.to_string(), c.len_utf16()), 3, "U+{:X}, next to a wide one, is not", c as u32);
+    }
     assert_eq!(n("é\u{3B1}\u{2192}", 3), 1, "accented, Greek and symbols are one column");
     assert_eq!(spaces_to_tab_stop(&[0xD800, b'x' as u16], 2), 2, "a lone surrogate is one column");
     assert_eq!(n("abc", 99), 1, "a caret past the end is clamped");
