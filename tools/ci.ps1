@@ -12,8 +12,8 @@
 #   line numbers plugins/lines/src/lib.rs    pure helpers (digits, line starts)
 #   end-to-end   tests/gui.rs drives the real exe with window messages; it builds
 #                the plugin DLLs itself (tests/common/mod.rs, plugin_build_dir)
-#   menu bar     tests/menu.rs   the Alt menu-bar test, alone so no other window
-#                takes the foreground from it (#91)
+#   menu bar     tests/menu.rs   the Alt menu-bar test
+#   watcher      tests/watch.rs  changes other programs make to the open file
 #   monkey       tests/monkey.rs random keystrokes and commands against the exe
 # Everything runs twice: debug (overflow checks on) and release (what ships).
 # fuzz.yml runs much longer randomised campaigns nightly (GitHub only).
@@ -37,8 +37,8 @@ function Step([string]$name, [scriptblock]$body) {
 Step 'Install Rust (GNU toolchain)' {
     rustup toolchain install $toolchain --profile minimal
     if ($LASTEXITCODE) { return }
-    rustup override set $toolchain
-    if ($LASTEXITCODE) { return }
+    # For this run only: an override goes into settings all runs on the machine share.
+    $env:RUSTUP_TOOLCHAIN = $toolchain
     rustc --version --verbose
 }
 
