@@ -264,7 +264,7 @@ cargo build --release
 
 The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`, with the plugins, `vim.dll`, `lines.dll`, `move_lines.dll`, `regex.dll` and `sessions.dll`, beside it. To use a plugin, make a `plugins` folder next to the exe and copy its DLL into it.
 
-`cargo test` runs the unit tests, randomised property ("fuzz") tests, and end-to-end tests that launch the app and drive it like a user would. The end-to-end tests need a normal desktop session and give every window a config file of its own (`N7E_PAD_CONFIG`), so your settings aren't touched. See `CLAUDE.md` §6 for the details and for running longer fuzz campaigns.
+`cargo test` runs the unit tests, randomised property ("fuzz") tests, and end-to-end tests that launch the app and drive it like a user would. The end-to-end tests need a normal desktop session. Every test has a config file of its own (`N7E_PAD_CONFIG`), so your settings aren't touched, and a desktop of its own, so nothing shows on screen and several test runs can go at once. See `CLAUDE.md` §6 for the details and for running longer fuzz campaigns.
 
 ### What's where
 

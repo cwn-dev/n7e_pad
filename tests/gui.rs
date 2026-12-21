@@ -1,7 +1,7 @@
 //! End-to-end tests: launch the real n7e_pad.exe and drive it with window
 //! messages. These need an interactive desktop session (a normal login or a
 //! GitHub-hosted Windows runner). They don't use the clipboard and never
-//! touch the user's own settings.
+//! touch the user's own settings or show on screen (`Desktop` in common).
 
 mod common;
 use common::*;
@@ -31,6 +31,19 @@ fn starts_untitled_without_arguments() {
     pad.close_discarding();
 }
 
+/// So that nothing in one test, or one test run, reaches another's windows.
+#[test]
+fn each_test_has_a_desktop_of_its_own() {
+    let mine = Pad::empty();
+    let pid = mine.pid;
+    std::thread::spawn(move || {
+        let other = Pad::empty();
+        assert!(!process_windows(other.pid).is_empty());
+        assert!(process_windows(pid).is_empty(), "another test's window is in sight");
+    }).join().unwrap();
+    assert!(!process_windows(pid).is_empty());
+}
+
 // ---------------------------------------------------------------- one window for files (issue 45)
 
 /// Start n7e pad from `i` with `p` and the settings `key`, and check it hands
@@ -52,8 +65,7 @@ fn a_file_opened_while_a_window_is_open_goes_to_that_window() {
     let d = TempDir::new("handover");
     let a = d.file("a.txt", b"first");
     let b = d.file("b.txt", b"second");
-    // Only with sessions.dll. Only a window with the same config takes the
-    // file, which keeps parallel tests apart.
+    // Only with sessions.dll. Only a window with the same config takes the file.
     let i = sessions_install("handover", &[]);
     let key = new_key();
     let pad = i.launch("", Some(&key));
@@ -429,15 +441,6 @@ fn file_changed_while_minimized_asks_once_restored() {
     let pad = Pad::open(&p);
     pad.wait_visible();
     pad.show(SW_MINIMIZE);
-    // Minimizing hands the real foreground on, and the window hears it lost it
-    // a few ms later (WM_ACTIVATEAPP 0). Arriving after the simulated click
-    // below, that undid it and no box came: wait for it, seen as the caption
-    // going inactive (3 to 30 ms here). If nothing takes the foreground over,
-    // the window keeps it and no deactivation comes, so don't wait forever.
-    let t = std::time::Instant::now();
-    while pad.caption_active() && t.elapsed() < std::time::Duration::from_secs(1) {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
     std::fs::write(&p, b"theirs!").unwrap();
     // A taskbar click activates the window while it is still minimized, then restores it.
     send(pad.hwnd, WM_ACTIVATEAPP, 1, 0);
@@ -2291,7 +2294,6 @@ fn background_documents_catch_up_when_shown() {
     assert!(style(pad.edit()) & WS_HSCROLL == 0);
     std::fs::write(&a, b"changed elsewhere").unwrap();
     pad.command(IDM_LASTDOC);
-    // In case a real deactivation came in meanwhile (other tests' windows).
     pad.activate();
     let (h, msg) = pad.message_box();
     assert!(msg.contains("a.txt") && msg.contains("changed by another program"), "{msg}");

@@ -1,17 +1,9 @@
 //! The watcher: changes another program makes while n7e pad is in front. It
-//! runs only while n7e pad is the active app, which the windows gui.rs opens
-//! in parallel keep taking away; so it has this test binary to itself (cargo
-//! runs test binaries one at a time), and its tests take turns.
+//! runs only while n7e pad is the active app, which nothing takes away on a
+//! test's own desktop (`Desktop` in common).
 
 mod common;
 use common::*;
-use std::sync::{Mutex, MutexGuard};
-
-/// One n7e_pad at a time, so none takes the foreground from another.
-fn one_at_a_time() -> MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 /// No question within half a second.
 fn quiet(pad: &Pad) -> bool {
@@ -21,12 +13,11 @@ fn quiet(pad: &Pad) -> bool {
 
 #[test]
 fn changes_made_while_in_front_are_asked_about_at_once() {
-    let _turn = one_at_a_time();
     let d = TempDir::new("watch");
     let p = d.file("w.txt", b"mine");
     let pad = Pad::open(&p);
     pad.wait_visible();
-    pad.activate(); // in front, whether or not this desktop gave it the foreground
+    pad.activate();
     assert!(quiet(&pad), "nothing has changed");
     let tmp = d.file("w.tmp", b"renamed in");
     assert!(quiet(&pad), "another file in the folder changed");
@@ -61,7 +52,6 @@ fn changes_made_while_in_front_are_asked_about_at_once() {
 
 #[test]
 fn a_folder_that_cant_be_watched_is_looked_at_every_two_seconds() {
-    let _turn = one_at_a_time();
     let d = TempDir::new("unwatchable");
     let p = d.file("u.txt", b"mine");
     let _deny = DenyListing::new(&d.0);
