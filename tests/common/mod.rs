@@ -5,12 +5,16 @@
 //!
 //! Every instance gets its own config file (N7E_PAD_CONFIG, see
 //! `config_path`), so the tests never read or overwrite the user's own
-//! settings, nor each other's, and they don't touch the clipboard.
+//! settings, nor each other's, and they don't touch the clipboard. Every test
+//! has a desktop of its own (`Desktop`), so its windows aren't seen on screen.
 #![allow(dead_code, non_snake_case, clippy::upper_case_acronyms)]
 
-use std::os::windows::process::CommandExt;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -40,9 +44,11 @@ extern "system" {
     fn EnumChildWindows(parent: HWND, cb: unsafe extern "system" fn(HWND, isize) -> i32, l: isize) -> i32;
     fn GetParent(h: HWND) -> HWND;
     fn ShowWindow(h: HWND, cmd: i32) -> i32;
-    /// WINDOWINFO as 15 u32s: cbSize, two RECTs, styles, then dwWindowStatus at 11.
-    fn GetWindowInfo(h: HWND, wi: *mut [u32; 15]) -> i32;
     fn EnableWindow(h: HWND, enable: i32) -> i32;
+    fn CreateDesktopW(name: *const u16, device: *const u16, mode: *const u8, flags: u32, access: u32, sa: *const u8) -> isize;
+    fn GetThreadDesktop(tid: u32) -> isize;
+    fn SetThreadDesktop(d: isize) -> i32;
+    fn CloseDesktop(d: isize) -> i32;
 }
 
 fn class_of(h: HWND) -> String {
@@ -140,6 +146,91 @@ extern "system" {
     fn SuspendThread(h: isize) -> u32;
     fn ResumeThread(h: isize) -> u32;
     fn OpenSemaphoreW(access: u32, inherit: i32, name: *const u16) -> isize;
+    fn GetCurrentThreadId() -> u32;
+    fn CreateProcessW(exe: *const u16, cmdline: *mut u16, psa: *const u8, tsa: *const u8, inherit: i32, flags: u32, env: *const u16, cwd: *const u16, si: *mut StartupInfoEx, pi: *mut ProcessInfo) -> i32;
+    fn InitializeProcThreadAttributeList(list: *mut usize, count: u32, flags: u32, size: *mut usize) -> i32;
+    fn UpdateProcThreadAttribute(list: *mut usize, flags: u32, attr: usize, value: *const isize, size: usize, prev: *mut u8, ret: *mut usize) -> i32;
+    fn SetHandleInformation(h: isize, mask: u32, flags: u32) -> i32;
+    fn WaitForSingleObject(h: isize, ms: u32) -> u32;
+    fn GetExitCodeProcess(h: isize, code: *mut u32) -> i32;
+    fn TerminateProcess(h: isize, code: u32) -> i32;
+}
+
+/// STARTUPINFOEXW.
+#[repr(C)]
+struct StartupInfoEx {
+    cb: u32, reserved: usize, desktop: *const u16, title: usize, pos: [u32; 7], flags: u32,
+    show: u16, cb2: u16, reserved2: usize, stdio: [isize; 3], attrs: *mut usize,
+}
+#[repr(C)]
+#[derive(Default)]
+struct ProcessInfo { process: isize, thread: isize, pid: u32, tid: u32 }
+
+/// A desktop of its own for each test thread. Windows, the active window and
+/// n7e pad's search for a window already open are per desktop, so nothing else
+/// reaches the test: not other tests, another test run, or the user's typing.
+struct Desktop { name: Vec<u16>, desktop: isize, before: isize }
+impl Desktop {
+    fn new() -> Desktop {
+        let name = wz(&format!("n7e_pad_test_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        unsafe {
+            let desktop = CreateDesktopW(name.as_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x1000_0000 /* GENERIC_ALL */, std::ptr::null());
+            assert!(desktop != 0, "CreateDesktopW: {}", std::io::Error::last_os_error());
+            let before = GetThreadDesktop(GetCurrentThreadId());
+            // EnumWindows, SendMessage and the rest work on the calling thread's desktop.
+            assert!(SetThreadDesktop(desktop) != 0, "SetThreadDesktop: {}", std::io::Error::last_os_error());
+            Desktop { name, desktop, before }
+        }
+    }
+}
+impl Drop for Desktop {
+    fn drop(&mut self) { unsafe { SetThreadDesktop(self.before); CloseDesktop(self.desktop); } }
+}
+thread_local! { static DESKTOP: Desktop = Desktop::new(); }
+
+/// A process started by `start`. std's `Command` can't name a desktop.
+pub struct Child { h: OwnedHandle, pid: u32 }
+impl Child {
+    /// `exe` with the command-line tail `args`, on this thread's desktop.
+    fn start(exe: &Path, args: &str, cwd: Option<&Path>, env: &[(&str, &OsStr)]) -> std::io::Result<Child> {
+        let z = |s: &OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
+        let mut cmdline = wz(&format!("\"{}\"{}{args}", exe.display(), if args.is_empty() { "" } else { " " }));
+        // Names in capitals: they are compared without case, and Windows wants them sorted.
+        let mut vars: std::collections::BTreeMap<OsString, OsString> = std::env::vars_os().map(|(k, v)| (k.to_ascii_uppercase(), v)).collect();
+        vars.extend(env.iter().map(|&(k, v)| (k.to_ascii_uppercase().into(), v.to_owned())));
+        let mut block: Vec<u16> = vars.iter().flat_map(|(k, v)| k.encode_wide().chain([b'=' as u16]).chain(z(v))).collect();
+        block.push(0);
+        let cwd = cwd.map(|d| z(d.as_os_str()));
+        // Its panic message goes to our stderr; no other handle of ours reaches it.
+        let err = std::io::stderr().as_raw_handle() as isize;
+        let mut attrs = [0usize; 16];
+        let mut size = std::mem::size_of_val(&attrs);
+        let mut pi = ProcessInfo::default();
+        DESKTOP.with(|d| unsafe {
+            let mut si = StartupInfoEx {
+                cb: std::mem::size_of::<StartupInfoEx>() as u32, reserved: 0, desktop: d.name.as_ptr(), title: 0, pos: [0; 7], flags: 0x100, // STARTF_USESTDHANDLES
+                show: 0, cb2: 0, reserved2: 0, stdio: [0, 0, err], attrs: attrs.as_mut_ptr(),
+            };
+            let ok = SetHandleInformation(err, 1, 1) != 0 // HANDLE_FLAG_INHERIT
+                && InitializeProcThreadAttributeList(si.attrs, 1, 0, &mut size) != 0
+                && UpdateProcThreadAttribute(si.attrs, 0, 0x20002 /* PROC_THREAD_ATTRIBUTE_HANDLE_LIST */, &err, 8, std::ptr::null_mut(), std::ptr::null_mut()) != 0
+                // CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
+                && CreateProcessW(z(exe.as_os_str()).as_ptr(), cmdline.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 1, 0x400 | 0x80000,
+                    block.as_ptr(), cwd.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()), &mut si, &mut pi) != 0;
+            if !ok { return Err(std::io::Error::last_os_error()); }
+            CloseHandle(pi.thread);
+            Ok(Child { h: OwnedHandle::from_raw_handle(pi.process as _), pid: pi.pid })
+        })
+    }
+    fn raw(&self) -> isize { self.h.as_raw_handle() as isize }
+    pub fn id(&self) -> u32 { self.pid }
+    pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        if unsafe { WaitForSingleObject(self.raw(), 0) } != 0 { return Ok(None); }
+        let mut code = 0;
+        unsafe { GetExitCodeProcess(self.raw(), &mut code) };
+        Ok(Some(ExitStatus::from_raw(code)))
+    }
+    pub fn kill(&mut self) { unsafe { TerminateProcess(self.raw(), 1); WaitForSingleObject(self.raw(), u32::MAX); } }
 }
 
 /// True once n7e pad process `pid` has started handing its file to a window:
@@ -156,12 +247,12 @@ pub fn handing_over(pid: u32) -> bool {
 pub fn short_name(p: &Path) -> PathBuf { name_as(p, GetShortPathNameW) }
 pub fn long_name(p: &Path) -> PathBuf { name_as(p, GetLongPathNameW) }
 fn name_as(p: &Path, f: unsafe extern "system" fn(*const u16, *mut u16, u32) -> u32) -> PathBuf {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::ffi::OsStringExt;
     let z: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
     let mut buf = vec![0u16; 32768];
     let n = unsafe { f(z.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
     assert!(n > 0 && n < buf.len(), "{} not found", p.display());
-    PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))
+    PathBuf::from(OsString::from_wide(&buf[..n]))
 }
 
 pub const WM_SETTEXT: u32 = 0x000C;
@@ -233,7 +324,9 @@ pub const SESSIONS_FIRST: u16 = 0x8000;
 pub const SESSIONS_MENU: i32 = 4;
 
 const SMTO_ABORTIFHUNG: u32 = 2;
-pub const TIMEOUT: Duration = Duration::from_secs(10);
+/// Only ends a test that is stuck, so it is long: with three runs opening file
+/// dialogs at once, some took over 10 s to show.
+pub const TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn acp() -> u32 { unsafe { GetACP() } }
 
@@ -333,7 +426,6 @@ impl Drop for TempDir {
 pub struct Mapped { _file: std::fs::File, map: isize, view: *mut std::ffi::c_void }
 impl Mapped {
     pub fn new(p: &Path) -> Mapped {
-        use std::os::windows::io::AsRawHandle;
         // std opens with every sharing mode, so n7e_pad can still open it to write.
         let file = std::fs::File::open(p).unwrap();
         // PAGE_READONLY, FILE_MAP_READ, the whole file.
@@ -349,18 +441,14 @@ impl Drop for Mapped {
 }
 
 /// A window's thread suspended while it lives: the window looks busy (not yet
-/// hung, which takes 5 s) to anything sending it a message. One at a time: a
-/// file handed over asks every n7e_pad window in turn and waits 2 s on a
-/// frozen one, so another test's would hold up this test's hand-over (#82).
-pub struct Frozen(isize, std::sync::MutexGuard<'static, ()>);
+/// hung, which takes 5 s) to anything sending it a message.
+pub struct Frozen(isize);
 impl Frozen {
     pub fn new(h: HWND) -> Frozen {
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let tid = unsafe { GetWindowThreadProcessId(h, std::ptr::null_mut()) };
         let t = unsafe { OpenThread(0x0002 /* THREAD_SUSPEND_RESUME */, 0, tid) };
         assert!(t != 0 && unsafe { SuspendThread(t) } != u32::MAX, "suspend the window's thread");
-        Frozen(t, one)
+        Frozen(t)
     }
 }
 impl Drop for Frozen {
@@ -428,16 +516,15 @@ impl Pad {
     /// Start the exe with the settings `key`, without waiting for a window
     /// (one that hands its file to an open window shows none).
     pub fn spawn(exe: &Path, args: &str, key: &str, cwd: Option<&Path>, env: &[(&str, &str)]) -> Child {
-        let mut cmd = Command::new(exe);
-        // Settings of its own, whatever HOME is (see below and `Install`). Also
-        // what keeps tests apart: a file is only handed to a window with the same config.
-        cmd.env("N7E_PAD_CONFIG", config_path(key));
-        // Vim keys read %HOME%\_vimrc: the exe's folder has none unless a test writes one.
-        cmd.env("HOME", exe.parent().unwrap());
-        for (k, v) in env { cmd.env(k, v); }
-        if let Some(d) = cwd { cmd.current_dir(d); }
-        if !args.is_empty() { cmd.raw_arg(args); }
-        cmd.spawn().expect("launch n7e_pad")
+        let config = config_path(key);
+        let mut vars = vec![
+            // Settings of its own, whatever HOME is (see below and `Install`).
+            ("N7E_PAD_CONFIG", config.as_os_str()),
+            // Vim keys read %HOME%\_vimrc: the exe's folder has none unless a test writes one.
+            ("HOME", exe.parent().unwrap().as_os_str()),
+        ];
+        vars.extend(env.iter().map(|&(k, v)| (k, OsStr::new(v))));
+        Child::start(exe, args, cwd, &vars).expect("launch n7e_pad")
     }
 
     /// Wait until the main window is showing (after any startup prompt).
@@ -512,18 +599,17 @@ impl Pad {
     pub fn has_message_box(&self) -> bool { self.find_dialog("n7e_pad").is_some() }
 
     /// What the window gets when the user switches back to it from another
-    /// program, and when they switch away. Simulated: which window has the
-    /// real foreground varies between desktops.
+    /// program, and when they switch away. Simulated: no window has the real
+    /// foreground on a desktop that isn't the one on screen.
     pub fn activate(&self) {
         send(self.hwnd, WM_ACTIVATEAPP, 1, 0);
         send(self.hwnd, WM_ACTIVATE, 1, 0); // WA_ACTIVE
     }
     pub fn deactivate(&self) { send(self.hwnd, WM_ACTIVATEAPP, 0, 0); }
 
-    /// Leave a change on disk for Save alone to notice. Deactivating isn't
-    /// enough: another test's window closing can hand the real foreground
-    /// back, and the watcher then asks first. A disabled window (as under a
-    /// modal dialog) puts the watcher's question off, but Save still asks.
+    /// Leave a change on disk for Save alone to notice. A disabled window (as
+    /// under a modal dialog) also puts off the watcher's question, should
+    /// anything activate the window again, but Save still asks.
     pub fn hold_file_checks(&self) {
         self.deactivate();
         unsafe { EnableWindow(self.hwnd, 0) };
@@ -531,15 +617,6 @@ impl Pad {
 
     pub fn show(&self, cmd: i32) { unsafe { ShowWindow(self.hwnd, cmd) }; }
     pub fn minimized(&self) -> bool { unsafe { IsIconic(self.hwnd) != 0 } }
-
-    /// Whether the title bar is drawn active (`WS_ACTIVECAPTION`), which the
-    /// window's real deactivation turns off.
-    pub fn caption_active(&self) -> bool {
-        let mut wi = [0u32; 15];
-        wi[0] = 60;
-        unsafe { GetWindowInfo(self.hwnd, &mut wi) };
-        wi[11] & 1 != 0
-    }
 
     pub fn menu_checked(&self, id: u16) -> bool {
         unsafe { GetMenuState(GetMenu(self.hwnd), id as u32, 0) & 8 != 0 }
@@ -602,8 +679,7 @@ impl Pad {
 impl Drop for Pad {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            self.child.kill();
         }
         if self.owns_key { config_delete(&self.key); }
     }

@@ -1,7 +1,6 @@
 //! The Alt menu-bar test. A posted tap of Alt opens the menu bar only in its
-//! thread's active window (#89), and the windows gui.rs opens in parallel keep
-//! taking the foreground, so no activation held there on GitHub (#91). Cargo
-//! runs test binaries one at a time, so this one has the desktop to itself.
+//! thread's active window (#89). It got this binary when all tests shared one
+//! desktop and gui.rs's windows took that away (#91); now each has its own.
 
 mod common;
 use common::*;
@@ -29,10 +28,9 @@ fn gui_thread_info(pad: &Pad) -> Gti {
 fn in_menu_mode(pad: &Pad) -> bool { gui_thread_info(pad).flags & 4 != 0 }
 
 /// Make the window its thread's active window, as it is for any key a real
-/// keyboard sends it. A posted tap of Alt opens the menu bar only then (#89):
-/// once another test's window has taken the foreground from it, its thread has
-/// none. Attaching to its input for a moment does it without the foreground,
-/// which the tests can't take, so another window taking that later leaves it be.
+/// keyboard sends it. A posted tap of Alt opens the menu bar only then (#89).
+/// Attaching to its input for a moment does it without the foreground, which no
+/// window has on a test's desktop.
 fn make_active(pad: &Pad) {
     unsafe {
         AttachThreadInput(GetCurrentThreadId(), pad_thread(pad), 1);
@@ -66,7 +64,7 @@ fn letting_go_of_alt_after_moving_lines_leaves_the_menu_bar_alone() {
     let active = gui_thread_info(&pad).h[0] == pad.hwnd as isize;
     if menu { post(pad.hwnd, 0x001F /* WM_CANCELMODE */, 0, 0); }
     assert_eq!(pad.text(), "a\r\nd\r\nb\r\nc");
-    assert!(active, "the window stayed active, so the check below means something (another window took the foreground meanwhile)");
+    assert!(active, "the window stayed active, so the check below means something");
     assert!(!menu, "Alt's release opened the menu bar");
     // The first Ctrl+Z then undoes the move and selects lines 2-3 again.
     post(pad.edit(), 0x0102 /* WM_CHAR */, 0x1A, 0x2C0001);
