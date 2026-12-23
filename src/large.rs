@@ -117,8 +117,20 @@ fn start_scan(path: Vec<u16>, s: Shape, check: bool) -> Arc<Scan> {
     let (theirs, hwnd) = (scan.clone(), app().hwnd);
     // With no thread there are only no line numbers.
     let _ = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || {
+        // No "There is no disk in the drive" box at every try.
+        unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, null_mut()) };
+        // A file that can't be read just now (another program has it locked, its
+        // share has dropped) only holds up the count. One that has become shorter
+        // gives fewer bytes, which ends it.
+        let read = |at, n| loop {
+            match text::File::open(&path).and_then(|f| f.read(at, n)) {
+                Ok(b) => return Some(b),
+                Err(_) if theirs.stop.load(Ordering::Relaxed) => return None,
+                Err(_) => std::thread::sleep(Duration::from_millis(500)),
+            }
+        };
         let mut told = Instant::now();
-        sections::scan(&reader(&path), s, check, &theirs.index, &mut || {
+        sections::scan(&read, s, check, &theirs.index, &mut || {
             if told.elapsed().as_millis() >= 100 || theirs.index.lock().unwrap().total.is_some() {
                 unsafe { PostMessageW(hwnd, WM_SCANNED, 0, 0) };
                 told = Instant::now();

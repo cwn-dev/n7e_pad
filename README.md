@@ -113,7 +113,7 @@ A file over 32 MB (`large_file_mb` in the [settings](#settings)) opens about as 
 - A long search shows how far it has got in the status bar and leaves the window usable. Esc stops it.
 - The file can't be changed or saved, by typing, pasting, Replace, a plugin or anything else; the status bar says so when you try. To change it, raise `large_file_mb` and open it again.
 - Select All, a selection and Copy, and Vim keys' motions and search, reach only the part that is loaded. A selection is cut when what it covers is no longer loaded.
-- Other programs can go on writing to the file. You are asked whether to reload it, as for any other file.
+- Other programs can go on writing to the file. You are asked whether to reload it, as for any other file. After No, what is loaded next comes from the changed file, so line numbers may be off until you open it again.
 
 ### Explorer context menu
 

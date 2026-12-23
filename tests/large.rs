@@ -471,6 +471,28 @@ fn line_numbers_have_room_for_the_whole_files() {
     close(pad);
 }
 
+/// A part of the file that can't be read for a while only holds up the count.
+#[test]
+fn the_count_goes_on_once_the_file_can_be_read() {
+    let l = Large::new("locked");
+    let lock = RangeLock::new(&l.file, 5 << 19, 1 << 19); // its last half MB, for this process alone
+    let pad = l.open();
+    pad.command_async(IDM_GOTO);
+    let dlg = pad.dialog("Go To Line");
+    set_text(dlg_item(dlg, 100), &LINES.to_string());
+    std::thread::sleep(std::time::Duration::from_millis(700)); // more than one try
+    pad.press(dlg, IDOK);
+    let warn = pad.dialog("n7e_pad - Goto Line");
+    assert!(get_text(dlg_item(warn, 0xFFFF)).contains("still being counted"));
+    pad.press(warn, IDCANCEL);
+    pad.press(dlg, IDCANCEL);
+    wait_for("closed", || pad.find_dialog("Go To Line").is_none().then_some(()));
+    drop(lock);
+    go_to(&pad, LINES);
+    assert_eq!(caret(&pad), LINES);
+    close(pad);
+}
+
 /// A file that can't be read any more keeps showing what is loaded.
 #[test]
 fn a_file_that_goes_away_leaves_what_is_loaded() {

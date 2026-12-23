@@ -139,6 +139,7 @@ extern "system" {
     fn CreateFileMappingW(file: isize, sa: *mut std::ffi::c_void, protect: u32, hi: u32, lo: u32, name: *const u16) -> isize;
     fn MapViewOfFile(map: isize, access: u32, hi: u32, lo: u32, n: usize) -> *mut std::ffi::c_void;
     fn UnmapViewOfFile(view: *const std::ffi::c_void) -> i32;
+    fn LockFile(file: isize, from: u32, from_hi: u32, len: u32, len_hi: u32) -> i32;
     fn CloseHandle(h: isize) -> i32;
     fn GetShortPathNameW(path: *const u16, out: *mut u16, n: u32) -> u32;
     fn GetLongPathNameW(path: *const u16, out: *mut u16, n: u32) -> u32;
@@ -472,6 +473,17 @@ impl Drop for DenyListing {
 fn icacls(dir: &Path, args: &[&str]) {
     let out = Command::new("icacls").arg(dir).args(args).output().expect("icacls");
     assert!(out.status.success(), "icacls {args:?}: {}", String::from_utf8_lossy(&out.stdout));
+}
+
+/// Part of a file that no other process can read, until dropped.
+pub struct RangeLock(std::fs::File);
+
+impl RangeLock {
+    pub fn new(p: &Path, from: u32, len: u32) -> RangeLock {
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(p).unwrap();
+        assert_ne!(unsafe { LockFile(f.as_raw_handle() as isize, from, 0, len, 0) }, 0);
+        RangeLock(f)
+    }
 }
 
 /// A running n7e_pad.exe.
