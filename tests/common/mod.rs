@@ -535,9 +535,8 @@ impl Pad {
 
     /// The edit control shown (id 15, as in the original); background documents' have id 0.
     pub fn edit(&self) -> HWND {
-        let e = unsafe { GetDlgItem(self.hwnd, 15) };
-        assert!(e != 0, "no edit control");
-        e
+        // For a moment, while another document is being shown, none has the id.
+        wait_for("the edit control", || Some(unsafe { GetDlgItem(self.hwnd, 15) }).filter(|&e| e != 0))
     }
 
     pub fn text(&self) -> String { get_text(self.edit()) }
