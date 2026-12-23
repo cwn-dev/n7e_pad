@@ -60,7 +60,10 @@ extern "C" fn on_message(m: u32, w: usize, l: isize, result: *mut isize) -> bool
     let t = unsafe { (h.text)(h.ctx).as_slice() };
     if let Some(mv) = move_lines(t, s, e, down) {
         (h.replace)(h.ctx, mv.start, mv.end, Utf16::new(&mv.text));
-        if backward { (h.set_selection)(h.ctx, mv.sel_end, mv.sel_start) } else { (h.set_selection)(h.ctx, mv.sel_start, mv.sel_end) }
+        let (anchor, caret) = if backward { (mv.sel_end, mv.sel_start) } else { (mv.sel_start, mv.sel_end) };
+        // Refused (a large file, or no memory), the selection stays as well.
+        let now = unsafe { (h.text)(h.ctx).as_slice() };
+        if now.get(mv.start..mv.end) == Some(&mv.text[..]) { (h.set_selection)(h.ctx, anchor, caret) }
     }
     // At the first or last line nothing moves, and the key does nothing else.
     unsafe { *result = 0 };

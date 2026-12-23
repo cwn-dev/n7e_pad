@@ -281,6 +281,7 @@ fn every_change_is_refused() {
         refused(what, &|| pad.command(id));
     }
     refused("Alt+Down", &|| { send(e, 0x0104, 0x28, 1 | 1 << 24 | 1 << 29); });
+    assert_eq!(pad.caret(), at + 7, "the selection stays too");
     pad.command(IDM_UNDO);
     pad.command(IDM_REDO);
     assert!(pad.text() == text);
@@ -302,12 +303,18 @@ fn vim_keys_only_look() {
     let l = Large::new("vim");
     let pad = l.open_in(&Install::with_vim("vim_i"));
     let text = pad.text();
-    for keys in ["dd", "x", "p", "itext\u{1b}", "cwtext\u{1b}", ">>", ":%s/a/b/\r", "J", "u"] {
+    for keys in ["dd", "3dd", "x", "p", "cw", "cwtext", ">>", ":%s/nothing/x/\r", "J", ":w\r", ":wq\r"] {
+        pad.set_sel(1, 1);
         pad.type_text(keys);
+        assert_eq!(status(&pad), REFUSED, "{keys}");
         assert!(pad.text() == text && !pad.modified(), "{keys}");
+        assert_eq!(pad.caret(), 1, "{keys}: as if it hadn't been typed");
+        key(&pad, 0x10); // Shift alone: takes the message away
+        assert_eq!(status(&pad), if keys.starts_with("cw") { "-- INSERT --" } else { "" }, "{keys}: nothing was done");
+        pad.type_text("\u{1b}");
     }
-    pad.type_text(":wq\r");
-    assert!(pad.responsive() && pad.text() == text);
+    pad.type_text("u");
+    assert!(pad.text() == text && !pad.modified(), "u");
     // To the end of the section, and so on into the next.
     pad.type_text("G");
     assert!(pad.text() != text && caret(&pad) > 16_000, "{}", caret(&pad));

@@ -227,17 +227,27 @@ fn key(k: u16) -> bool {
     let typing = |m| matches!(m, Mode::Insert | Mode::Replace);
     let group = outer && !typing(before) && !out.effects.is_empty();
     if group { (h.undo_group)(h.ctx, true); }
-    for e in out.effects { apply(e); }
+    for e in out.effects {
+        // Refused, nothing was done: don't move the caret, nor say "3 fewer lines".
+        if !apply(e) { st().vim.msg.clear(); break; }
+    }
     if outer && !typing(st().vim.mode) && (group || typing(before)) { (h.undo_group)(h.ctx, false); }
     refresh(Some(before));
     !out.pass
 }
 
-fn apply(e: Effect) {
+/// False if it was an edit that the host refused: a large file can only be
+/// viewed, or there wasn't the memory for it.
+fn apply(e: Effect) -> bool {
     let h = st().host;
     let c = h.ctx;
     match e {
-        Effect::Edit(s, e, t) => (h.replace)(c, s, e, Utf16::new(&t)),
+        Effect::Edit(s, e, t) => {
+            let n = text().len();
+            (h.replace)(c, s, e, Utf16::new(&t));
+            let now = text();
+            return now.len() + (e - s) == n + t.len() && now.get(s..s + t.len()) == Some(&t[..]);
+        }
         Effect::Select(anchor, caret) => set_selection(anchor, caret),
         // As Ctrl+Z and Ctrl+Y: the host gives back the selection, kept highlighted (PR 83).
         Effect::Undo => (h.undo)(c),
@@ -266,6 +276,7 @@ fn apply(e: Effect) {
         }
         Effect::Clip(t) => set_clipboard(&t),
     }
+    true
 }
 
 /// Show the mode or command line, and switch caret shape if the mode changed.

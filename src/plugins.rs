@@ -162,8 +162,10 @@ fn guarded<R>(f: impl FnOnce() -> R) -> R {
     app().in_plugin = false;
     app().sel_follows = false;
     unlock_text();
+    let said = app().note_later.take();
     if core::mem::take(&mut app().loaded_in_plugin) { document_loaded(); }
     large::follow();
+    if let Some(s) = said { note(&s); }
     r
 }
 

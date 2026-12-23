@@ -206,6 +206,8 @@ pub struct App {
     search: Option<large::Search>,
     /// `note` has put something in status-bar part 0, there until the next key or click.
     noted: bool,
+    /// What `note` was given during a plugin's callback, to show after it.
+    note_later: Option<String>,
 }
 
 /// A document in the background. A new per-document field of `App` goes here
@@ -1081,9 +1083,11 @@ fn view_only() -> bool {
     true
 }
 
-/// Say something in status-bar part 0 until the next key or click.
+/// Say something in status-bar part 0 until the next key or click. During a
+/// plugin's callback it waits for the end: the plugin may set its own status.
 fn note(s: &str) {
     let a = app();
+    if a.in_plugin { a.note_later = Some(s.into()); return; }
     if a.status == 0 || !a.s.status_bar { unsafe { MessageBeep(0) }; return; }
     find_status(&format!(" {s}"));
     a.noted = true;
@@ -2483,7 +2487,7 @@ fn main() {
             minimized: false, recheck: false, loaded_in_plugin: false, forwarded: Vec::new(),
             undo: undo::History::default(), undo_busy: false, sel_before: None, sel_follows: false,
             docs: vec![Doc::empty()], cur: 0, last_doc: usize::MAX, plugin_menus: Vec::new(), calling: 0, dbl: (0, 0, 0, 0), drag: None,
-            large: None, vbar: 0, search: None, noted: false,
+            large: None, vbar: 0, search: None, noted: false, note_later: None,
         });
         let a = app();
 
