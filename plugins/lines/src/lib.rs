@@ -108,12 +108,15 @@ const SRCCOPY: u32 = 0x00CC_0020;
 
 /// What the numbers on screen depend on: the first line in view, the number
 /// of lines (with Word Wrap, lines on screen), the zoom and the font; with
-/// relative numbers also the caret's line (of the file), else -1.
+/// relative numbers also the caret's line (of the file), else -1. In a large
+/// file the control holds a section: the lines before it (usize::MAX: still
+/// being counted) and the lines of the whole file, as `HostApi::first_line`
+/// gives them; both 0 otherwise.
 #[derive(Clone, Copy, PartialEq)]
-struct Key { top: isize, lines: isize, zoom: (i32, i32), font: H, caret: isize }
+struct Key { top: isize, lines: isize, zoom: (i32, i32), font: H, caret: isize, before: usize, all: usize }
 
 /// Matches no real state, so the next `sync` redraws.
-const STALE: Key = Key { top: -1, lines: -1, zoom: (-1, -1), font: -1, caret: -2 };
+const STALE: Key = Key { top: -1, lines: -1, zoom: (-1, -1), font: -1, caret: -2, before: 0, all: 0 };
 
 struct State {
     host: &'static HostApi,
@@ -254,7 +257,11 @@ fn key() -> Key {
     let caret = if st().mode & NUMBERS_RELATIVE == 0 { -1 } else {
         q(if st().wrap { EM_FILELINEFROMCHAR } else { EM_LINEFROMCHAR }, q(EM_GETCARETINDEX, 0, 0) as usize, 0)
     };
-    Key { top: q(EM_GETFIRSTVISIBLELINE, 0, 0), lines: q(EM_GETLINECOUNT, 0, 0), zoom: (n, d), font: q(WM_GETFONT, 0, 0), caret }
+    let host = st().host;
+    let mut all = 0;
+    // An older host has no large files.
+    let before = if (host.size as usize) <= core::mem::offset_of!(HostApi, first_line) { 0 } else { (host.first_line)(host.ctx, &mut all) };
+    Key { top: q(EM_GETFIRSTVISIBLELINE, 0, 0), lines: q(EM_GETLINECOUNT, 0, 0), zoom: (n, d), font: q(WM_GETFONT, 0, 0), caret, before, all }
 }
 
 /// After a message: widen or narrow the strip and redraw, if the numbers changed.
@@ -263,10 +270,10 @@ fn sync() {
     if s.edit == 0 || s.busy { return; }
     let (k, old) = (key(), s.key);
     if k == old { return; }
-    if (k.lines, k.zoom, k.font) != (old.lines, old.zoom, old.font) {
+    if (k.lines, k.zoom, k.font, k.all) != (old.lines, old.zoom, old.font, old.all) {
         // Lines of the file, not on screen: the numbers go no higher, and
         // `make_room` counts the same way.
-        let w = width(q(EM_GETFILELINECOUNT, 0, 0).max(0) as usize, k.zoom);
+        let w = width(k.all.max(q(EM_GETFILELINECOUNT, 0, 0).max(0) as usize), k.zoom);
         if w != st().width {
             // Not while the control is inside a message: it may be midway through
             // a change. Left stale, the key brings us back after the outermost one.
@@ -405,6 +412,10 @@ unsafe fn draw_numbers(dc: H, k: Key, x: i32, h: i32) {
     // `line` counts from 0.
     let mut draw = |row: isize, line: usize| {
         let (n, left) = label(line, k.caret, number);
+        // Its own number, not its distance from the caret: the file's, once known.
+        let own = k.caret < 0 || left;
+        if own && k.before == usize::MAX { return; }
+        let n = if own { n + k.before } else { n };
         let s = number_text(n, &mut buf);
         SetTextAlign(dc, if left { TA_LEFT } else { TA_RIGHT });
         TextOutW(dc, if left { left_x } else { x }, y0 + row as i32 * lh, s.as_ptr(), s.len() as i32);

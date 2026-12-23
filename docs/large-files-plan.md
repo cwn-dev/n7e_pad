@@ -1,8 +1,22 @@
 # Plan: a large-file mode (sections of the file in the edit control)
 
-> **Status: proposed on 2026-12-10, not approved, nothing built.** The open decisions at the end need the user's answers before phase 1 starts. This is v2 work (`main`) only; `v1` doesn't get it.
+> **Status (2026-12-23, issue 4): phases 0 and 1 are built.** Files over 32 MB open a section at a time, for viewing only. Phases 2 to 4 (editing and saving, whole-document operations, speed-ups) aren't started. "What phases 0 and 1 built" below says what was done and where it departs from the design further down, which is kept as the plan for the rest; CLAUDE.md §4 "Large files" says how the code works. This is v2 work (`main`) only; `v1` doesn't get it.
 
 Handover for a new Claude session. Read the repo's `CLAUDE.md` first: its build traps (§3), invariants (§4), startup-performance rules (§5), testing setup (§6) and git rules (§8) all apply here.
+
+## What phases 0 and 1 built
+
+**Phase 0** (release build of `17d09c1`, time from launch to a ready window and peak private memory, one machine): 4 MB 218 ms / 24 MB, 16 MB 363 / 74, 32 MB 541 / 141, 64 MB 918 / 273, 100 MB 1.3 s / 421, 500 MB 5.5 s / 2070, over 2 GB refused. That is about 10 ms and 4 MB of memory per MB of file. With Word Wrap on: 1 MB 1.6 s, 4 MB 6.0 s, 8 MB 11.7 s. So the limit is **32 MB** (`large_file_mb` in the config file), the largest size that still opens in about half a second.
+
+**Phase 1:** `src/sections.rs` (the model, pure) and `src/large.rs` (the window's side). A 2.3 GB file opens in the time of an empty window plus about 30 ms, with 17 MB of memory, 7 MB of it private.
+
+Where it departs from the design below:
+- **No blocks, and no table of them.** A section is cut around whatever byte is wanted, starting and ending at the nearest line start, so nothing has to be scanned first, and the scroll bar, Ctrl+End and Find work at once. The scan only counts the line breaks before each MB (8 bytes per MB of file) and checks UTF-8. Editing will need more: dirty text has to live somewhere, so phase 2 has to choose between the block array below and a list of edits over the file.
+- **Positions are byte offsets** in the file, not UTF-16 positions in the document, as those would need the whole file decoded.
+- **No handle is kept open**, not even one that shares everything: Windows then refuses another program's rename of a new file over this one ("Access is denied", tried on NTFS), which is how many editors save. Each read opens the file. So nothing stops the file changing underneath; the watcher asks about it as for any file. Phase 2 can't rely on clean blocks staying as they were: it has to check the stamp before every read it will save from, or lock the file once there are unsaved changes.
+- **The section** is 1 MB, or 64 KB with Word Wrap on, not 3 MB and 256 KB: setting it takes 35 to 45 ms at either size, which is what the user sees as a hitch every 8,000 lines or so. It is always set whole, with `WM_SETTEXT`.
+- **The scroll bar** goes by bytes, also once the scan is done. Going by lines would only make the thumb jump when it finishes.
+- **NULs** show as spaces, as in every file.
 
 ## The idea
 
@@ -159,12 +173,14 @@ Each phase is benchmarked against the commit before it, per CLAUDE.md §5, and g
 - **Disk space:** Save and Replace All need free space about the size of the document for the temporary file.
 - **Size of the work:** phases 1 and 2 together are probably bigger than any single feature so far, larger than the undo history.
 
-## Open decisions (the user's)
+## Decisions
 
-1. **Two modes or one:** sections only above a size limit (recommended), or for every file?
-2. **Read-only first:** ship phase 1 on its own (recommended)?
-3. **Locking:** may other programs be stopped from writing the file in place while it's open in large-file mode, with the shared-write, read-only fallback for live logs?
-4. **Selection beyond the section:** should Ctrl+A select the whole document, with only copy, cut, delete and typing over it supported, or only the section for now?
-5. **NULs:** keep NULs in unchanged blocks (unlike the original), or turn them into spaces everywhere, which would mean re-encoding every block on save?
-6. **Plugins:** extend the API in phase 1, or let Vim work within the section only until phase 3?
-7. **Invalid UTF-8 found late by the scan:** switch to ANSI and reload the section (only possible with no edits yet), or keep UTF-8 and let invalid bytes come out as U+FFFD?
+The user's (2026-12-23, issue 4): viewing only first is fine; and the limit must be low, as a file of 100 MB to 2 GB "should always be fast and not take much mem". The rest were proposed to the user on the issue with these defaults.
+
+1. **Two modes:** sections only above the size limit.
+2. **Read-only first:** phase 1 ships on its own.
+3. **Locking:** none while viewing. Other programs may write, rename over or delete the file, and a change is asked about as for any file. Open again for phase 2.
+4. **Selection beyond the section:** Select All, Copy and any selection cover only the loaded section for now; the status bar says so. Phase 3.
+5. **NULs:** shown as spaces. What saving does with them is still open, for phase 2: keep them in unchanged parts (unlike the original), or spaces everywhere, which means encoding every part again.
+6. **Plugins:** one new `HostApi` field, `first_line`, for `lines.dll`. Vim keys work within the section until phase 3.
+7. **Invalid UTF-8 found late by the scan:** the file switches to ANSI and the section is loaded again.

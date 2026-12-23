@@ -11,7 +11,9 @@
 mod ffi;
 mod columns;
 mod filedlg;
+mod large;
 mod logic;
+mod sections;
 mod settings;
 mod text;
 mod plugins;
@@ -85,6 +87,12 @@ const COPYDATA_OPEN: usize = 0x6E37_0045;
 const SESSIONS_DLL: &str = "sessions.dll";
 /// Retries `WM_OPEN_FORWARDED` while the window is busy.
 const TIMER_FORWARDED: usize = 0x45;
+/// Posted by a large file's scan (large.rs): it has counted more lines, or all.
+const WM_SCANNED: u32 = WM_APP + 3;
+/// Retries `WM_SCANNED` while a plugin callback runs.
+const TIMER_SCANNED: usize = 0x46;
+/// Goes on with a search through a large file.
+const TIMER_SEARCH: usize = 0x47;
 
 const APP_NAME: &str = "n7e_pad";
 
@@ -189,6 +197,15 @@ pub struct App {
     /// While the button is held after a double or triple click: the word or
     /// line it selected (true: a line), which dragging extends by words or lines.
     drag: Option<(usize, usize, bool)>,
+    /// The document is a file too large to load (large.rs): the control holds
+    /// only a section of it, for viewing.
+    large: Option<large::Large>,
+    /// The whole file's scroll bar, over the control's own while `large`; made when first needed.
+    vbar: HWND,
+    /// A search through a large file is under way.
+    search: Option<large::Search>,
+    /// `note` has put something in status-bar part 0, there until the next key or click.
+    noted: bool,
 }
 
 /// A document in the background. A new per-document field of `App` goes here
@@ -201,11 +218,12 @@ struct Doc {
     bars: (bool, bool),
     disk: Option<text::Stamp>,
     undo: undo::History,
+    large: Option<large::Large>,
 }
 
 impl Doc {
     fn empty() -> Doc {
-        Doc { edit: 0, path: Vec::new(), encoding: Encoding::Utf8, eol: EC_ENDOFLINE_CRLF, bars: (true, true), disk: None, undo: undo::History::default() }
+        Doc { edit: 0, path: Vec::new(), encoding: Encoding::Utf8, eol: EC_ENDOFLINE_CRLF, bars: (true, true), disk: None, undo: undo::History::default(), large: None }
     }
 }
 
@@ -240,7 +258,7 @@ fn display_name() -> String {
 fn update_title() {
     let a = app();
     let modified = unsafe { send(a.edit, EM_GETMODIFY, 0, 0) } != 0;
-    let t = wide(&format!("{}{} - {}", if modified { "*" } else { "" }, display_name(), APP_NAME));
+    let t = wide(&format!("{}{}{} - {}", if modified { "*" } else { "" }, display_name(), if a.large.is_some() { " (view only)" } else { "" }, APP_NAME));
     unsafe { SetWindowTextW(a.hwnd, t.as_ptr()) };
     a.title_dirty = modified;
 }
@@ -262,6 +280,18 @@ fn get_sel() -> (usize, usize) {
     let (mut s, mut e) = (0u32, 0u32);
     unsafe { send(app().edit, EM_GETSEL, &mut s as *mut u32 as usize, &mut e as *mut u32 as isize) };
     (s as usize, e as usize)
+}
+
+/// `h`'s selection as (anchor, caret), and its first row in view.
+fn selection_top(h: HWND) -> (usize, usize, usize) {
+    let (mut s, mut e) = (0u32, 0u32);
+    let (at, top) = unsafe {
+        ask(h, EM_GETSEL, &mut s as *mut u32 as usize, &mut e as *mut u32 as isize);
+        (ask(h, EM_GETCARETINDEX, 0, 0) as usize, ask(h, EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize)
+    };
+    // The caret is at one end; the anchor is the other.
+    let (s, e) = (s as usize, e as usize);
+    if at == s { (e, s, top) } else { (s, e, top) }
 }
 
 fn set_sel(s: usize, e: usize) {
@@ -325,6 +355,7 @@ unsafe fn set_tab_stops(e: HWND) {
     let dlu = (logic::TAB_WIDTH * 4) as u32; // 4 dialog units to a character
     send(e, EM_SETTABSTOPS, 1, &dlu as *const u32 as isize);
     InvalidateRect(e, null(), 1); // EM_SETTABSTOPS doesn't redraw
+    if let Some(l) = &mut app().large { l.look_again(); }
 }
 
 fn zoom_percent() -> u32 {
@@ -356,6 +387,7 @@ unsafe fn edit_call(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         // WM_SETTEXT lays the text out afresh, range included.
         if m == WM_SETTEXT { a.hbar_stuck = false; }
         if core::mem::take(&mut a.changed) && a.bars.1 && !a.hbar_stuck && m != WM_SETTEXT { fit_hbar(); }
+        large::follow();
         if scroll_needed() != app().bars { layout(); }
     }
     r
@@ -484,7 +516,8 @@ fn scroll_needed() -> (bool, bool) {
         let mut si = SCROLLINFO { cbSize: core::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_RANGE | SIF_PAGE, ..Default::default() };
         GetScrollInfo(a.edit, bar, &mut si) != 0 && si.nMax - si.nMin >= si.nPage as i32
     };
-    (needed(SB_VERT), !a.s.wrap && needed(SB_HORZ))
+    // A large file's own bar lies over the control's.
+    (a.large.is_some() || needed(SB_VERT), !a.s.wrap && needed(SB_HORZ))
 }
 
 unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -495,6 +528,10 @@ unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -
         let r = CallWindowProcW(a.edit_proc, h, m, w, l);
         if m == WM_SETFONT { set_tab_stops(h); }
         return r;
+    }
+    if a.edit_depth == 0 && matches!(m, WM_KEYDOWN | WM_LBUTTONDOWN) {
+        if core::mem::take(&mut a.noted) { find_status(&format!(" {}", a.plugin_status)); }
+        if m == WM_KEYDOWN && w == VK_ESCAPE { large::stop_search(); }
     }
     // The control sends itself messages (WM_PASTE for Ctrl+V, say), so only
     // messages from outside the control go to plugins.
@@ -508,6 +545,13 @@ unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -
         }
     }
     let a = app();
+    if a.large.is_some() {
+        // Whoever asks, and however deep in the control's own doing (its context menu's Paste).
+        let changes = change_kind(m, w).is_some() || m == WM_CHAR && w == 0x7F
+            || matches!(m, WM_SETTEXT | EM_SETHANDLE) || m == EM_SETMODIFY && w != 0;
+        if changes { view_only(); return 0; }
+        if a.edit_depth == 0 { if let Some(r) = large::message(h, m, w, l) { return r; } }
+    }
     match m {
         // Ctrl+Backspace arrives as WM_CHAR 0x7F; delete the previous word instead of inserting a box.
         WM_CHAR if w == 0x7F => { delete_prev_word(); return 0; }
@@ -596,10 +640,10 @@ unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -
 
 /// Ask the stock edit control directly, skipping plugins and `edit_call`'s
 /// after-message checks. For messages that change no text.
-unsafe fn edit_query(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    let a = app();
-    CallWindowProcW(a.edit_proc, a.edit, m, w, l)
-}
+unsafe fn edit_query(m: u32, w: WPARAM, l: LPARAM) -> LRESULT { ask(app().edit, m, w, l) }
+
+/// The same for any document's control.
+unsafe fn ask(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT { CallWindowProcW(app().edit_proc, h, m, w, l) }
 
 /// What kind of change a message to the control can make, for the history;
 /// None for messages that change no text.
@@ -824,6 +868,7 @@ fn delete_prev_word() {
 /// Tab (`indent`) or Shift+Tab on the selected lines, as one undo step,
 /// keeping the caret at its end of the selection.
 fn shift_lines(indent: bool) {
+    if view_only() { return; }
     let (s, e) = get_sel();
     let caret = unsafe { send(app().edit, EM_GETCARETINDEX, 0, 0) } as usize;
     let (anchor, caret) = if caret == s && s != e { (e, s) } else { (s, e) };
@@ -877,10 +922,13 @@ fn rewrap() -> bool {
     let a = app();
     let old = a.edit;
     let (s, e) = get_sel();
+    // A large file's section is loaded anew: one for the other mode has another size.
+    let place = large::place(a.cur);
     let modified = unsafe { send(old, EM_GETMODIFY, 0, 0) };
     let zoom = zoom_percent();
     let buf = with_text(|t| {
         let mut v = Vec::new();
+        if place.is_some() { return Some(vec![0]); }
         v.try_reserve_exact(t.len() + 1).ok()?;
         v.extend_from_slice(t);
         v.push(0);
@@ -893,7 +941,7 @@ fn rewrap() -> bool {
         // As in the original: if the new control can't take the text (out of
         // memory), keep the old one, or the document would be lost.
         a.undo_busy = true;
-        let took = send(a.edit, WM_SETTEXT, 0, buf.as_ptr() as isize) != 0;
+        let took = place.is_some() || send(a.edit, WM_SETTEXT, 0, buf.as_ptr() as isize) != 0;
         app().undo_busy = false;
         if !took {
             DestroyWindow(a.edit);
@@ -902,11 +950,15 @@ fn rewrap() -> bool {
         }
         drop(buf);
         send(a.edit, EM_SETMODIFY, modified as usize, 0);
+        if let Some(l) = &mut app().large { l.busy = true; } // until `restore` puts a section in it
         if zoom != 100 { send(a.edit, EM_SETZOOM, zoom as usize, 100); }
         DestroyWindow(old);
         layout();
-        set_sel(s, e);
-        SetFocus(a.edit);
+        match place {
+            Some(p) => { send(app().edit, EM_SETREADONLY, 1, 0); large::restore(p); }
+            None => set_sel(s, e),
+        }
+        SetFocus(app().edit);
     }
     update_status(true);
     true
@@ -965,12 +1017,16 @@ fn update_status(force: bool) {
     unsafe {
         let caret = send(a.edit, EM_GETCARETINDEX, 0, 0);
         let line = send(a.edit, EM_FILELINEFROMCHAR, caret as usize, 0);
+        // shortcut: in a line so long that the section starts inside it, columns count from there.
         let col = caret - send(a.edit, EM_FILELINEINDEX, line as usize, 0) + 1;
+        // In a large file, -1 until the lines before the section have been counted.
+        let line = if a.large.is_none() { line } else { large::first_line().map_or(-1, |n| n as isize + line) };
         let zoom = zoom_percent();
         let cur = (line, col, zoom);
         if !force && cur == a.last_status { return; }
         if force || (cur.0, cur.1) != (a.last_status.0, a.last_status.1) {
-            set_part(1, &format!(" Ln {}, Col {}", line + 1, col));
+            if line < 0 { set_part(1, &format!(" Ln \u{2026}, Col {}", col)); }
+            else { set_part(1, &format!(" Ln {}, Col {}", line + 1, col)); }
         }
         if force || zoom != a.last_status.2 { set_part(2, &format!(" {}%", zoom)); }
         if force {
@@ -1004,16 +1060,46 @@ fn layout() {
         let h = (rc.bottom - sb_h).max(0) + if a.bars.1 || a.s.wrap { 0 } else { GetSystemMetricsForDpi(SM_CYHSCROLL, dpi) };
         // Under the status bar, which then covers the horizontal one.
         SetWindowPos(a.edit, HWND_BOTTOM, 0, 0, w, h, SWP_NOACTIVATE);
+        if a.large.is_some() {
+            if a.vbar == 0 {
+                a.vbar = CreateWindowExW(0, wz!("ScrollBar"), null(), WS_CHILD | SBS_VERT, 0, 0, 0, 0, a.hwnd, 0, a.hinst, null_mut());
+            }
+            let cx = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
+            let below = if a.bars.1 { GetSystemMetricsForDpi(SM_CYHSCROLL, dpi) } else { 0 };
+            SetWindowPos(a.vbar, HWND_TOP, rc.right - cx, 0, cx, rc.bottom - sb_h - below, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            large::bar();
+        } else if a.vbar != 0 { ShowWindow(a.vbar, SW_HIDE); }
     }
+}
+
+/// The document can't be changed or saved, being a large file (large.rs):
+/// says so. The one test for it, for whatever would treat the control's text
+/// as the document.
+fn view_only() -> bool {
+    if app().large.is_none() { return false; }
+    note(&format!("View only: a file over {} MB can't be changed or saved", app().s.large_file_mb));
+    true
+}
+
+/// Say something in status-bar part 0 until the next key or click.
+fn note(s: &str) {
+    let a = app();
+    if a.status == 0 || !a.s.status_bar { unsafe { MessageBeep(0) }; return; }
+    find_status(&format!(" {s}"));
+    a.noted = true;
 }
 
 // ---------------------------------------------------------------- files
 
 /// Show `text` (NUL-terminated), loaded from `path` (empty: Untitled), stamped
-/// `disk`. False if the edit control ran out of memory.
-fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>, disk: Option<text::Stamp>) -> bool {
+/// `disk`; with `large`, only a section of it. False if the edit control ran
+/// out of memory.
+fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>, disk: Option<text::Stamp>, large: Option<large::Large>) -> bool {
+    large::stop_search();
     let a = app();
+    let was_large = a.large.take().is_some();
     unsafe {
+        if was_large { send(a.edit, EM_SETREADONLY, 0, 0); }
         send(a.edit, EM_SETENDOFLINE, EC_ENDOFLINE_DETECTFROMCONTENT, 0);
         if send(a.edit, WM_SETTEXT, 0, text.as_ptr() as isize) == 0 { return false; }
         let mut eol = send(a.edit, EM_GETENDOFLINE, 0, 0) as usize;
@@ -1027,7 +1113,13 @@ fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>, disk: Option<text::
         send(a.edit, EM_SCROLLCARET, 0, 0);
     }
     a.encoding = enc;
+    a.large = large;
     set_file(path, disk);
+    if a.large.is_some() || was_large {
+        // Read-only: no IME, and no Paste or Delete in the control's own menu.
+        unsafe { send(a.edit, EM_SETREADONLY, a.large.is_some() as usize, 0) };
+        layout();
+    }
     update_title();
     update_status(true);
     plugins::document_loaded();
@@ -1035,7 +1127,7 @@ fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>, disk: Option<text::
 }
 
 fn new_document() {
-    set_document(&[0], Encoding::Utf8, Vec::new(), None);
+    set_document(&[0], Encoding::Utf8, Vec::new(), None, None);
 }
 
 /// The document is now `path`'s (empty: Untitled), whose file was stamped
@@ -1083,11 +1175,17 @@ fn read_document(path: Vec<u16>, forced: Option<Encoding>) -> Result<(), text::L
     z.push(0);
     // Before reading, so a change made while reading still counts.
     let disk = text::stamp(&z);
-    let bytes = text::read_file(&z)?;
-    let enc = forced.unwrap_or_else(|| text::detect(&bytes));
-    let wide_text = text::decode(&bytes, enc);
-    drop(bytes);
-    if set_document(&wide_text, enc, path, disk) { return Ok(()); }
+    let f = text::File::open(&z)?;
+    let (wide_text, enc, large) = if f.size > large::limit() {
+        let (t, l) = large::open(f, &z, forced)?;
+        (t, l.encoding(), Some(l))
+    } else {
+        let bytes = f.read(0, f.size as usize)?;
+        drop(f);
+        let enc = forced.unwrap_or_else(|| text::detect(&bytes));
+        (text::decode(&bytes, enc), enc, None)
+    };
+    if set_document(&wide_text, enc, path, disk, large) { return Ok(()); }
     // The edit control has dropped the old text. Don't leave the file's
     // name on an empty document: Save would then empty the file.
     drop(wide_text);
@@ -1135,15 +1233,23 @@ fn ask_reload(saving: bool) -> bool {
     if reload {
         let (s, e) = get_sel();
         let top = unsafe { send(app().edit, EM_GETFIRSTVISIBLELINE, 0, 0) };
+        let place = large::place(app().cur);
         if load_file(app().path.clone()) {
             // The same selection and top line as before (the load scrolled to the start).
-            unsafe { send(app().edit, EM_SETSEL, s, e as isize); send(app().edit, EM_LINESCROLL, 0, top); }
+            match (place, app().large.is_some()) {
+                (Some(p), true) => large::restore(p),
+                (None, false) => unsafe { send(app().edit, EM_SETSEL, s, e as isize); send(app().edit, EM_LINESCROLL, 0, top); },
+                // It has grown or shrunk past the size limit: stay at the start.
+                _ => {}
+            }
             return false;
         }
         // An error has been shown. One too big for the edit control leaves an
         // empty Untitled, with nothing to mark.
         if app().path.is_empty() { return false; }
     }
+    // Nothing of a large file is kept, so there is nothing unsaved.
+    if app().large.is_some() { return !reload; }
     // Kept, or the reload failed: this text isn't what's on disk, and nor is
     // any text undo can get back to.
     unsafe { send(app().edit, EM_SETMODIFY, 1, 0) };
@@ -1166,6 +1272,7 @@ fn check_file() {
 }
 
 fn write_to(path: &[u16], mut enc: Encoding) -> bool {
+    if view_only() { return false; }
     let found = find_doc(path);
     // The open file's own, however its case is spelt (`c:` typed, `C:` from the dialog).
     let same = found == Some(app().cur);    // Another document here holds that file: two documents for one file
@@ -1224,6 +1331,7 @@ fn file_filter() -> Vec<u16> {
 }
 
 fn save(force_dialog: bool) -> bool {
+    if view_only() { return false; }
     let a = app();
     if !force_dialog && !a.path.is_empty() {
         let p = a.path.clone();
@@ -1299,15 +1407,21 @@ fn swap_doc(i: usize) {
     swap(&mut a.bars, &mut d.bars);
     swap(&mut a.disk, &mut d.disk);
     swap(&mut a.undo, &mut d.undo);
+    swap(&mut a.large, &mut d.large);
 }
 
 /// Document `i`'s edit control and path.
 fn doc_edit(i: usize) -> HWND { let a = app(); if i == a.cur { a.edit } else { a.docs[i].edit } }
 fn doc_path(i: usize) -> &'static [u16] { let a = app(); if i == a.cur { &a.path } else { &a.docs[i].path } }
+fn doc_large(i: usize) -> Option<&'static large::Large> {
+    let a = app();
+    if i == a.cur { a.large.as_ref() } else { a.docs.get(i)?.large.as_ref() }
+}
 
 /// Put the current document away, hidden, leaving its slot's empty state in `App`.
 fn stash_current() {
     plugins::unlock_text();
+    large::stop_search();
     let a = app();
     a.undo.end_group();
     a.undo.seal(); // typing on coming back is a new step
@@ -1341,6 +1455,7 @@ fn switch_doc(i: usize) {
     watch();
     update_title();
     update_status(true);
+    large::scanned();
     unsafe { SetFocus(app().edit) };
     plugins::document_loaded();
 }
@@ -1460,13 +1575,18 @@ fn open_doc(path: Vec<u16>, text: Option<Vec<u16>>, enc: Option<Encoding>, disk:
             let enc = if disk.is_some() && text::stamp(&z) == disk { enc } else { None };
             read_document(path, enc).is_ok()
         }
-        Some(t) => set_document(&t, enc.unwrap_or(Encoding::Utf8), path, disk),
+        Some(t) => set_document(&t, enc.unwrap_or(Encoding::Utf8), path, disk, None),
     };
     if !ok {
         if fresh && reusable() { close_doc(false); }
         return None;
     }
     let a = app();
+    if a.large.is_some() {
+        // Places in the file, as `place` gave them.
+        large::restore((sel.0 as u64, sel.1 as u64, top as u64));
+        return Some(a.cur);
+    }
     unsafe {
         if modified {
             send(a.edit, EM_SETMODIFY, 1, 0);
@@ -1496,6 +1616,7 @@ fn search(down: bool) -> bool {
     let a = app();
     let p = pattern();
     if p.is_empty() { open_find(false); return false; }
+    if a.large.is_some() { large::search(p, down, search_mode()); return false; }
     let (case, wrap) = (a.s.match_case, a.s.wrap_around);
     let (s, e) = get_sel();
     let found = match search_mode() {
@@ -1508,19 +1629,25 @@ fn search(down: bool) -> bool {
     match found {
         Some((i, j, wrapped)) => {
             set_sel(i, j);
-            find_status(match (wrapped, down) {
-                (false, _) => "",
-                (true, true) => " Found next from the top",
-                (true, false) => " Found next from the bottom",
-            });
+            found_status(wrapped, down);
             true
         }
-        None => {
-            let owner = if a.find_dlg != 0 { a.find_dlg } else { a.hwnd };
-            msgbox(owner, &format!("Cannot find \"{}\"", String::from_utf16_lossy(&p)), MB_OK | MB_ICONINFORMATION);
-            false
-        }
+        None => { not_found(&p); false }
     }
+}
+
+fn found_status(wrapped: bool, down: bool) {
+    find_status(match (wrapped, down) {
+        (false, _) => "",
+        (true, true) => " Found next from the top",
+        (true, false) => " Found next from the bottom",
+    });
+}
+
+fn not_found(p: &[u16]) {
+    let a = app();
+    let owner = if a.find_dlg != 0 { a.find_dlg } else { a.hwnd };
+    msgbox(owner, &format!("Cannot find \"{}\"", String::from_utf16_lossy(p)), MB_OK | MB_ICONINFORMATION);
 }
 
 /// The plugin whose search mode Find and Replace use: one offers it and its
@@ -1662,8 +1789,9 @@ fn on_find_msg() {
     a.s.reverse = !down;
     a.s.match_case = case;
     a.s.wrap_around = f & FR_WRAPAROUND != 0;
-    if f & FR_DIALOGTERM != 0 { a.find_dlg = 0; find_status(""); return; }
+    if f & FR_DIALOGTERM != 0 { a.find_dlg = 0; large::stop_search(); find_status(""); return; }
     if f & FR_FINDNEXT != 0 { search(down); return; }
+    if view_only() { return; }
     let p = pattern();
     let r = logic::until_nul(&a.repl_buf).to_vec();
     if let Some(m) = search_mode().filter(|_| f & (FR_REPLACE | FR_REPLACEALL) != 0) {
@@ -1778,9 +1906,11 @@ unsafe extern "system" fn goto_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> is
             IDOK => {
                 let mut ok = 0;
                 let n = GetDlgItemInt(h, 100, &mut ok, 0);
-                let max = send(app().edit, EM_GETFILELINECOUNT, 0, 0) as u32;
-                if ok == 0 || n == 0 || n > max {
-                    let t = wide("The line number is beyond the total number of lines");
+                // A large file's lines are still being counted for a while (`false`).
+                let (max, all) = large::lines().unwrap_or_else(|| (send(app().edit, EM_GETFILELINECOUNT, 0, 0) as u64, true));
+                if ok == 0 || n == 0 || n as u64 > max {
+                    let t = if ok == 0 || n == 0 || all { wide("The line number is beyond the total number of lines") }
+                            else { wide(&format!("The lines are still being counted, up to line {max} so far. Try again in a moment.")) };
                     MessageBoxW(h, t.as_ptr(), wz!("n7e_pad - Goto Line"), MB_OK);
                     send(GetDlgItem(h, 100), EM_SETSEL, 0, -1);
                     SetFocus(GetDlgItem(h, 100));
@@ -1799,9 +1929,11 @@ unsafe extern "system" fn goto_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> is
 fn goto_line() {
     let a = app();
     let cur = unsafe { send(a.edit, EM_FILELINEFROMCHAR, send(a.edit, EM_GETCARETINDEX, 0, 0) as usize, 0) } + 1;
+    let cur = if a.large.is_some() { cur + large::first_line().unwrap_or(0) as isize } else { cur };
     let t = goto_template();
     let r = unsafe { DialogBoxIndirectParamW(a.hinst, t.as_ptr().cast(), a.hwnd, goto_proc, cur) };
-    if r > 0 {
+    if r > 0 && a.large.is_some() { large::go_to(r as u64 - 1); }
+    else if r > 0 {
         let pos = unsafe { send(a.edit, EM_FILELINEINDEX, (r - 1) as usize, 0) };
         if pos >= 0 { set_sel(pos as usize, pos as usize); }
     }
@@ -1948,7 +2080,10 @@ fn command(id: u16) {
         IDM_FINDNEXT => { search(true); }
         IDM_FINDPREV => { search(false); }
         IDM_GOTO => goto_line(),
-        IDM_SELECTALL => unsafe { send(a.edit, EM_SETSEL, 0, -1); }
+        IDM_SELECTALL => {
+            unsafe { send(a.edit, EM_SETSEL, 0, -1) };
+            if a.large.is_some() { note("Selected the part of the file that is loaded, not all of it"); }
+        }
         IDM_TIMEDATE => insert_time_date(),
         IDM_PREFERENCES => open_preferences(),
         // Offered to the plugins first: Vim keys refuse it in Visual mode (#87).
@@ -2157,6 +2292,14 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             for p in core::mem::take(&mut app().forwarded) { open_from_cmdline(p); }
             0
         }
+        WM_SCANNED => { large::scanned(); 0 }
+        WM_TIMER if w == TIMER_SCANNED => { KillTimer(h, TIMER_SCANNED); large::scanned(); 0 }
+        WM_TIMER if w == TIMER_SEARCH => { large::search_on(); 0 }
+        WM_VSCROLL if l != 0 && l == a.vbar => { large::on_scroll(loword(w) as usize); 0 }
+        // Over the large file's scroll bar. Not one the control passed up itself.
+        WM_MOUSEWHEEL if a.large.is_some() && a.edit_depth == 0 => send(a.edit, m, w, l),
+        // A read-only control asks for a static's grey: show a large file as any other.
+        WM_CTLCOLORSTATIC if l == a.edit => DefWindowProcW(h, WM_CTLCOLOREDIT, w, l),
         WM_TIMER if w == TIMER_FORWARDED => {
             KillTimer(h, TIMER_FORWARDED);
             PostMessageW(h, WM_OPEN_FORWARDED, 0, 0);
@@ -2340,6 +2483,7 @@ fn main() {
             minimized: false, recheck: false, loaded_in_plugin: false, forwarded: Vec::new(),
             undo: undo::History::default(), undo_busy: false, sel_before: None, sel_follows: false,
             docs: vec![Doc::empty()], cur: 0, last_doc: usize::MAX, plugin_menus: Vec::new(), calling: 0, dbl: (0, 0, 0, 0), drag: None,
+            large: None, vbar: 0, search: None, noted: false,
         });
         let a = app();
 

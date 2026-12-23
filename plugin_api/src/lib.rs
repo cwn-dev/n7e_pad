@@ -104,7 +104,7 @@ pub struct HostApi {
     pub ctx: *mut c_void,
 
     // ---- read
-    /// The whole document. Valid only until the plugin changes the text or
+    /// The whole document (or a section: see `first_line`). Valid only until the plugin changes the text or
     /// its callback returns, whichever comes first.
     pub text: extern "C" fn(ctx: *mut c_void) -> Utf16,
     /// The caret position (the moving end of the selection).
@@ -216,6 +216,19 @@ pub struct HostApi {
     /// config file turns it off. A plugin that indents lines itself should
     /// follow it; a Tab typed through `call_edit` already does.
     pub tabs_to_spaces: extern "C" fn(ctx: *mut c_void) -> bool,
+    // ---- large files (added later: check `size`). A file over the
+    // `large_file_mb` preference opens for viewing only, and the edit control
+    // holds only a section of it: `text` is that section, and positions are
+    // in it. The host changes the section between callbacks as the view nears
+    // its end. `replace` and every other change does nothing but tell the
+    // user; `save` returns false; `doc_text` can't be read (a null `ptr`);
+    // `doc_selection_top`, and `open_doc` for such a file, use byte offsets
+    // in the file instead.
+    /// How many lines of the file come before `text`: 0 unless the document
+    /// is a large file, `usize::MAX` while they are still being counted.
+    /// `*lines` (unless null) is set to the lines counted so far in the whole
+    /// file, or 0 if it isn't a large one.
+    pub first_line: extern "C" fn(ctx: *mut c_void, lines: *mut usize) -> usize,
 }
 
 /// A file's last-write time (a `FILETIME` as one number) and size in bytes,

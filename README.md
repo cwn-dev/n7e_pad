@@ -56,6 +56,7 @@ If you clone the repository and build the `main` branch, you get the latest v2 f
 - **Settings in a text file**: preferences live in `.n7e_pad\config` in your user folder, plain `name=value` lines you can edit. **Edit > Preferences** opens it. See [Settings](#settings).
 - **Spaces for Tab**: Tab types spaces up to the next tab stop, and indenting adds 4 spaces, unless the config file says `tabs_to_spaces=false`. See [Settings](#settings).
 - **Files open in the window already open**: a file opened from Explorer or the command line while n7e pad is running opens as a document in that window, which comes to the front, instead of in a new window, with the `sessions.dll` plugin, unless the config file says `open_in_existing_window=false`. See [Settings](#settings).
+- **Large files**: a file over 32 MB, or of any size (over 2 GB too), opens at once and takes little memory, because only the part around what you are looking at is loaded. For now such a file can be viewed, not changed. See [Large files](#large-files).
 - **Double and triple click**: a double click selects just the word, without the space after it, and a triple click the whole line.
 - **Move lines**: Alt+Up and Alt+Down move the current line, or the selected lines, up or down (the `move_lines.dll` plugin). See [Plugins](#plugins).
 - **Regex mode**: a **Regex mode** box in the Find and Replace dialogs searches with regular expressions, and Replace with can use the groups (`$1`) (the `regex.dll` plugin). See [Plugins](#plugins).
@@ -83,6 +84,7 @@ word_wrap=true
 status_bar=true
 tabs_to_spaces=true
 open_in_existing_window=true
+large_file_mb=32
 window_x=182
 window_y=182
 window_width=1207
@@ -92,13 +94,26 @@ window_maximized=false
 
 **Edit > Preferences** opens it in n7e pad, as a document beside the others (if it isn't there yet, it is written first with every setting's current value). You can edit it in any text editor, n7e pad included, even while n7e pad is open: when a window closes it writes only the settings you changed in that window, and keeps every other line, comments too. Delete a line and that setting is back at its default next time (a window may write the line again, with the default value). Names it doesn't know and values it can't read are ignored, and out-of-range values fall back to the defaults. Delete the file to go back to the defaults. A change you make in the file takes effect in windows opened after it.
 
-Two settings have no menu item, so the file is the place to change them.
+Three settings have no menu item, so the file is the place to change them.
 
 `open_in_existing_window`: with `plugins\sessions.dll` beside the exe, and while this is `true`, the default, a file opened from Explorer (double-click, Open with, Edit with n7e pad) or the command line while an n7e pad window is open goes to that window, the one used last if there are several, as a document beside the others; the window comes to the front, restored if it was minimized. A file already open there is shown rather than opened twice. Starting n7e pad without a file still opens a new window, and so does a file when the open window is showing a dialog or doesn't answer within 2 seconds. Set it to `false` for a new window per file, as in the original. Without `sessions.dll`, which lists the window's documents in its Sessions menu, every file opens a new window whatever this says, and the window open doesn't take files either.
 
 `tabs_to_spaces`: while it is `true`, the default, Tab types spaces up to the next tab stop (tab stops are every 4 columns, and a CJK character or an emoji counts as 2) instead of a tab character, and Tab with text selected, like Vim keys' `>`, indents each line with 4 spaces. Set it to `false` for tab characters, as in the original. Either way, tabs already in a file stay tabs, and Shift+Tab removes either kind of indentation.
 
 So in a file indented with tabs, indenting a line puts the 4 spaces in front of its tab. n7e pad shows the line one level deeper. Where tabs are 8 columns wide (the original Notepad, most terminals), the line looks no deeper than before. `git diff` also marks it as a space before a tab, and Python stops with a `TabError`. For such files, set `tabs_to_spaces=false`.
+
+`large_file_mb`: a file larger than this many MB opens as a large file, a part at a time and for viewing only (see [Large files](#large-files)). The default is 32. Raise it, up to 2047, to have bigger files loaded whole, so that they can be changed; opening one then takes about 10 ms and 4 MB of memory per MB of file, and far longer with Word Wrap on.
+
+### Large files
+
+A file over 32 MB (`large_file_mb` in the [settings](#settings)) opens about as fast as an empty window, whatever its size, and n7e pad stays at about 20 MB of memory: it loads only the part of the file around what is in view, about 1 MB (64 KB with Word Wrap on), and the next part as you get near its end. The title bar says `(view only)`.
+
+- Scrolling, the scroll bar, Page Up and Page Down, Ctrl+Home and Ctrl+End, Go To, Find Next and Find Previous (also in Regex mode), Ln/Col and the line numbers of `lines.dll` work across the whole file.
+- The lines are counted in the background after the file opens, at a few hundred MB a second. Until that has got as far as the part in view, the status bar shows `Ln …`, and Go To can't go further than the lines counted.
+- A long search shows how far it has got in the status bar and leaves the window usable. Esc stops it.
+- The file can't be changed or saved, by typing, pasting, Replace, a plugin or anything else; the status bar says so when you try. To change it, raise `large_file_mb` and open it again.
+- Select All, a selection and Copy, and Vim keys' motions and search, reach only the part that is loaded. A selection is cut when what it covers is no longer loaded.
+- Other programs can go on writing to the file. You are asked whether to reload it, as for any other file.
 
 ### Explorer context menu
 
@@ -215,6 +230,7 @@ The plugin gets the keystrokes and mouse clicks sent to the text area, a call wh
 - Preferences are kept in a plain-text file, `.n7e_pad\config` in your user folder (see [Settings](#settings)), not in the registry, and a window that closes writes only the settings changed in it, so one closed later doesn't undo them. The original keeps them in `HKCU\Software\Microsoft\Notepad`, and v1 in `HKCU\Software\n7e_pad`, written whole by the window closed last. Settings saved there by an older n7e pad aren't carried over.
 - The Edit menu has a Preferences item, after Time/Date, which opens the config file in n7e pad (see [Settings](#settings)). The original has none: its preferences are changed only through its menus.
 - The session (with `sessions.dll`): closing n7e pad, or logging off, doesn't ask to save its documents, because their unsaved text is saved in the session file instead, and the next start opens them all again (see [Plugins](#plugins)). If the session file can't be written, it says so and asks about each document as usual. Other windows open at the same time ask as usual. The original has no session: it asks on closing and starts empty.
+- A file over 32 MB opens a part at a time, for viewing only (see [Large files](#large-files)), with `(view only)` in the title bar, and a file over 2 GB opens too. The original loads any file whole, and refuses one it has no memory for. `large_file_mb` in the config file sets the size.
 - Regex mode (with `regex.dll`): the Find and Replace dialogs have a Regex mode box, which the original's don't (see [Plugins](#plugins)). Without the plugin they are the original's.
 
 ---

@@ -32,6 +32,9 @@ pub struct Settings {
     /// (one with this same config file) instead of opening a new window (v2,
     /// issue 45). No menu item: set in the file.
     pub open_in_existing_window: bool,
+    /// A larger file (in MB) opens a section at a time, for viewing only (v2,
+    /// issue 4; `large.rs`). No menu item: set in the file.
+    pub large_file_mb: i32,
     pub x: i32, pub y: i32, pub w: i32, pub h: i32,
     pub maximized: bool,
     /// Find options: search up, wrap around, match case.
@@ -57,7 +60,7 @@ impl Default for Settings {
         for (i, c) in "Consolas".encode_utf16().enumerate() { face[i] = c; }
         Settings {
             face, point10: 110, weight: 400, italic: 0, charset: 1, pitch: 0x31,
-            wrap: false, status_bar: true, tabs_to_spaces: true, open_in_existing_window: true,
+            wrap: false, status_bar: true, tabs_to_spaces: true, open_in_existing_window: true, large_file_mb: 32,
             x: CW_USEDEFAULT, y: CW_USEDEFAULT, w: CW_USEDEFAULT, h: CW_USEDEFAULT, maximized: false,
             reverse: false, wrap_around: false, match_case: false, find_mode: false, find_used: false, in_file: 0,
         }
@@ -66,9 +69,9 @@ impl Default for Settings {
 
 /// Every setting's name, in the order `entries` gives them and a new file
 /// lists them.
-pub const NAMES: [&str; 19] = [
+pub const NAMES: [&str; 20] = [
     "font", "font_size", "font_weight", "font_italic", "font_charset", "font_pitch_and_family",
-    "word_wrap", "status_bar", "tabs_to_spaces", "open_in_existing_window", "window_x", "window_y", "window_width", "window_height", "window_maximized",
+    "word_wrap", "status_bar", "tabs_to_spaces", "open_in_existing_window", "large_file_mb", "window_x", "window_y", "window_width", "window_height", "window_maximized",
     "find_up", "find_wrap_around", "find_match_case", "find_mode",
 ];
 
@@ -99,6 +102,8 @@ impl Settings {
         if !(0..=1000).contains(&self.weight) { self.weight = 400; }
         self.italic = (self.italic != 0) as u8;
         self.face[31] = 0;
+        // Up to what the edit control holds (`text::MAX_FILE_SIZE`).
+        self.large_file_mb = self.large_file_mb.clamp(1, 2047);
         if self.face[0] == 0 { self.face = Settings::default().face; }
         let pos_ok = self.w != CW_USEDEFAULT && self.h != CW_USEDEFAULT
             && (1..=32767).contains(&self.w) && (1..=32767).contains(&self.h)
@@ -127,6 +132,7 @@ impl Settings {
                 "status_bar" => set!(s.status_bar, flag()),
                 "tabs_to_spaces" => set!(s.tabs_to_spaces, flag()),
                 "open_in_existing_window" => set!(s.open_in_existing_window, flag()),
+                "large_file_mb" => set!(s.large_file_mb, int()),
                 "window_x" => set!(s.x, int()),
                 "window_y" => set!(s.y, int()),
                 "window_width" => set!(s.w, int()),
@@ -158,6 +164,7 @@ impl Settings {
             b(self.status_bar),
             b(self.tabs_to_spaces),
             b(self.open_in_existing_window),
+            self.large_file_mb.to_string(),
             self.x.to_string(),
             self.y.to_string(),
             self.w.to_string(),
