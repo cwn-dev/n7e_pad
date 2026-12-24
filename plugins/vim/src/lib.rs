@@ -239,8 +239,8 @@ fn key(k: u16) -> bool {
     !out.pass
 }
 
-/// False if it was an edit that the host refused: a large file can only be
-/// viewed, or there wasn't the memory for it.
+/// False if it was an edit that the host refused: a large file that another
+/// program has open, say, or there wasn't the memory for it.
 fn apply(e: Effect) -> bool {
     let h = st().host;
     let c = h.ctx;

@@ -56,7 +56,7 @@ If you clone the repository and build the `main` branch, you get the latest v2 f
 - **Settings in a text file**: preferences live in `.n7e_pad\config` in your user folder, plain `name=value` lines you can edit. **Edit > Preferences** opens it. See [Settings](#settings).
 - **Spaces for Tab**: Tab types spaces up to the next tab stop, and indenting adds 4 spaces, unless the config file says `tabs_to_spaces=false`. See [Settings](#settings).
 - **Files open in the window already open**: a file opened from Explorer or the command line while n7e pad is running opens as a document in that window, which comes to the front, instead of in a new window, with the `sessions.dll` plugin, unless the config file says `open_in_existing_window=false`. See [Settings](#settings).
-- **Large files**: a file over 32 MB, or of any size (over 2 GB too), opens at once and takes little memory, because only the part around what you are looking at is loaded. For now such a file can be viewed, not changed. See [Large files](#large-files).
+- **Large files**: a file over 32 MB, or of any size (over 2 GB too), opens at once and takes little memory, because only the part around what you are looking at is loaded. You can edit it and save it, and saving writes only from the first change on. With Word Wrap on, long texts open at once too. See [Large files](#large-files).
 - **Double and triple click**: a double click selects just the word, without the space after it, and a triple click the whole line.
 - **Move lines**: Alt+Up and Alt+Down move the current line, or the selected lines, up or down (the `move_lines.dll` plugin). See [Plugins](#plugins).
 - **Regex mode**: a **Regex mode** box in the Find and Replace dialogs searches with regular expressions, and Replace with can use the groups (`$1`) (the `regex.dll` plugin). See [Plugins](#plugins).
@@ -102,18 +102,41 @@ Three settings have no menu item, so the file is the place to change them.
 
 So in a file indented with tabs, indenting a line puts the 4 spaces in front of its tab. n7e pad shows the line one level deeper. Where tabs are 8 columns wide (the original Notepad, most terminals), the line looks no deeper than before. `git diff` also marks it as a space before a tab, and Python stops with a `TabError`. For such files, set `tabs_to_spaces=false`.
 
-`large_file_mb`: a file larger than this many MB opens as a large file, a part at a time and for viewing only (see [Large files](#large-files)). The default is 32. Raise it, up to 2047, to have bigger files loaded whole, so that they can be changed; opening one then takes about 10 ms and 4 MB of memory per MB of file, and far longer with Word Wrap on.
+`large_file_mb`: a file larger than this many MB opens as a large file, a part at a time (see [Large files](#large-files)). The default is 32. Raise it, up to 2047, to have bigger files loaded whole, so that Replace All, Select All and Copy reach all of them; opening one then takes about 10 ms and 4 MB of memory per MB of file.
 
 ### Large files
 
-A file over 32 MB (`large_file_mb` in the [settings](#settings)) opens about as fast as an empty window, whatever its size, and n7e pad stays at about 20 MB of memory: it loads only the part of the file around what is in view, about 1 MB (64 KB with Word Wrap on), and the next part as you get near its end. The title bar says `(view only)`.
+A file over 32 MB (`large_file_mb` in the [settings](#settings)) opens about as fast as an empty window, whatever its size, and n7e pad stays at about 20 MB of memory, plus what you type: it loads only the part of the file around what is in view, about 1 MB (64 KB with Word Wrap on), and the next part as you get near its end.
 
-- Scrolling, the scroll bar, Page Up and Page Down, Ctrl+Home and Ctrl+End, Go To, Vim keys' `G`, `gg`, `500G` and `:500`, Find Next and Find Previous (also in Regex mode), Ln/Col and the line numbers of `lines.dll` work across the whole file.
-- The lines are counted in the background after the file opens, at a few hundred MB a second. Until that has got as far as the part in view, the status bar shows `Ln …`, and Go To can't go further than the lines counted.
+- Scrolling, the scroll bar, Page Up and Page Down, Ctrl+Home and Ctrl+End, Go To, Vim keys' `G`, `gg`, `500G` and `:500`, Find Next and Find Previous (also in Regex mode), Ln/Col and the line numbers of `lines.dll` work across the whole file, with your unsaved changes in it.
+- You can edit it as any other file. Undo and Redo go to where the change was, wherever you are by then. In a line longer than 16,000 characters, of which only a part may be loaded, Tab and Shift+Tab on the line, and Vim keys' commands for whole lines, may be refused.
+- The lines are counted in the background after the file opens, and again after a save from the first change on, at a few hundred MB a second. Until that has got as far as the part in view, the status bar shows `Ln …`, and Go To can't go further than the lines counted.
 - A long search shows how far it has got in the status bar and leaves the window usable. Esc stops it.
-- The file can't be changed or saved, by typing, pasting, Replace, a plugin or anything else; the status bar says so when you try. To change it, raise `large_file_mb` and open it again.
-- Select All, a selection and Copy, and Vim keys' search and other commands, reach only the part that is loaded. A selection is cut when what it covers is no longer loaded.
-- Other programs can go on writing to the file. You are asked whether to reload it, as for any other file. After No, what is loaded next comes from the changed file, so line numbers may be off until you open it again.
+- Replace All isn't possible: raise `large_file_mb` and open the file again. Select All, a selection and Copy, and Vim keys' search and commands, reach only the part that is loaded. Vim keys' `dG`, `:%s` and other commands for lines all over the file do nothing but say so. A selection is cut when what it covers is no longer loaded.
+
+**Other programs and the file.** Only your changes are kept in memory; the rest is read from the file again whenever it is needed. So while there are unsaved changes, n7e pad keeps the file locked: other programs can read it, but not write to it, rename it, replace it or delete it. Saving, undoing everything or closing the document unlocks it. If another program has the file open for writing (a log, say), or has changed it since you opened it, typing does nothing and the status bar says why. A large file without unsaved changes isn't locked, and you are asked whether to reload it when it changes, as for any other file. After No, what is loaded next comes from the changed file, so line numbers may be off until you open it again.
+
+Taking out a USB stick, or a network drive that drops, ends the lock. If the file is as it was when it is back, you can go on. If anything has changed it meanwhile, n7e pad asks whether to reload it, and says that your unsaved changes can't be saved any more if you answer No: what you didn't change was only in the file as it was. They stay on the screen, for you to copy.
+
+**Saving** writes only from the first change on; what is before it isn't touched. What you didn't change is saved byte for byte. The new bytes go to a temporary file first, in `%TEMP%`, and from there over that part of the file. So saving needs free space for everything from the first change to the end of the file (or to the last change, if the file stays the same size): next to nothing for a change near the end, nearly the size of the file for one near the start. Save As, and saving in another encoding, write the whole file. Another encoding also empties the undo history.
+
+If a save can't start (no space, say), the file isn't touched, and your changes stay in the window. If it stops partway, because a network drive has gone for example, the file on the disk is incomplete, but the window still has all of the text, partly from the temporary file. n7e pad says where that is and keeps it until you have saved again, over the file or as another one.
+
+**If the computer stops during a save** (a power cut), look in `%TEMP%` for a file named after yours, such as `big.txt.from-1048576.n7e_pad.tmp`. If it ends in `.part`, your file wasn't touched yet: delete the `.part` file. Otherwise it holds all the new text from the byte in its name on, and your file is right up to there. To join them (make a copy of both first), in PowerShell:
+
+```powershell
+$from = 1048576                                             # the number in its name
+$new = [IO.File]::OpenRead("$env:TEMP\big.txt.from-$from.n7e_pad.tmp")
+$file = [IO.File]::OpenWrite("D:\logs\big.txt")
+$file.Position = $from
+$new.CopyTo($file)
+$file.SetLength($file.Position)                             # not if its name goes on with -to-
+$file.Close(); $new.Close()
+```
+
+A name such as `big.txt.from-1048576-to-2097152.n7e_pad.tmp` means that your file goes on as it was after the second number, so leave out the `SetLength` line. If the save was in another encoding, the number is 0 and the temporary file is the whole file.
+
+**With Word Wrap on**, a text of more than about 256,000 characters is shown a part at a time too, as wrapping takes over a second per MB: a 2 MB file used to take over 2 seconds to open, and now opens at once. Such a file is still loaded into memory whole, unless it is over `large_file_mb`, so it isn't locked and Replace All reaches all of it. Select All and Copy reach the part that is loaded: turn Word Wrap off for the whole text.
 
 ### Explorer context menu
 
@@ -230,7 +253,8 @@ The plugin gets the keystrokes and mouse clicks sent to the text area, a call wh
 - Preferences are kept in a plain-text file, `.n7e_pad\config` in your user folder (see [Settings](#settings)), not in the registry, and a window that closes writes only the settings changed in it, so one closed later doesn't undo them. The original keeps them in `HKCU\Software\Microsoft\Notepad`, and v1 in `HKCU\Software\n7e_pad`, written whole by the window closed last. Settings saved there by an older n7e pad aren't carried over.
 - The Edit menu has a Preferences item, after Time/Date, which opens the config file in n7e pad (see [Settings](#settings)). The original has none: its preferences are changed only through its menus.
 - The session (with `sessions.dll`): closing n7e pad, or logging off, doesn't ask to save its documents, because their unsaved text is saved in the session file instead, and the next start opens them all again (see [Plugins](#plugins)). If the session file can't be written, it says so and asks about each document as usual. Other windows open at the same time ask as usual. The original has no session: it asks on closing and starts empty.
-- A file over 32 MB opens a part at a time, for viewing only (see [Large files](#large-files)), with `(view only)` in the title bar, and a file over 2 GB opens too. The original loads any file whole, and refuses one it has no memory for. `large_file_mb` in the config file sets the size.
+- A file over 32 MB opens a part at a time (see [Large files](#large-files)), and a file over 2 GB opens too. The original loads any file whole, and refuses one it has no memory for. `large_file_mb` in the config file sets the size. In such a file, Select All and Copy reach only the part that is loaded, and Replace All isn't possible. While it has unsaved changes it is locked against changes by other programs, where the original never locks a file. NULs in what you didn't change are kept when it is saved; in other files all of them become spaces, as in the original.
+- With Word Wrap on, a text of more than about 256,000 characters is shown a part at a time, so that it opens at once; Select All and Copy then reach only that part. The original lays all of it out, which takes over a second per MB.
 - Regex mode (with `regex.dll`): the Find and Replace dialogs have a Regex mode box, which the original's don't (see [Plugins](#plugins)). Without the plugin they are the original's.
 
 ---
@@ -297,6 +321,7 @@ The executable ends up in `$env:CARGO_TARGET_DIR\release\n7e_pad.exe`, with the 
 | `plugins/sessions/` | The Sessions menu plugin (`sessions.dll`), with the session and its file format (`session.rs`) |
 | `plugins/testplug/` | A plugin used only by the end-to-end tests |
 | `src/text.rs` | File I/O, encoding detection and conversion |
+| `src/large.rs`, `src/document.rs`, `src/pieces.rs`, `src/sections.rs` | Large files: the part in the window, the lock and saving, the edits, and the pure text logic |
 | `src/filedlg.rs` | Open and Save As dialogs with the Encoding box (COM, loaded on first use) |
 | `src/tests/`, `tests/` | Unit and fuzz tests; end-to-end and monkey tests of the built app |
 | `src/settings.rs` | Saved preferences (`~\.n7e_pad\config`) |

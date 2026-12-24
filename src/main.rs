@@ -10,9 +10,11 @@
 #[macro_use]
 mod ffi;
 mod columns;
+mod document;
 mod filedlg;
 mod large;
 mod logic;
+mod pieces;
 mod sections;
 mod settings;
 mod text;
@@ -135,6 +137,8 @@ pub struct App {
     text_len: usize,
     /// Background documents' buffers a plugin has borrowed (`HostApi::doc_text`).
     doc_locks: Vec<HANDLE>,
+    /// The same for texts a control has only a section of.
+    doc_texts: Vec<Vec<u16>>,
     /// What plugins last put in status-bar part 0.
     plugin_status: String,
     /// The title bar is showing a plugin's prompt (status bar hidden).
@@ -197,8 +201,8 @@ pub struct App {
     /// While the button is held after a double or triple click: the word or
     /// line it selected (true: a line), which dragging extends by words or lines.
     drag: Option<(usize, usize, bool)>,
-    /// The document is a file too large to load (large.rs): the control holds
-    /// only a section of it, for viewing.
+    /// The document is too large for the control (large.rs), which holds only
+    /// a section of it.
     large: Option<large::Large>,
     /// The whole file's scroll bar, over the control's own while `large`; made when first needed.
     vbar: HWND,
@@ -260,12 +264,13 @@ fn display_name() -> String {
 fn update_title() {
     let a = app();
     let modified = unsafe { send(a.edit, EM_GETMODIFY, 0, 0) } != 0;
-    let t = wide(&format!("{}{}{} - {}", if modified { "*" } else { "" }, display_name(), if a.large.is_some() { " (view only)" } else { "" }, APP_NAME));
+    let t = wide(&format!("{}{} - {}", if modified { "*" } else { "" }, display_name(), APP_NAME));
     unsafe { SetWindowTextW(a.hwnd, t.as_ptr()) };
     a.title_dirty = modified;
 }
 
 /// Borrow the edit control's buffer directly (no copy), like the original.
+/// In a large document that is only a section of the text: see `whole_text`.
 fn with_text<R>(f: impl FnOnce(&[u16]) -> R) -> R {
     let a = app();
     unsafe {
@@ -275,6 +280,16 @@ fn with_text<R>(f: impl FnOnce(&[u16]) -> R) -> R {
         let r = if p.is_null() { f(&[]) } else { f(core::slice::from_raw_parts(p, len)) };
         LocalUnlock(h);
         r
+    }
+}
+
+/// `f` with all of the text, also when the control holds only a section of
+/// it. None if it is a file too large for memory, or memory runs out.
+fn whole_text<R>(f: impl FnOnce(&[u16]) -> R) -> Option<R> {
+    match &app().large {
+        None => Some(with_text(f)),
+        Some(l) if l.is_held() => l.doc.text().map(|t| f(&t)),
+        Some(_) => None,
     }
 }
 
@@ -535,6 +550,7 @@ unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -
         if core::mem::take(&mut a.noted) { find_status(&format!(" {}", a.plugin_status)); }
         if m == WM_KEYDOWN && w == VK_ESCAPE { large::stop_search(); }
     }
+    if a.edit_depth == 0 && matches!(m, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR) { large::recentre(); }
     // The control sends itself messages (WM_PASTE for Ctrl+V, say), so only
     // messages from outside the control go to plugins.
     if a.edit_depth == 0 && !a.plugins.is_empty() {
@@ -548,17 +564,23 @@ unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -
     }
     let a = app();
     if a.large.is_some() {
+        if matches!(m, WM_SETTEXT | EM_SETHANDLE) { large::refuse(large::PART); return 0; }
         // Whoever asks, and however deep in the control's own doing (its context menu's Paste).
-        let changes = change_kind(m, w).is_some() || m == WM_CHAR && w == 0x7F
-            || matches!(m, WM_SETTEXT | EM_SETHANDLE) || m == EM_SETMODIFY && w != 0;
-        if changes { view_only(); return 0; }
-        if a.edit_depth == 0 { if let Some(r) = large::message(h, m, w, l) { return r; } }
+        if !a.undo_busy && (change_kind(m, w).is_some() || m == WM_CHAR && w == 0x7F) && !large::may_change() { return 0; }
+        if a.edit_depth == 0 {
+            match if m == WM_CHAR { large::half(w as u16) } else { None } {
+                Some(None) => { large::settle(); return 0; }
+                Some(Some(c)) => return recorded(h, EM_REPLACESEL, 0, c.as_ptr() as LPARAM, undo::Kind::Typing),
+                None => {}
+            }
+            if let Some(r) = large::message(h, m, w, l) { return r; }
+        }
     }
     match m {
         // Ctrl+Backspace arrives as WM_CHAR 0x7F; delete the previous word instead of inserting a box.
-        WM_CHAR if w == 0x7F => { delete_prev_word(); return 0; }
+        WM_CHAR if w == 0x7F => { delete_prev_word(); large::settle(); return 0; }
         // Tab indents the selected lines rather than replacing the selection.
-        WM_CHAR if w == 9 && app_has_selection() => { shift_lines(true); return 0; }
+        WM_CHAR if w == 9 && app_has_selection() => { shift_lines(true); large::settle(); return 0; }
         // With tabs_to_spaces, spaces up to the next tab stop: typing, for undo, as a tab is.
         WM_CHAR if w == 9 && a.s.tabs_to_spaces => {
             let p = get_sel().0;
@@ -678,6 +700,9 @@ unsafe fn recorded(h: HWND, m: u32, w: WPARAM, l: LPARAM, kind: undo::Kind) -> L
     // A message the control sends itself meanwhile (Ctrl+V's WM_PASTE) is
     // part of the outer one.
     if a.undo_busy || h != a.edit { return edit_call(h, m, w, l); }
+    // Until the document has the change too: any message, even one that only
+    // asks for the selection, may otherwise have `follow` move the section.
+    a.undo_busy = true;
     let len0 = GetWindowTextLengthW(h).max(0) as usize;
     let (s, e) = get_sel();
     let (s, e) = (s.min(len0), e.min(len0).max(s.min(len0)));
@@ -696,9 +721,7 @@ unsafe fn recorded(h: HWND, m: u32, w: WPARAM, l: LPARAM, kind: undo::Kind) -> L
         v.extend_from_slice(src);
         Some(v)
     });
-    a.undo_busy = true;
     let r = edit_call(h, m, w, l);
-    app().undo_busy = false;
     let seen = match old {
         Some(old) => with_text(|t| undo::observe(&old, from, wa, wb, len0, t, s, kind == undo::Kind::Backspace && s == e)),
         None => Err(()),
@@ -708,13 +731,19 @@ unsafe fn recorded(h: HWND, m: u32, w: WPARAM, l: LPARAM, kind: undo::Kind) -> L
         Ok(Some(edit)) => {
             let after = get_sel();
             let before = app().sel_before.take().unwrap_or((s, e));
-            app().undo.record(edit, kind, before, after);
-            app().sel_follows = true;
             // The control keeps a copy of what it deleted for its own undo; drop it.
             edit_query(EM_EMPTYUNDOBUFFER, 0, 0);
+            let change = if app().large.is_some() { large::edited(edit, before, after) } else { Some((edit, before, after)) };
+            if let Some((edit, before, after)) = change {
+                app().undo.record(edit, kind, before, after);
+                app().sel_follows = true;
+            }
         }
         Err(()) => forget_undo(),
     }
+    app().undo_busy = false;
+    large::settle();
+    large::follow();
     r
 }
 
@@ -732,6 +761,7 @@ unsafe extern "system" fn menu_shown(_h: isize, _ev: u32, menu_wnd: HWND, _obj: 
 /// The history no longer matches the text, or there is a new document:
 /// start again from the text as it is.
 fn forget_undo() {
+    large::resync();
     let a = app();
     let saved = unsafe { edit_query(EM_GETMODIFY, 0, 0) } == 0;
     a.undo.clear(saved);
@@ -743,7 +773,14 @@ fn undo_redo(redo: bool) -> bool {
     let a = app();
     if a.undo_busy { return false; }
     a.sel_follows = false;
+    if !(if redo { a.undo.can_redo() } else { a.undo.can_undo() }) || !large::may_change() { return false; }
+    let a = app();
     let Some(i) = (if redo { a.undo.redo() } else { a.undo.undo() }) else { return false };
+    if a.large.is_some() {
+        let done = large::undo_redo(redo, i);
+        update_title();
+        return done;
+    }
     let edits = &a.undo.step(i).edits;
     // Undo goes through the edits last to first. Each swaps the text it left
     // (`cut`) for what it replaced (`put`); redo the other way round.
@@ -870,7 +907,6 @@ fn delete_prev_word() {
 /// Tab (`indent`) or Shift+Tab on the selected lines, as one undo step,
 /// keeping the caret at its end of the selection.
 fn shift_lines(indent: bool) {
-    if view_only() { return; }
     let (s, e) = get_sel();
     let caret = unsafe { send(app().edit, EM_GETCARETINDEX, 0, 0) } as usize;
     let (anchor, caret) = if caret == s && s != e { (e, s) } else { (s, e) };
@@ -880,13 +916,15 @@ fn shift_lines(indent: bool) {
     let mut new = Vec::new();
     if new.try_reserve_exact(o.len + 1).is_err() { out_of_memory(); return; }
     with_text(|t| logic::shift_text(t, &o, indent, spaces, &mut new));
+    if o.from == 0 && large::starts_mid_line() { return large::refuse(large::PART); }
+    if !large::may_change() { return; }
     // Undo gives back the user's selection, redo the one Tab leaves.
     app().sel_before = Some((anchor, caret));
     app().sel_follows = false;
     unsafe { send(app().edit, EM_SETSEL, o.from, o.to as isize) };
     replace_sel(new);
     app().sel_before = None;
-    if core::mem::take(&mut app().sel_follows) { app().undo.set_sel_after(o.sel); }
+    if core::mem::take(&mut app().sel_follows) { app().undo.set_sel_after(large::global(o.sel)); }
     set_sel(o.sel.0, o.sel.1);
 }
 
@@ -919,24 +957,42 @@ fn toggle_wrap() {
 /// Word wrap needs different window styles, so the current edit control is
 /// rebuilt for `s.wrap`, with its text, selection, zoom, line-ending mode and
 /// dirty flag carried over. The undo history is n7e pad's own, so it carries
-/// on too. False if memory ran out (the old control stays).
+/// on too. False if memory ran out (the old control stays). A long text goes
+/// into memory of our own with Word Wrap, and the control gets a section of
+/// it; without, it gets all of it again (large.rs).
 fn rewrap() -> bool {
     let a = app();
     let old = a.edit;
-    let (s, e) = get_sel();
-    // A large file's section is loaded anew: one for the other mode has another size.
-    let place = large::place(a.cur);
+    let (mut s, mut e) = get_sel();
+    // A large document's section is loaded anew: one for the other mode has another size.
+    let mut place = large::place(a.cur);
     let modified = unsafe { send(old, EM_GETMODIFY, 0, 0) };
     let zoom = zoom_percent();
-    let buf = with_text(|t| {
-        let mut v = Vec::new();
-        if place.is_some() { return Some(vec![0]); }
-        v.try_reserve_exact(t.len() + 1).ok()?;
-        v.extend_from_slice(t);
-        v.push(0);
-        Some(v)
-    });
-    let Some(buf) = buf else { out_of_memory(); return false };
+    let whole = !a.s.wrap && a.large.as_ref().is_some_and(|l| l.is_held());
+    if let Some((anchor, caret, _)) = place.filter(|_| whole) {
+        (s, e) = (anchor.min(caret) as usize / 2, anchor.max(caret) as usize / 2);
+        place = None;
+    }
+    // +1 for the NUL.
+    let buf = if place.is_some() { Some(vec![0]) } else {
+        whole_text(|t| {
+            let mut v = Vec::new();
+            v.try_reserve_exact(t.len() + 1).ok()?;
+            v.extend_from_slice(t);
+            v.push(0);
+            Some(v)
+        }).flatten()
+    };
+    let Some(mut buf) = buf else { out_of_memory(); return false };
+    if place.is_none() && large::is_too_long(buf.len()) {
+        let (anchor, caret, row) = selection_top(old);
+        let top = unsafe { ask(old, EM_LINEINDEX, row, 0) }.max(0);
+        place = Some((anchor as u64 * 2, caret as u64 * 2, top as u64 * 2));
+        buf.pop();
+        a.large = Some(large::Large::held(core::mem::replace(&mut buf, vec![0])));
+    }
+    // Put away while the control gets all of its text.
+    let was = if place.is_none() { a.large.take() } else { None };
     a.edit = create_edit();
     unsafe {
         send(a.edit, EM_SETENDOFLINE, a.eol, 0);
@@ -948,18 +1004,17 @@ fn rewrap() -> bool {
         if !took {
             DestroyWindow(a.edit);
             a.edit = old;
+            a.large = was;
             return false;
         }
+        drop(was);
         drop(buf);
         send(a.edit, EM_SETMODIFY, modified as usize, 0);
         if let Some(l) = &mut app().large { l.busy = true; } // until `restore` puts a section in it
         if zoom != 100 { send(a.edit, EM_SETZOOM, zoom as usize, 100); }
         DestroyWindow(old);
         layout();
-        match place {
-            Some(p) => { send(app().edit, EM_SETREADONLY, 1, 0); large::restore(p); }
-            None => set_sel(s, e),
-        }
+        match place { Some(p) => large::restore(p), None => set_sel(s, e) }
         SetFocus(app().edit);
     }
     update_status(true);
@@ -1074,15 +1129,6 @@ fn layout() {
     }
 }
 
-/// The document can't be changed or saved, being a large file (large.rs):
-/// says so. The one test for it, for whatever would treat the control's text
-/// as the document.
-fn view_only() -> bool {
-    if app().large.is_none() { return false; }
-    note(&format!("View only: a file over {} MB can't be changed or saved", app().s.large_file_mb));
-    true
-}
-
 /// Say something in status-bar part 0 until the next key or click. During a
 /// plugin's callback it waits for the end: the plugin may set its own status.
 fn note(s: &str) {
@@ -1096,14 +1142,18 @@ fn note(s: &str) {
 // ---------------------------------------------------------------- files
 
 /// Show `text` (NUL-terminated), loaded from `path` (empty: Untitled), stamped
-/// `disk`; with `large`, only a section of it. False if the edit control ran
-/// out of memory.
-fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>, disk: Option<text::Stamp>, large: Option<large::Large>) -> bool {
+/// `disk`, or instead of it the start of `large`. False if the edit control
+/// ran out of memory.
+fn set_document(mut text: Vec<u16>, enc: Encoding, path: Vec<u16>, disk: Option<text::Stamp>, mut large: Option<large::Large>) -> bool {
     large::stop_search();
+    if large.is_none() && large::is_too_long(text.len()) {
+        text.pop();
+        large = Some(large::Large::held(core::mem::take(&mut text)));
+    }
+    if let Some(l) = &large { text = l.text(); }
     let a = app();
     let was_large = a.large.take().is_some();
     unsafe {
-        if was_large { send(a.edit, EM_SETREADONLY, 0, 0); }
         send(a.edit, EM_SETENDOFLINE, EC_ENDOFLINE_DETECTFROMCONTENT, 0);
         if send(a.edit, WM_SETTEXT, 0, text.as_ptr() as isize) == 0 { return false; }
         let mut eol = send(a.edit, EM_GETENDOFLINE, 0, 0) as usize;
@@ -1119,11 +1169,7 @@ fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>, disk: Option<text::
     a.encoding = enc;
     a.large = large;
     set_file(path, disk);
-    if a.large.is_some() || was_large {
-        // Read-only: no IME, and no Paste or Delete in the control's own menu.
-        unsafe { send(a.edit, EM_SETREADONLY, a.large.is_some() as usize, 0) };
-        layout();
-    }
+    if a.large.is_some() || was_large { layout(); }
     update_title();
     update_status(true);
     plugins::document_loaded();
@@ -1131,7 +1177,7 @@ fn set_document(text: &[u16], enc: Encoding, path: Vec<u16>, disk: Option<text::
 }
 
 fn new_document() {
-    set_document(&[0], Encoding::Utf8, Vec::new(), None, None);
+    set_document(vec![0], Encoding::Utf8, Vec::new(), None, None);
 }
 
 /// The document is now `path`'s (empty: Untitled), whose file was stamped
@@ -1167,7 +1213,7 @@ fn load_file_as(path: Vec<u16>, forced: Option<Encoding>) -> bool {
         text::LoadError::NotFound => fmt_name("Cannot find the %% file.", &name),
         text::LoadError::AccessDenied => fmt_name("%%\nYou do not have permission to open this file.  See the owner of the file or an administrator to obtain permission.", &name),
         text::LoadError::TooLarge => fmt_name("The %% file is too large for n7e_pad.\n\nUse another editor to edit the file.", &name),
-        text::LoadError::Other => fmt_name("Cannot open the %% file.", &name),
+        text::LoadError::InUse | text::LoadError::Other => fmt_name("Cannot open the %% file.", &name),
     };
     msgbox(app().hwnd, &msg, MB_OK | MB_ICONERROR);
     false
@@ -1181,26 +1227,30 @@ fn read_document(path: Vec<u16>, forced: Option<Encoding>) -> Result<(), text::L
     let disk = text::stamp(&z);
     let f = text::File::open(&z)?;
     let (wide_text, enc, large) = if f.size > large::limit() {
-        let (t, l) = large::open(f, &z, forced)?;
-        (t, l.encoding(), Some(l))
+        let l = large::open(f, &z, forced, disk)?;
+        (Vec::new(), l.encoding(), Some(l))
     } else {
         let bytes = f.read(0, f.size as usize)?;
         drop(f);
         let enc = forced.unwrap_or_else(|| text::detect(&bytes));
         (text::decode(&bytes, enc), enc, None)
     };
-    if set_document(&wide_text, enc, path, disk, large) { return Ok(()); }
+    if set_document(wide_text, enc, path, disk, large) { return Ok(()); }
     // The edit control has dropped the old text. Don't leave the file's
     // name on an empty document: Save would then empty the file.
-    drop(wide_text);
     new_document();
     Err(text::LoadError::TooLarge)
+}
+
+/// Document `i` has unsaved changes, which the user hasn't said to drop.
+fn unsaved(i: usize) -> bool {
+    unsafe { send(doc_edit(i), EM_GETMODIFY, 0, 0) != 0 && !doc_large(i).is_some_and(|l| l.discard) }
 }
 
 /// Ask to save unsaved changes. Returns false if the user cancelled.
 fn check_save() -> bool {
     let a = app();
-    if unsafe { send(a.edit, EM_GETMODIFY, 0, 0) } == 0 { return true; }
+    if !unsaved(a.cur) { return true; }
     let msg = if a.path.is_empty() {
         "Do you want to save changes to Untitled?".to_string()
     } else {
@@ -1227,11 +1277,19 @@ fn ask_reload(saving: bool) -> bool {
     // A file that can't be read now (deleted, or mid-save by another editor) hasn't changed yet.
     if now.is_none() || now == a.disk { return true; }
     a.disk = now;
+    // Locked still, so only its time can have been set.
+    if a.large.as_mut().is_some_and(|l| l.doc.restamp(now)) { return true; }
     let modified = unsafe { send(a.edit, EM_GETMODIFY, 0, 0) } != 0;
-    let msg = format!("{}\n\nThis file has been changed by another program.\nDo you want to reload it{}?{}",
+    let on_disk = a.large.as_ref().is_some_and(|l| !l.is_held());
+    // A save of ours stopped partway, and the file has been out of reach since.
+    let cut_off = on_disk && a.large.as_ref().is_some_and(|l| l.doc.stamp().is_none());
+    let msg = format!("{}\n\n{}\nDo you want to reload it{}?{}",
                       String::from_utf16_lossy(&a.path),
+                      if cut_off { "The last save of this file stopped partway, and another program may have changed it since." } else { "This file has been changed by another program." },
                       if modified { " and lose your changes" } else { "" },
-                      if saving { "\n\nNo saves your version over it." } else { "" });
+                      if cut_off { "\n\nNo keeps your text, to be saved again. Choose that only if nothing else has changed the file: the start of the text is still read from it." }
+                      else if on_disk && modified { "\n\nIf you choose No, your changes stay on the screen but can't be saved any more, not even as another file: the rest of the text was only in the file as it was." }
+                      else if saving && !on_disk { "\n\nNo saves your version over it." } else { "" });
     let default_no = if modified { MB_DEFBUTTON2 } else { 0 };
     let reload = msgbox(a.hwnd, &msg, MB_YESNO | MB_ICONWARNING | default_no) == IDYES;
     if reload {
@@ -1252,8 +1310,12 @@ fn ask_reload(saving: bool) -> bool {
         // empty Untitled, with nothing to mark.
         if app().path.is_empty() { return false; }
     }
-    // Nothing of a large file is kept, so there is nothing unsaved.
-    if app().large.is_some() { return !reload; }
+    // The rest of a file that isn't in memory is gone, so it can't be kept:
+    // it takes no edits, and none can be saved, until it is loaded again.
+    if let Some(l) = app().large.as_mut().filter(|l| !l.is_held()) {
+        if cut_off && !reload { l.doc.accept(now); }
+        return !reload;
+    }
     // Kept, or the reload failed: this text isn't what's on disk, and nor is
     // any text undo can get back to.
     unsafe { send(app().edit, EM_SETMODIFY, 1, 0) };
@@ -1275,11 +1337,65 @@ fn check_file() {
     ask_reload(false);
 }
 
+/// Saving as ANSI would lose characters: the encoding to save in, or None not to.
+fn ask_lossy() -> Option<Encoding> {
+    match msgbox(app().hwnd, "This file contains characters that can't be saved in the ANSI encoding and would be lost.\n\nSave as UTF-8 instead?\n\nYes = save as UTF-8\nNo = save as ANSI anyway\nCancel = don't save",
+                 MB_YESNOCANCEL | MB_ICONWARNING) {
+        IDYES => Some(Encoding::Utf8),
+        IDNO => Some(Encoding::Ansi),
+        _ => None,
+    }
+}
+
+/// `write_to` for a file that isn't in memory (large.rs). `same`: `path` is its own.
+fn write_on_disk(path: &[u16], same: bool, enc: Encoding) -> bool {
+    use document::Failed;
+    let name = String::from_utf16_lossy(path);
+    let say = |why: &str| {
+        let kept = if unsaved(app().cur) { "\n\nYour changes are still here, unsaved." } else { "" };
+        msgbox(app().hwnd, &fmt_name(&format!("Cannot save the %% file: {why}.{kept}"), &name), MB_OK | MB_ICONERROR);
+        false
+    };
+    let Some(mut enc) = large::confirm(enc) else { return say("the file can't be read, or there isn't enough memory") };
+    let mut loses = match app().large.as_ref().map(|l| l.doc.loses(enc)) { Some(Ok(l)) => l, Some(Err(e)) => return say(&e.to_string()), None => return false };
+    if loses {
+        let Some(e) = ask_lossy() else { return false };
+        (enc, loses) = (e, e == Encoding::Ansi);
+    }
+    let saved = large::save((!same).then_some(path), enc, loses);
+    let a = app();
+    let disk = a.large.as_ref().and_then(|l| l.doc.stamp());
+    match saved {
+        Ok(()) => {
+            set_file(path.to_vec(), disk);
+            let a = app();
+            a.encoding = enc;
+            unsafe { send(a.edit, EM_SETMODIFY, 0, 0) };
+            a.undo.mark_saved();
+            update_title();
+            update_status(true);
+            true
+        }
+        Err(Failed::Untouched(why)) => { if same { a.disk = disk; } say(&why) }
+        Err(Failed::Partway { why, temp, from }) => {
+            // Our own doing, not another program's, and no longer the text undo would call saved.
+            a.disk = disk;
+            a.undo.forget_saved();
+            unsafe { send(a.edit, EM_SETMODIFY, 1, 0) };
+            update_title();
+            update_status(true);
+            msgbox(a.hwnd, &fmt_name(&format!("Saving the %% file stopped partway: {why}.\n\nThe file is incomplete now, but all of your text is still here. Save it again, or save it as another file.\n\n\
+                Until then, don't delete this file. It has the text from byte {from} on:\n{}", temp.display()), &name), MB_OK | MB_ICONERROR);
+            false
+        }
+    }
+}
+
 fn write_to(path: &[u16], mut enc: Encoding) -> bool {
-    if view_only() { return false; }
     let found = find_doc(path);
     // The open file's own, however its case is spelt (`c:` typed, `C:` from the dialog).
-    let same = found == Some(app().cur);    // Another document here holds that file: two documents for one file
+    let same = found == Some(app().cur);
+    // Another document here holds that file: two documents for one file
     // would overwrite each other (and a session would keep only one).
     if found.is_some() && !same {
         msgbox(app().hwnd, &fmt_name("%% is open in another document in this window.\n\nClose it first, or choose another name.",
@@ -1288,20 +1404,20 @@ fn write_to(path: &[u16], mut enc: Encoding) -> bool {
     }
     // Over a change another program made: ask first, as Yes reloads instead.
     if same && !ask_reload(true) { return false; }
+    if app().large.as_ref().is_some_and(|l| !l.is_held()) { return write_on_disk(path, same, enc); }
     let a = app();
     let encode_failed = || { out_of_memory(); false };
-    let Some((mut data, lost)) = with_text(|t| text::encode(t, enc)) else { return encode_failed() };
+    let encode = |enc| whole_text(|t| text::encode(t, enc)).flatten();
+    let Some((mut data, lost)) = encode(enc) else { return encode_failed() };
     if lost {
-        let r = msgbox(a.hwnd, "This file contains characters that can't be saved in the ANSI encoding and would be lost.\n\nSave as UTF-8 instead?\n\nYes = save as UTF-8\nNo = save as ANSI anyway\nCancel = don't save",
-                       MB_YESNOCANCEL | MB_ICONWARNING);
-        match r {
-            IDYES => {
+        match ask_lossy() {
+            Some(Encoding::Utf8) => {
                 enc = Encoding::Utf8;
-                let Some((d, _)) = with_text(|t| text::encode(t, enc)) else { return encode_failed() };
+                let Some((d, _)) = encode(enc) else { return encode_failed() };
                 data = d;
             }
-            IDNO => {}
-            _ => return false,
+            Some(_) => {}
+            None => return false,
         }
     }
     let mut z = path.to_vec();
@@ -1335,7 +1451,6 @@ fn file_filter() -> Vec<u16> {
 }
 
 fn save(force_dialog: bool) -> bool {
-    if view_only() { return false; }
     let a = app();
     if !force_dialog && !a.path.is_empty() {
         let p = a.path.clone();
@@ -1547,12 +1662,36 @@ fn last_doc() {
 fn check_save_all() -> bool {
     if !check_save() { return false; }
     for i in 0..app().docs.len() {
-        if i != app().cur && unsafe { send(doc_edit(i), EM_GETMODIFY, 0, 0) } != 0 {
+        if i != app().cur && unsaved(i) {
             switch_doc(i);
             if !check_save() { return false; }
         }
     }
     true
+}
+
+/// The window may close: sessions.dll has kept the unsaved changes, or the
+/// user has been asked. It can't keep those to a file that isn't in memory:
+/// the user is asked about them first, and on No it keeps the file as it was.
+fn may_close() -> bool {
+    let mut ok = true;
+    for i in 0..app().docs.len() {
+        if !unsaved(i) || doc_large(i).is_none_or(|l| l.is_held()) { continue; }
+        switch_doc(i);
+        ok = check_save();
+        if !ok { break; }
+        discard(i, true);
+    }
+    let ok = ok && (plugins::closing() || check_save_all());
+    if !ok { for i in 0..app().docs.len() { discard(i, false); } }
+    ok
+}
+
+/// The edits to document `i`, if to a file that isn't in memory, needn't be asked about.
+fn discard(i: usize, yes: bool) {
+    let a = app();
+    let l = if i == a.cur { &mut a.large } else { &mut a.docs[i].large };
+    if let Some(l) = l.as_mut().filter(|l| !l.is_held()) { l.discard = yes; }
 }
 
 /// `HostApi::open_doc`: a document beside the others, made current. `text`
@@ -1579,24 +1718,25 @@ fn open_doc(path: Vec<u16>, text: Option<Vec<u16>>, enc: Option<Encoding>, disk:
             let enc = if disk.is_some() && text::stamp(&z) == disk { enc } else { None };
             read_document(path, enc).is_ok()
         }
-        Some(t) => set_document(&t, enc.unwrap_or(Encoding::Utf8), path, disk, None),
+        Some(t) => set_document(t, enc.unwrap_or(Encoding::Utf8), path, disk, None),
     };
     if !ok {
         if fresh && reusable() { close_doc(false); }
         return None;
     }
     let a = app();
-    if a.large.is_some() {
-        // Places in the file, as `place` gave them.
-        large::restore((sel.0 as u64, sel.1 as u64, top as u64));
-        return Some(a.cur);
-    }
     unsafe {
         if modified {
             send(a.edit, EM_SETMODIFY, 1, 0);
             // No step of the history holds the saved text.
             a.undo.clear(false);
             update_title();
+        }
+        if let Some(l) = &a.large {
+            // Places in the file, as `h_doc_selection_top` gave them.
+            let by = if l.is_held() { 2 } else { 1 };
+            large::restore((sel.0 as u64 * by, sel.1 as u64 * by, top as u64 * by));
+            return Some(a.cur);
         }
         let n = GetWindowTextLengthW(a.edit).max(0) as usize;
         // The caret goes to the second end, as stored.
@@ -1795,7 +1935,10 @@ fn on_find_msg() {
     a.s.wrap_around = f & FR_WRAPAROUND != 0;
     if f & FR_DIALOGTERM != 0 { a.find_dlg = 0; large::stop_search(); find_status(""); return; }
     if f & FR_FINDNEXT != 0 { search(down); return; }
-    if view_only() { return; }
+    if f & FR_REPLACEALL != 0 && a.large.as_ref().is_some_and(|l| !l.is_held()) {
+        msgbox(a.find_dlg, &format!("Replace All isn't possible in a file over {} MB, of which only a part is loaded.", a.s.large_file_mb), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
     let p = pattern();
     let r = logic::until_nul(&a.repl_buf).to_vec();
     if let Some(m) = search_mode().filter(|_| f & (FR_REPLACE | FR_REPLACEALL) != 0) {
@@ -1804,21 +1947,30 @@ fn on_find_msg() {
     if f & FR_REPLACE != 0 {
         let (s, e) = get_sel();
         let selected_matches = e - s == p.len() && with_text(|t| logic::matches_at(t, s, &p, fold(case)));
-        if selected_matches { replace_sel(r); }
+        if selected_matches {
+            if !large::may_change() { return; }
+            replace_sel(r);
+        }
         search(true);
     } else if f & FR_REPLACEALL != 0 {
         if p.is_empty() { return; }
-        let out = with_text(|t| logic::replace_all(t, &p, &r, fold(case)));
+        let Some(out) = whole_text(|t| logic::replace_all(t, &p, &r, fold(case))) else { return out_of_memory() };
         match out {
-            Some((o, _)) => unsafe {
-                // One EM_REPLACESEL keeps Replace All as a single undo step and avoids O(n^2) edits.
-                send(a.edit, EM_SETSEL, 0, -1);
-                replace_sel(o);
-                set_sel(0, 0);
-            },
+            Some((o, _)) => replace_whole(o),
             None => { msgbox(a.find_dlg, &format!("Cannot find \"{}\"", String::from_utf16_lossy(&p)), MB_OK | MB_ICONINFORMATION); }
         }
     }
+}
+
+/// Replace All's new text: one change, so a single undo step, and no O(n^2) edits.
+fn replace_whole(new: Vec<u16>) {
+    if app().large.is_some() {
+        match app().large.as_ref().and_then(|l| l.doc.text()) { Some(old) => large::replace_all(&old, &new), None => out_of_memory() }
+        return;
+    }
+    unsafe { send(app().edit, EM_SETSEL, 0, -1) };
+    replace_sel(new);
+    set_sel(0, 0);
 }
 
 /// Replace (`all` false) or Replace All in plugin `m`'s search mode, as the
@@ -1831,7 +1983,10 @@ fn mode_replace(m: usize, p: &[u16], r: &[u16], all: bool, case: bool) {
     if !all {
         let (s, e) = get_sel();
         match with_text(|t| plugins::find(m, t, p, r, s, flags)) {
-            Found::At(i, j, new) if (i, j) == (s, e) => replace_sel(new),
+            Found::At(i, j, new) if (i, j) == (s, e) => {
+                if !large::may_change() { return; }
+                replace_sel(new);
+            }
             Found::Bad(why) => return bad_pattern(&why),
             _ => {}
         }
@@ -1840,22 +1995,18 @@ fn mode_replace(m: usize, p: &[u16], r: &[u16], all: bool, case: bool) {
     }
     if p.is_empty() { return; }
     let mut bad = None;
-    let out = with_text(|t| logic::replace_matches(t, |from, not_empty| {
+    let out = whole_text(|t| logic::replace_matches(t, |from, not_empty| {
         match plugins::find(m, t, p, r, from, flags | if not_empty { FIND_NOT_EMPTY } else { 0 }) {
             Found::At(i, j, new) => Some((i, j, new)),
             Found::Bad(why) => { bad = Some(why); None }
             Found::No => None,
         }
     }));
-    let a = app();
     match (out, bad) {
         (_, Some(why)) => bad_pattern(&why),
-        (Some((o, _)), None) => unsafe {
-            send(a.edit, EM_SETSEL, 0, -1);
-            replace_sel(o);
-            set_sel(0, 0);
-        },
-        (None, None) => { msgbox(a.find_dlg, &format!("Cannot find \"{}\"", String::from_utf16_lossy(p)), MB_OK | MB_ICONINFORMATION); }
+        (None, _) => out_of_memory(),
+        (Some(Some((o, _))), None) => replace_whole(o),
+        (Some(None), None) => { msgbox(app().find_dlg, &format!("Cannot find \"{}\"", String::from_utf16_lossy(p)), MB_OK | MB_ICONINFORMATION); }
     }
 }
 
@@ -2086,7 +2237,7 @@ fn command(id: u16) {
         IDM_GOTO => goto_line(),
         IDM_SELECTALL => {
             unsafe { send(a.edit, EM_SETSEL, 0, -1) };
-            if a.large.is_some() { note("Selected the part of the file that is loaded, not all of it"); }
+            if a.large.as_ref().is_some_and(|l| !l.is_all_loaded()) { note("Selected the part of the file that is loaded, not all of it"); }
         }
         IDM_TIMEDATE => insert_time_date(),
         IDM_PREFERENCES => open_preferences(),
@@ -2302,8 +2453,6 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
         WM_VSCROLL if l != 0 && l == a.vbar => { large::on_scroll(loword(w) as usize); 0 }
         // Over the large file's scroll bar. Not one the control passed up itself.
         WM_MOUSEWHEEL if a.large.is_some() && a.edit_depth == 0 => send(a.edit, m, w, l),
-        // A read-only control asks for a static's grey: show a large file as any other.
-        WM_CTLCOLORSTATIC if l == a.edit => DefWindowProcW(h, WM_CTLCOLOREDIT, w, l),
         WM_TIMER if w == TIMER_FORWARDED => {
             KillTimer(h, TIMER_FORWARDED);
             PostMessageW(h, WM_OPEN_FORWARDED, 0, 0);
@@ -2317,11 +2466,17 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRES
             0
         }
         // A plugin that has kept every unsaved change (in a session) spares the questions.
-        WM_QUERYENDSESSION => (plugins::closing() || check_save_all()) as isize,
+        WM_QUERYENDSESSION => may_close() as isize,
         // Logoff or shutdown ends the process without a WM_CLOSE.
-        WM_ENDSESSION => { if w != 0 { save_settings(); plugins::shutdown(); } 0 }
+        WM_ENDSESSION => {
+            // What a session can't keep, unanswered or not, mustn't cost it the other
+            // documents' text. Called off: ask again next time.
+            for i in 0..a.docs.len() { discard(i, w != 0); }
+            if w != 0 { save_settings(); plugins::shutdown(); }
+            0
+        }
         WM_CLOSE => {
-            if plugins::closing() || check_save_all() {
+            if may_close() {
                 save_settings();
                 DestroyWindow(h);
             }
@@ -2482,7 +2637,7 @@ fn main() {
             s: prefs.clone(), s_saved: prefs, path: Vec::new(), encoding: Encoding::Utf8, eol: EC_ENDOFLINE_CRLF,
             title_dirty: false, last_status: (-1, -1, 0), edit_proc: 0, caret_hook: 0,
             edit_depth: 0, plugins: Vec::new(), plugin_files: Vec::new(), in_plugin: false,
-            text_lock: 0, text_ptr: null(), text_len: 0, doc_locks: Vec::new(), plugin_status: String::new(), status_title: false,
+            text_lock: 0, text_ptr: null(), text_len: 0, doc_locks: Vec::new(), doc_texts: Vec::new(), plugin_status: String::new(), status_title: false,
             caret: CARET_BAR, caret_bmp: 0, bars: (true, true), changed: false, wide_line: (0, 0), hbar_stuck: false, disk: None, watcher: None, active: false,
             minimized: false, recheck: false, loaded_in_plugin: false, forwarded: Vec::new(),
             undo: undo::History::default(), undo_busy: false, sel_before: None, sel_follows: false,

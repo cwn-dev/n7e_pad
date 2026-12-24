@@ -173,6 +173,7 @@ extern "system" {
     pub fn GetShortPathNameW(long: *const u16, short: *mut u16, n: u32) -> u32; // unit tests only
     pub fn CreateDirectoryW(name: *const u16, sa: *mut c_void) -> BOOL;
     pub fn GetFileSizeEx(h: HANDLE, size: *mut i64) -> BOOL;
+    pub fn GetFileTime(h: HANDLE, created: *mut [u32; 2], accessed: *mut [u32; 2], written: *mut [u32; 2]) -> BOOL;
     pub fn CloseHandle(h: HANDLE) -> BOOL;
     pub fn GetLastError() -> u32;
     pub fn MultiByteToWideChar(cp: u32, flags: u32, src: *const u8, n: i32, dst: *mut u16, cap: i32) -> i32;
@@ -284,6 +285,8 @@ extern "system" {
     pub fn ShowCaret(h: HWND) -> BOOL;
     pub fn SetCaretPos(x: i32, y: i32) -> BOOL;
     pub fn InvalidateRect(h: HWND, r: *const RECT, erase: BOOL) -> BOOL;
+    pub fn UpdateWindow(h: HWND) -> BOOL;
+    pub fn DisableProcessWindowsGhosting();
     pub fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, ini: u32) -> BOOL;
     pub fn GetWindow(h: HWND, cmd: u32) -> HWND;
     pub fn MapWindowPoints(from: HWND, to: HWND, pts: *mut POINT, n: u32) -> i32;

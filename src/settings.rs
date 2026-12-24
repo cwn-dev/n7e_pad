@@ -32,8 +32,8 @@ pub struct Settings {
     /// (one with this same config file) instead of opening a new window (v2,
     /// issue 45). No menu item: set in the file.
     pub open_in_existing_window: bool,
-    /// A larger file (in MB) opens a section at a time, for viewing only (v2,
-    /// issue 4; `large.rs`). No menu item: set in the file.
+    /// A larger file (in MB) opens a section at a time (v2, issue 4;
+    /// `large.rs`). No menu item: set in the file.
     pub large_file_mb: i32,
     pub x: i32, pub y: i32, pub w: i32, pub h: i32,
     pub maximized: bool,

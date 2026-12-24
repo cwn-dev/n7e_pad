@@ -290,6 +290,7 @@ pub fn unlock_text() {
         a.text_lock = 0;
     }
     for h in a.doc_locks.drain(..) { unsafe { LocalUnlock(h) }; }
+    a.doc_texts.clear();
 }
 
 extern "C" fn h_text(_: *mut c_void) -> Utf16 {
@@ -344,7 +345,7 @@ extern "C" fn h_visible_lines(_: *mut c_void) -> usize {
 }
 
 extern "C" fn h_replace(_: *mut c_void, s: usize, e: usize, t: Utf16) {
-    if view_only() { return; }
+    if large::reaches_out(s, e) { return note(large::PART); }
     // Copy first, as the new text may point into the buffer being replaced,
     // with room for replace_sel's NUL, and without aborting if memory is short.
     let src = unsafe { t.as_slice() };
@@ -352,6 +353,7 @@ extern "C" fn h_replace(_: *mut c_void, s: usize, e: usize, t: Utf16) {
     if v.try_reserve_exact(src.len() + 1).is_err() { return out_of_memory(); }
     v.extend_from_slice(src);
     unlock_text();
+    if !large::may_change() { return; }
     // Undo gives back the user's selection, not the range selected here.
     let (ss, se) = get_sel();
     let caret = unsafe { send(app().edit, EM_GETCARETINDEX, 0, 0) } as usize;
@@ -363,7 +365,7 @@ extern "C" fn h_replace(_: *mut c_void, s: usize, e: usize, t: Utf16) {
 
 extern "C" fn h_set_selection(_: *mut c_void, anchor: usize, caret: usize) {
     // Right after the plugin's own edit: redo gives this selection back.
-    if app().sel_follows { app().undo.set_sel_after((anchor, caret)); }
+    if app().sel_follows { app().undo.set_sel_after(large::global((anchor, caret))); }
     set_sel(anchor, caret)
 }
 
@@ -458,7 +460,7 @@ extern "C" fn h_doc_path(_: *mut c_void, i: usize) -> Utf16 {
 }
 
 extern "C" fn h_doc_modified(_: *mut c_void, i: usize) -> bool {
-    i < app().docs.len() && unsafe { send(doc_edit(i), EM_GETMODIFY, 0, 0) } != 0
+    i < app().docs.len() && unsaved(i)
 }
 
 extern "C" fn h_switch_doc(_: *mut c_void, i: usize) {
@@ -470,8 +472,16 @@ extern "C" fn h_switch_doc(_: *mut c_void, i: usize) {
 static NO_TEXT: [u16; 1] = [0];
 
 extern "C" fn h_doc_text(ctx: *mut c_void, i: usize) -> Utf16 {
-    // A large file's control holds only a section: that must never be kept as the document.
-    if i >= app().docs.len() || doc_large(i).is_some() { return Utf16::EMPTY; }
+    if i >= app().docs.len() { return Utf16::EMPTY; }
+    if let Some(l) = doc_large(i) {
+        // The control holds only a section: that must never be kept as the document.
+        let Some(t) = Some(l).filter(|l| l.is_held()).and_then(|l| l.doc.text()) else { return Utf16::EMPTY };
+        if t.is_empty() { return Utf16 { ptr: NO_TEXT.as_ptr(), len: 0 }; }
+        // Moving the Vec leaves its text where it is.
+        let r = Utf16::new(&t);
+        app().doc_texts.push(t);
+        return r;
+    }
     let e = doc_edit(i);
     let len = unsafe { GetWindowTextLengthW(e) }.max(0) as usize;
     if len == 0 { return Utf16 { ptr: NO_TEXT.as_ptr(), len: 0 }; }
@@ -503,7 +513,11 @@ extern "C" fn h_doc_stamp(_: *mut c_void, i: usize, out: *mut Stamp) -> bool {
 extern "C" fn h_doc_selection_top(_: *mut c_void, i: usize, anchor: *mut usize, caret: *mut usize, top: *mut usize) {
     if i >= app().docs.len() { return; }
     let (an, ca, t) = match large::place(i) {
-        Some((an, ca, t)) => (an as usize, ca as usize, t as usize),
+        // In a text held in memory, in code units: the session may be restored without Word Wrap.
+        Some((an, ca, t)) => {
+            let by = if doc_large(i).is_some_and(|l| l.is_held()) { 2 } else { 1 };
+            (an as usize / by, ca as usize / by, t as usize / by)
+        }
         None => selection_top(doc_edit(i)),
     };
     unsafe {
