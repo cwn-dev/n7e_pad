@@ -11,7 +11,7 @@
 use crate::document::Document;
 use crate::logic;
 use crate::pieces::Draft;
-use crate::sections::{byte_at, char_start, units, width};
+use crate::sections::{boundary, byte_at, char_start, units, width};
 
 /// What `find` says of the text it was given, from the place it was given.
 pub enum Hit {
@@ -94,7 +94,7 @@ impl All {
         let (enc, w, body) = (doc.s.enc, width(doc.s.enc), doc.s.body);
         let hi = self.to.min(self.at + (self.next * w) as u64);
         // With the character before, for `^` and `\b`, and one after, to see whether the end cuts one.
-        let b_at = self.at.saturating_sub(8).max(body);
+        let Some(b_at) = boundary(&doc.read(), doc.s, self.at.saturating_sub(8).max(body)) else { return Went::Unreadable };
         let n = ((hi + 8).min(doc.s.len) - b_at) as usize;
         let Some(b) = doc.read()(b_at, n).filter(|b| b.len() == n) else { return Went::Unreadable };
         let rel = |x: u64| (x - b_at) as usize;

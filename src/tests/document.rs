@@ -2,7 +2,7 @@
 //! real files. `document.rs` reads and writes 16 bytes at a time in tests, so
 //! a save that fails can do so anywhere.
 
-use super::fuzz::{iters, rng};
+use super::fuzz::{iters, rng, CODE_PAGES};
 use super::{w, Rng};
 use crate::document::{Document, Failed, Refused, ROOM};
 use crate::sections::{breaks, scan, width, Index, Shape};
@@ -332,7 +332,7 @@ fn chars(t: &str, enc: Encoding) -> Vec<Char> {
 
 fn random(r: &mut Rng, max: usize) -> String {
     let breaks = r.pick(&[2, 5, 40]);
-    (0..r.below(max + 1)).map(|_| if r.chance(breaks) { r.pick(&['\r', '\n', '\n']) } else { r.pick(&['a', 'b', ' ', 'é', '中', '😀', 'Ł', '\u{FEFF}']) }).collect()
+    (0..r.below(max + 1)).map(|_| if r.chance(breaks) { r.pick(&['\r', '\n', '\n']) } else { r.pick(&['a', 'b', ' ', 'é', '中', '😀', 'Ł', '\u{FEFF}', '表', 'め']) }).collect()
 }
 
 /// What a file may have besides: NULs, and bytes that aren't text.
@@ -424,16 +424,8 @@ impl Model {
 
     /// Replace All, a few elements at a time, against the whole text at once.
     fn replace_all(&mut self, r: &mut Rng) {
-        let p = w(r.pick(&["a", "b", "é", "ab", "
-
-", "
-", "
-", " ", "aa", "Ł", "😀", "中a"]));
-        let new = w(r.pick(&["", "x", "a", "
-", "
-", "aba", "Ł中", "😀
-
-", "a long text put in many times"]));
+        let p = w(r.pick(&["a", "b", "é", "ab", "\r\n", "\n", "\r", " ", "aa", "Ł", "😀", "中a", "め", "表"]));
+        let new = w(r.pick(&["", "x", "a", "\n", "\r", "aba", "Ł中", "😀\r\n", "a long text put in many times"]));
         let empty = r.chance(4);
         // Of all of it, or from one character to another.
         let (a, b) = if r.chance(2) { (0, self.t.len()) } else { let (a, b) = (r.below(self.t.len() + 1), r.below(self.t.len() + 1)); (a.min(b), a.max(b)) };
@@ -493,7 +485,9 @@ impl Model {
         }
         self.t = self.t.iter().flat_map(|c| {
             let b = if enc == was { c.bytes.clone() } else { text::encode(&c.text, enc).unwrap().0[text::bom(enc).len()..].to_vec() };
-            if enc == Encoding::Ansi { b.iter().map(|&b| Char { bytes: vec![b], text: text::decode_part(&[b], enc) }).collect() } else { vec![Char { bytes: b, text: c.text.clone() }] }
+            // Each half of what ANSI has lost is a `?`.
+            let n = if b.starts_with(b"?") { 1 } else { b.len().max(1) };
+            if enc == Encoding::Ansi { b.chunks(n).map(|b| Char { bytes: b.to_vec(), text: text::decode_part(b, enc) }).collect() } else { vec![Char { bytes: b, text: c.text.clone() }] }
         }).collect();
         self.h.clear(true);
         self.states = vec![self.t.clone()];
@@ -602,6 +596,7 @@ fn fuzz_edits_and_saves() {
     let mut r = rng("fuzz_edits_and_saves");
     let dir = Dir::new("fuzz_document");
     for _ in 0..iters() / 200 {
+        text::ACP.set(r.pick(&CODE_PAGES));
         let enc = r.pick(&ENCODINGS);
         let t = file(&mut r, enc);
         let p = dir.0.join(own("one"));
@@ -648,6 +643,29 @@ fn a_big_change_is_undone_after_a_save() {
         for want in [&before, &after, &before] {
             assert!(d.take(&mut s));
             assert_eq!(&all(&d), want, "{front:?}");
+        }
+    }
+}
+
+/// On a Japanese, Chinese or Korean Windows a stretch never ends or starts
+/// inside a character, however long a run of bytes that can be either half.
+#[test]
+fn replace_all_on_a_double_byte_code_page() {
+    let d = Dir::new("dbcs");
+    for cp in [932, 936, 949, 950] {
+        text::ACP.set(cp);
+        let run = [0x82, 0xE1].repeat(100);
+        let file = [&run[..], b"x", &run, b"x\xE1\x82", &run].concat();
+        let mut doc = open(&d.0.join(own("a")), &file, Encoding::Ansi);
+        for size in 1..300 {
+            doc.hold().unwrap();
+            let mut all = All::new(&doc, 0, doc.s.len, size).unwrap();
+            while let went @ (Went::On | Went::Done) = all.step(&mut doc, &mut plain(&w("x"), &w("Yy"), None)) { if went == Went::Done { break; } }
+            assert_eq!(all.count, 2, "{cp}, {size}");
+            let Change::Whole(mut was) = doc.finish(all, 0).unwrap() else { panic!() };
+            assert_eq!(self::all(&doc), [&run[..], b"Yy", &run, b"Yy\xE1\x82", &run].concat(), "{cp}, {size}");
+            assert!(doc.take(&mut was));
+            assert!(self::all(&doc) == file && doc.unedited());
         }
     }
 }

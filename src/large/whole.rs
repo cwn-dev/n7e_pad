@@ -249,7 +249,7 @@ fn snap(l: &Large, at: u64) -> Option<u64> {
     let (s, at) = (l.doc.s, at.clamp(l.doc.s.body, l.doc.s.len));
     let lo = at.saturating_sub(8).max(s.body);
     // An even number of bytes from the start, in UTF-16.
-    let lo = lo - (lo - s.body) % width(s.enc) as u64;
+    let lo = sections::boundary(&l.doc.read(), s, lo - (lo - s.body) % width(s.enc) as u64)?;
     Some(lo + sections::char_start(&l.doc.read()(lo, (s.len - lo).min(16) as usize)?, (at - lo) as usize, s.enc) as u64)
 }
 

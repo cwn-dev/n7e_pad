@@ -153,20 +153,35 @@ pub fn decode_part(b: &[u8], enc: Encoding) -> Vec<u16> {
             }
             v
         }
-        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Ansi => mb_to_wide(if enc == Encoding::Ansi { CP_ACP } else { CP_UTF8 }, b),
+        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Ansi => mb_to_wide(if enc == Encoding::Ansi { acp() } else { CP_UTF8 }, b),
     };
     crate::logic::nul_to_space(&mut v);
     v
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The ANSI code page a test has instead of Windows' own, unless 0.
+    pub static ACP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The ANSI code page.
+fn acp() -> u32 {
+    #[cfg(test)]
+    if ACP.get() != 0 { return ACP.get(); }
+    unsafe { GetACP() }
+}
+
 /// The ANSI code page is UTF-8 (a Windows setting).
-pub fn acp_is_utf8() -> bool { unsafe { GetACP() == CP_UTF8 } }
+pub fn acp_is_utf8() -> bool { acp() == CP_UTF8 }
 
 /// `c` starts a two-byte character of the ANSI code page. Windows is asked
 /// once: whoever calls this does so for each byte of a megabyte.
 pub fn is_lead_byte(c: u8) -> bool {
+    #[cfg(test)]
+    if ACP.get() != 0 { return unsafe { IsDBCSLeadByteEx(ACP.get(), c) } != 0; }
     static LEAD: std::sync::OnceLock<[bool; 256]> = std::sync::OnceLock::new();
-    LEAD.get_or_init(|| core::array::from_fn(|c| unsafe { IsDBCSLeadByte(c as u8) != 0 }))[c as usize]
+    LEAD.get_or_init(|| core::array::from_fn(|c| unsafe { IsDBCSLeadByteEx(acp(), c as u8) != 0 }))[c as usize]
 }
 
 /// Without the terminating NUL.
@@ -205,7 +220,7 @@ pub fn encode(text: &[u16], enc: Encoding) -> Option<(Vec<u8>, bool)> {
             // As in the original: without WC_NO_BEST_FIT_CHARS, Windows silently saves a
             // look-alike (Ł as L) and doesn't report it. UTF-8, which can also be the
             // ANSI code page, accepts neither that flag nor the report.
-            let cp = if enc == Encoding::Ansi { unsafe { GetACP() } } else { CP_UTF8 };
+            let cp = if enc == Encoding::Ansi { acp() } else { CP_UTF8 };
             let lossy = cp != CP_UTF8;
             let flags = if lossy { WC_NO_BEST_FIT_CHARS } else { 0 };
             let mut used: BOOL = 0;

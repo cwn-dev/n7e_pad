@@ -540,7 +540,7 @@ impl Document {
             let left = (self.s.len - at) as usize;
             // 4: at least a character more, to see whether the end cuts one.
             let b = self.chunk(at, left.min(CHUNK + 4))?;
-            let mut n = if left <= CHUNK { left } else { whole_chars(&b, CHUNK, self.s.enc) };
+            let mut n = if left <= CHUNK { left } else { char_start(&b, CHUNK, self.s.enc) };
             // Both halves of a character that ANSI has lost.
             if n < left && self.pieces.text(at, &b[..n]).last().is_some_and(|c| c & 0xFC00 == 0xD800) { n -= width(self.s.enc); }
             let encoded = |n: usize| text::encode(&self.pieces.text(at, &b[..n]), enc).ok_or(io::ErrorKind::OutOfMemory);
@@ -602,11 +602,3 @@ fn copy_back(f: &mut fs::File, temp: &mut fs::File, first: u64, n: u64, len: u64
 
 /// Have the disk write what it has of `f`. Not in the property test, for its hundreds of thousands of saves.
 fn flush(f: &fs::File) -> io::Result<()> { if cfg!(test) { Ok(()) } else { f.sync_all() } }
-
-/// About the first `n` bytes of `b`, which starts with a whole character and goes on after them, ending with one.
-fn whole_chars(b: &[u8], n: usize, enc: Encoding) -> usize {
-    if enc != Encoding::Ansi || text::acp_is_utf8() { return char_start(b, n, if enc == Encoding::Ansi { Encoding::Utf8 } else { enc }); }
-    let mut i = 0;
-    while i < n { i += if text::is_lead_byte(b[i]) { 2 } else { 1 }; }
-    i.min(b.len())
-}

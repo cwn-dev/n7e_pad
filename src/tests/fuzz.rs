@@ -20,6 +20,9 @@ pub(super) fn iters() -> usize {
     std::env::var("N7E_FUZZ_ITERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000)
 }
 
+/// The ANSI code pages to fuzz: Windows' own (0) and the double-byte ones.
+pub(super) const CODE_PAGES: [u32; 6] = [0, 0, 932, 936, 949, 950];
+
 pub(super) fn rng(test: &str) -> Rng {
     let v = std::env::var("N7E_FUZZ_SEED").unwrap_or_default();
     let v = v.trim();
