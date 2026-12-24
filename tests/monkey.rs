@@ -102,7 +102,7 @@ fn run_large(vim: bool) {
     let mut saved = 0;
     for step in 0..steps {
         let e = pad.edit();
-        match r.below(12) {
+        match r.below(13) {
             0..=4 => {
                 let c = if vim && r.below(3) != 0 { VIM_CHARS[r.below(VIM_CHARS.len())] } else if r.below(8) == 0 { '😀' } else { CHARS[r.below(CHARS.len())] };
                 let mut buf = [0u16; 2];
@@ -116,10 +116,32 @@ fn run_large(vim: bool) {
                 let b = if r.below(2) == 0 { a } else { a + r.below(200) };
                 pad.set_sel(a, b as isize);
             }
-            // Not Select All: Word Wrap's part of the file would be gone in one step.
             8 => pad.command([IDM_UNDO, IDM_REDO, IDM_DELETE, IDM_TIMEDATE, IDM_OUTDENT, IDM_UNDO][r.below(6)]),
             9 => match r.below(8) { 0 => pad.command(IDM_WRAP), 1 => { scroll(&pad, 6); } 2 => { scroll(&pad, 7); } i => { for _ in 0..i * 10 { scroll(&pad, 2 + r.below(2)); } } },
             10 => pad.type_text(&(0..r.below(30)).map(|_| CHARS[r.below(5)]).collect::<String>()),
+            // What takes in more than is loaded, up to all of it. Most of it is undone, to have a file left.
+            11 => {
+                match r.below(if vim { 7 } else { 4 }) {
+                    0 => pad.command(IDM_SELECTALL),
+                    1 => ctrl_key(&pad, [VK_HOME, VK_END][r.below(2)], true),
+                    2 => {
+                        press_replace_all(&pad, ["o", "word", " ", "中"][r.below(4)], ["", "x", "éw", "word word"][r.below(4)]);
+                        wait_for("Replace All", || (!get_text(child_of_class(pad.hwnd, "msctls_statusbar32").unwrap()).contains("Replacing")).then_some(()));
+                        close_dialog(&pad);
+                    }
+                    3 => { for _ in 0..2 { ctrl_key(&pad, [VK_HOME, VK_END][r.below(2)], true); scroll(&pad, 6 + r.below(2)); } }
+                    _ => pad.type_text(["dG", "ggdG", "yGp", "VG", "vgg", "VggJ", "vG~", "1000dd", "20000>>", "d/[b\r", "d?c\r", "/\t \rn", ":%s/o/é/g\r", ":%s/ word//\r",
+                                         ":2,3000d\r", ":.,$y\r", "VG:s/a/A/\r", "vG\"ay\"aP", "VG>", "#n"][r.below(20)]),
+                }
+                match r.below(5) {
+                    0 => pad.type_text("x"),
+                    1 => pad.type_text("\t"),
+                    2 => pad.command([IDM_DELETE, IDM_OUTDENT][r.below(2)]),
+                    3 => { send(e, WM_KEYDOWN, VK_KEYS[r.below(VK_KEYS.len())], 1); }
+                    _ => {}
+                }
+                if r.below(8) > 0 { pad.type_text("\u{1b}"); for _ in 0..2 { pad.command(IDM_UNDO); } }
+            }
             _ if r.below(20) == 0 => { pad.command_async(IDM_SAVE); saved += answered(&pad); }
             _ => {}
         }

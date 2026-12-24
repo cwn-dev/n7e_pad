@@ -334,21 +334,50 @@ fn vim_keys_go_to_any_line() {
         pad.type_text("999999G");
         at_the_end(&pad, "past the last line");
 
-        // Visual mode: the selection is cut to what is loaded, and says so.
+        // Visual mode shows as much of the selection as is loaded, whichever way it goes.
         to("30000G", 30_000);
         pad.type_text("vG");
-        assert!(status(&pad).starts_with("The selection was cut"), "{}", status(&pad));
-        assert!(pad.text().ends_with(&line(LINES)));
+        assert_eq!(status(&pad), "-- VISUAL --");
+        assert!(pad.text().ends_with(&line(LINES)) && all_selected(&pad));
         pad.type_text("gg");
-        assert!(top(&pad) == 1 && status(&pad).starts_with("The selection was cut"));
+        assert!(top(&pad) == 1 && all_selected(&pad) && status(&pad) == "-- VISUAL --");
         pad.type_text("\u{1b}");
         assert_eq!(caret(&pad), 1);
-        // Within what is loaded all of it stays.
-        to("gg", 1);
         pad.type_text("4GVgg");
-        assert_eq!(send(pad.edit(), 0xB0 /* EM_GETSEL */, 0, 0), (59 * 4) << 16, "lines 1 to 4");
+        assert_eq!(send(pad.edit(), EM_GETSEL, 0, 0), (59 * 4) << 16, "lines 1 to 4");
         pad.type_text("\u{1b}");
+
+        // Searches go on through all of the file, and round its end.
+        let to = |keys: &str, n: usize| {
+            pad.type_text(keys);
+            assert_eq!(number_at(&pad, send(pad.edit(), EM_LINEINDEX, usize::MAX, 0)), n, "{keys}, wrap {wrap}");
+        };
+        to("gg", 1);
+        to("/needle\r", 100);
+        assert_eq!(status(&pad), "");
+        to("n", 40_000);
+        assert_eq!(status(&pad), "");
+        to("n", 100);
+        assert_eq!(status(&pad), "search hit BOTTOM, continuing at TOP");
+        to("N", 40_000);
+        assert_eq!(status(&pad), "search hit TOP, continuing at BOTTOM");
+        to("30000G?needle\r", 100);
+        to("30000G2n", 40_000);
+        to("30000G/needle\r", 40_000);
+        to("*", 100);
+        to("#", 40_000);
+        to("v2N", 40_000);
+        pad.type_text("\u{1b}/NEVER\r");
+        assert_eq!(status(&pad), "E486: Pattern not found: NEVER");
+        to("", 40_000);
     }
+    // Esc stops one, if it is typed meanwhile.
+    pad.type_text("gg/needlf");
+    let frozen = Frozen::new(pad.hwnd);
+    for (m, w) in [(WM_CHAR, 13), (WM_KEYDOWN, 0x1B)] { post(pad.edit(), m, w, 1); }
+    drop(frozen);
+    wait_for("the search", || (status(&pad) == "Stopped").then_some(()));
+    assert_eq!(caret(&pad), 1);
     pad.type_text(":q\r");
     let mut pad = pad;
     assert_eq!(pad.wait_exit(), 0);
@@ -835,25 +864,106 @@ fn vim_keys_edit() {
     l.is(&want, ":w");
     assert!(!pad.modified());
 
-    // With more of the file after what is loaded. (Saved, its lines are counted again.)
-    go(20_000);
-    let (text, at_) = (pad.text(), pad.caret());
-    for keys in ["dG", "dgg", ":%s/n/x/\r", ":1,$d\r", "yG", "300000dd", "200000>>"] {
-        pad.type_text(keys);
-        assert!(status(&pad).contains("of the file is loaded"), "{keys}: {}", status(&pad));
-        assert!(pad.text() == text && !pad.modified(), "{keys}");
-        assert_eq!(pad.caret(), at_, "{keys}");
-        pad.type_text("\u{1b}");
-    }
-    pad.type_text("/NEVER\r");
-    assert!(status(&pad).contains("in the part of the file that is loaded"), "{}", status(&pad));
-    pad.type_text("\u{1b}uuuuu");
-    pad.type_text(":w\r");
+    pad.type_text("\u{1b}uuuuu:w\r");
     l.untouched();
     pad.type_text("x:q!\r");
     let mut pad = pad;
     assert_eq!(pad.wait_exit(), 0);
     l.untouched();
+}
+
+/// Vim keys' commands take in as much of the file as they say, loaded or not,
+/// each is one undo step, and `u` gives back every byte.
+#[test]
+fn vim_keys_take_in_the_whole_file() {
+    let l = Large::new("vimwhole");
+    let i = install("vimwhole_i", &["vim"]);
+    let pad = l.open_in(&i);
+    let whole = bytes(1..=LINES);
+    let text = String::from_utf8(whole.clone()).unwrap();
+    // Lines `a` to `b` of it.
+    let part = |a: usize, b: usize| &text[at(a)..at(b + 1)];
+    let without = |a: usize, b: usize| part(1, a - 1).to_owned() + part(b + 1, LINES);
+    let first_on_each = |s: &str| s.split_inclusive('\n').map(|l| l.replacen('é', "E", 1)).collect::<String>();
+    // Each save has the lines counted again; until that is done, the last one's number isn't known.
+    let to_20000 = |what: &str| {
+        wait_for("the count", || { pad.type_text("48001G"); (pad.caret() == pad.text().encode_utf16().count()).then_some(()) });
+        pad.type_text("20000G");
+        assert_eq!(caret(&pad), 20_000, "{what}");
+    };
+    for wrap in [false, true] {
+        if wrap { pad.command(IDM_WRAP); }
+        for (keys, want, says) in [
+            // Up to the last line's end; without a line break left after it.
+            ("dG", text[..at(20_000) - 2].to_owned(), "28002 fewer lines"),
+            ("dgg", part(20_001, LINES).to_owned(), "20000 fewer lines"),
+            ("30000dd", text[..at(20_000) - 2].to_owned(), "28002 fewer lines"),
+            ("25000dd", without(20_000, 44_999), "25000 fewer lines"),
+            ("d40000G", without(20_000, 40_000), "20001 fewer lines"),
+            ("d/needle\r", text[..at(20_000)].to_owned() + &text[at(40_000) + "0040000 é中😀 a ".len()..], ""),
+            ("d?0000100\r", text[..at(100)].to_owned() + part(20_000, LINES), ""),
+            (":2,3d\r", without(2, 3), ""),
+            (":2,30000d\r", without(2, 30_000), "29999 fewer lines"),
+            (":.,+5d\r", without(20_000, 20_005), "6 fewer lines"),
+            (":.,$-1d\r", text[..at(20_000)].to_owned(), "28001 fewer lines"), // the last is the empty one after the last line break
+            (":%s/ on /-ON-/g\r", text.replace(" on ", "-ON-"), ""),
+            (":%s/é/E/g\r", text.replace('é', "E"), ""),
+            (":10,40000s/é/E/\r", part(1, 9).to_owned() + &first_on_each(part(10, 40_000)) + part(40_001, LINES), "39991 substitutions on 39991 lines"),
+            ("V40000G:s/é/E/\r", part(1, 19_999).to_owned() + &first_on_each(part(20_000, 40_000)) + part(40_001, LINES), "20001 substitutions on 20001 lines"),
+            ("V40000Gd", without(20_000, 40_000), "20001 fewer lines"),
+            ("v40000Gx", text[..at(20_000)].to_owned() + &text[at(40_000) + 1..], ""),
+            ("vggcnew\u{1b}", "new".to_owned() + &text[at(20_000) + 1..], ""),
+            ("vgg\u{1b}40000G:'<,'>d\r", part(20_001, LINES).to_owned(), "20000 fewer lines"),
+            ("30000GyyggVG\"0p", part(30_000, 30_000).to_owned(), ""),
+            ("30000GyGggP", part(30_000, LINES).to_owned() + "\r\n" + &text, ""),
+            ("V30000G>", part(1, 19_999).to_owned() + &part(20_000, 30_000).lines().map(|l| format!("    {l}\r\n")).collect::<String>() + part(30_001, LINES), "-- VISUAL LINE --"),
+        ].into_iter().enumerate().filter(|(i, _)| !cfg!(debug_assertions) || (i % 2 == 0) == wrap).map(|c| c.1) { // each only once in debug, where it takes a while
+            to_20000(&format!("before {keys:?}, wrap {wrap}"));
+            pad.type_text(keys);
+            if says != "" { assert_eq!(status(&pad), says, "{keys:?}, wrap {wrap}"); }
+            pad.type_text("\u{1b}:w\r");
+            l.is(want.as_bytes(), &format!("{keys:?}, wrap {wrap}"));
+            // More than one step where there is more than one command.
+            pad.type_text(if keys.contains('P') { "uu" } else { "u" });
+            assert!(!pad.can_undo(), "{keys:?}, wrap {wrap}: one step");
+            pad.command(IDM_SAVE);
+            l.is(&whole, &format!("u after {keys:?}, wrap {wrap}"));
+        }
+        // `.` does it again.
+        to_20000("before .");
+        pad.type_text("40000GdG20000G.:w\r");
+        l.is(text[..at(20_000) - 2].as_bytes(), "dG and .");
+        pad.type_text("uu");
+        pad.command(IDM_SAVE);
+        l.is(&whole, "uu");
+    }
+    close(pad);
+}
+
+/// More than fits in a register, or in memory at all, is refused before
+/// anything changes; what doesn't need the text there isn't.
+#[test]
+fn vim_keys_refuse_too_much_text() {
+    let l = Large::new("vimtoo");
+    let i = install("vimtoo_i", &["vim"]);
+    let whole = bytes(1..=80_000);
+    std::fs::write(&l.file, &whole).unwrap();
+    let pad = l.open_in(&i);
+    wait_for("the count", || { pad.type_text("5G"); (caret(&pad) == 5).then_some(()) });
+    for keys in ["dG", "yG", "cG", ">G", "gUG", "79000dd", ":5,$d\r", ":%y\r", "d/0079999\r", "vGd", "VGy", "ggVG>", "vGrx"] {
+        pad.type_text("5G");
+        pad.type_text(keys);
+        assert_eq!(status(&pad), "This takes more than 4 MB of the text at once. Nothing was done.", "{keys:?}");
+        assert!(!pad.modified() && !pad.can_undo() && free(&l.file), "{keys:?}");
+        pad.type_text("\u{1b}\u{1b}");
+        pad.type_text("5G\"0P");
+        assert_eq!(status(&pad), "E353: Nothing in register 0", "{keys:?}");
+    }
+    pad.type_text("ggVG:s/nothing/all/\r:w\r");
+    l.is(String::from_utf8(whole.clone()).unwrap().replace("nothing", "all").as_bytes(), ":s");
+    pad.type_text("u:w\r");
+    l.is(&whole, "u");
+    close(pad);
 }
 
 // ---------------------------------------------------------------- more than is loaded
@@ -2059,7 +2169,7 @@ fn a_line_longer_than_what_is_loaded() {
     config_set(&l.key, "word_wrap", "true");
     let i = install("long_line_i", &["vim"]);
     // In memory, and on disk.
-    for (words, vim) in [(45_000, false), (160_000, false), (700_000, false)] {
+    for (words, vim) in [(45_000, false), (160_000, false), (160_000, true), (700_000, false), (700_000, true)] {
         // No line break. Of 7 characters, so that a part, which starts 32,768
         // before a row does, starts with a space: Shift+Tab would take that out.
         let text = "ab     ".repeat(words);

@@ -1,6 +1,6 @@
 # Plan: a large-file mode (sections of the file in the edit control)
 
-> **Status (2026-12-24, issue 4): phases 0, 1 and 2 are built, and of phase 4 saving from the first change on and sections for smaller files with Word Wrap on.** Files over 32 MB open a section at a time and can be edited and saved. Phase 3 (whole-document operations: Replace All, selections, Vim's search, ranges and operators) isn't started. The two "What … built" sections below say what was done and where it departs from the design further down, which is kept as the plan for the rest; CLAUDE.md §4 "Large files" says how the code works. This is v2 work (`main`) only; `v1` doesn't get it.
+> **Status (2026-12-24, issue 4): built, all four phases.** Files over 32 MB open a section at a time, can be edited and saved, and every command works on the whole document. The "What … built" sections below say what was done and where it departs from the design further down, which is kept for the reasons it gives; CLAUDE.md §4 "Large files" says how the code works, and §7 item 11 what is left. This is v2 work (`main`) only; `v1` doesn't get it.
 
 Handover for a new Claude session. Read the repo's `CLAUDE.md` first: its build traps (§3), invariants (§4), startup-performance rules (§5), testing setup (§6) and git rules (§8) all apply here.
 
@@ -28,6 +28,17 @@ Where it departs from the design below:
 - **Save writes from the first changed byte on** (the user's decision, 2026-12-24; it was phase 4). The temporary file holds only those bytes, so the free space needed is the size of that range, not of the file. It is in place before the first byte of the original is overwritten, and its name says where it joins on. If the copy back stops, the document reads from the original's start and the temporary file. Moving the tail in place with only the edits stored was turned down as less reliable.
 - **Sections with Word Wrap** from 256K characters on, for files loaded whole too (phase 4's last item). Their text is held in memory.
 - **The history** is cleared by a save in another encoding, and by one that loses characters in ANSI. A save in the same encoding keeps it.
+
+## What phase 3 built
+
+`src/large/whole.rs` (the window's side), `src/replace.rs` and `pieces::Draft` (Replace All), and `plugins/vim/src/far.rs` (Vim keys). Where it departs from the design below:
+
+- **Replace All makes a second list of pieces, not a temporary file:** it is worked out beside the document, which is exchanged for it at the end. So it needs no disk space, stopping it halfway needs no undoing, and undo is the same exchange back. The cost is memory per match (some 80 bytes, less for matches close together), so it is refused above 256 MB of that: some three million matches far apart.
+- **Undo across a save.** The plan was to drop such a step when a save had overwritten the original. Instead each is worked out anew over the file as it will be, with the text that will be gone from it read into memory first, up to the large file size.
+- **The selection** is kept as two places in the document, and the control shows what it has of it. Commands that only delete don't read what they delete.
+- **One limit on text taken into memory** for a command: what a file loaded whole may have (`large_file_mb`), and at least 4 MB. Copy, Cut, Tab on lines, moving lines and Vim's operators keep to it. Above it they are refused before anything changes.
+- **Plugins** see the whole document through places (byte offsets) and can have any part of it, up to that limit, in place of the section. The Vim engine still knows only text, a caret and a key: it says when it needs more text, and is asked again with more.
+- **Regex mode** looks at the document a stretch at a time, and a match that the stretch's end could change is left for the next one, so nothing depends on where it was cut.
 
 ## The idea
 
@@ -152,7 +163,7 @@ Details:
    The results set the size limit and confirm what's actually slow.
 1. **Read-only large-file mode:** opening, the scan, the section and moving it, the scroll bar, Go To, Ln/Col, Find, and `lines.dll`'s starting line. Typing in large-file mode is refused with a status message (or `ES_READONLY`). This is useful on its own for logs, and it's the lower-risk half.
 2. **Editing:** dirty blocks, Save through the temporary file, undo in whole-document positions, and the ANSI-loss prompt.
-3. **Whole-document operations:** streaming Replace All, a selection beyond the section, and Vim's search, ranges and operators over the whole document (`G`, `gg` and `:500` came with phase 1).
+3. **Whole-document operations:** streaming Replace All, a selection beyond the section, and Vim's search, ranges and operators over the whole document (`G`, `gg` and `:500` came with phase 1). Built 2026-12-24.
 4. **Speed-ups:**
    - save only from the first changed byte onwards (good for appending to logs) (built with phase 2);
    - tune the section size;
@@ -191,7 +202,7 @@ The user's (2026-12-23, issue 4): viewing only first is fine; and the limit must
 1. **Two modes:** sections only above the size limit.
 2. **Read-only first:** phase 1 ships on its own.
 3. **Locking:** none while viewing: other programs may write, rename over or delete the file, and a change is asked about as for any file. Locked against all of those while there are unsaved edits (the user, 2026-12-24).
-4. **Selection beyond the section:** Select All, Copy and any selection cover only the loaded section for now; the status bar says so. Phase 3.
+4. **Selection beyond the section:** the whole document's, with a limit on what Copy takes (phase 3).
 5. **NULs:** shown as spaces. Saving keeps them in what wasn't edited, as all of that is copied byte for byte; what is typed or pasted has none (the default proposed on the issue).
-6. **Plugins:** two new `HostApi` fields: `first_line`, for `lines.dll`, and `load_line`, for Vim's `G`, `gg` and `:500` (the user's wish on trying phase 1, 2026-12-24). The rest of Vim keys work within the section until phase 3.
+6. **Plugins:** two new `HostApi` fields: `first_line`, for `lines.dll`, and `load_line`, for Vim's `G`, `gg` and `:500` (the user's wish on trying phase 1, 2026-12-24). Phase 3 added the fields for the whole document (`places` to `replace_all`).
 7. **Invalid UTF-8 found late by the scan:** the file switches to ANSI and the section is loaded again.
