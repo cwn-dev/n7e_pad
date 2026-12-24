@@ -670,7 +670,7 @@ pub fn confirm(enc: Encoding) -> Option<Encoding> {
 /// Write a file on disk to `path`, or if None over itself, in `enc`. `loses`:
 /// some characters become `?`.
 pub fn save(path: Option<&[u16]>, enc: Encoding, loses: bool) -> Result<(), Failed> {
-    stop_search();
+    let stopped = stop_search();
     let a = app();
     let Some((anchor, caret, top)) = place(a.cur) else { return Ok(()) };
     let mut places = [anchor, caret, top];
@@ -688,6 +688,8 @@ pub fn save(path: Option<&[u16]>, enc: Encoding, loses: bool) -> Result<(), Fail
     let r = match path { None => l.doc.save(enc, &mut places, told), Some(p) => l.doc.save_as(p, enc, &mut places, told) };
     if a.status != 0 { set_part(0, &format!(" {}", a.plugin_status)); }
     if l.doc.pieces.id() != base && a.undo.rebase(kept) && !recoded { note("What was replaced or deleted before the save is too much to keep: undo stops there"); }
+    // "Saving" has taken its place.
+    if stopped { note(STOPPED); }
     let first = match &r { Ok(first) => *first, Err(Failed::Partway { from, .. }) => *from, Err(_) => return r.map(|_| ()) };
     if !unedited || recoded {
         // Count the lines again, from where the file has changed.
@@ -881,12 +883,16 @@ pub fn search_on() {
     }
 }
 
-/// Drop the search under way, if there is one.
-pub fn stop_search() {
-    let Some(s) = app().search.take() else { return };
+/// Drop the search under way, if there is one. True, having said so, if that was a Replace All.
+pub fn stop_search() -> bool {
+    let Some(s) = app().search.take() else { return false };
     end_search();
-    if matches!(s.what, What::Replace(_)) { settle(); note("Replace All was stopped: nothing was replaced"); }
+    let replacing = matches!(s.what, What::Replace(_));
+    if replacing { settle(); note(STOPPED); }
+    replacing
 }
+
+const STOPPED: &str = "Replace All was stopped: nothing was replaced";
 
 fn end_search() {
     unsafe { KillTimer(app().hwnd, TIMER_SEARCH) };

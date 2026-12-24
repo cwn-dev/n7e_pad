@@ -1490,9 +1490,7 @@ fn replace_all_stops_with_nothing_done() {
     // Saving, another document, closing.
     replacing();
     pad.command(IDM_SAVE);
-    assert_eq!(status(&pad), "", "Save");
-    assert!(!pad.modified() && !pad.can_undo() && free(&l.file));
-    l.is(&whole, "Save");
+    stopped("Save");
     replacing();
     pad.command(IDM_NEW);
     assert!(pad.text().is_empty() && !status(&pad).starts_with("Replacing"));
