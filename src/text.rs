@@ -28,48 +28,57 @@ pub enum LoadError { NotFound, AccessDenied, Other, TooLarge }
 /// Largest file we will open, in bytes.
 pub const MAX_FILE_SIZE: i64 = 0x7FFF_FFFE;
 
-pub fn read_file(path: &[u16]) -> Result<Vec<u8>, LoadError> { read_file_max(path, MAX_FILE_SIZE) }
+/// A file open for reading, which other programs may read, write and delete meanwhile.
+pub struct File { h: HANDLE, pub size: i64 }
 
-/// `read_file`, refusing a file larger than `max` bytes as `TooLarge`.
-pub fn read_file_max(path: &[u16], max: i64) -> Result<Vec<u8>, LoadError> {
-    unsafe {
-        let h = CreateFileW(path.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            null_mut(), OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, 0);
+impl Drop for File {
+    fn drop(&mut self) { unsafe { CloseHandle(self.h) }; }
+}
+
+impl File {
+    /// `path` is NUL-terminated.
+    pub fn open(path: &[u16]) -> Result<File, LoadError> {
+        let h = unsafe { CreateFileW(path.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     null_mut(), OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, 0) };
         if h == INVALID_HANDLE_VALUE {
-            return Err(match GetLastError() {
+            return Err(match unsafe { GetLastError() } {
                 ERROR_FILE_NOT_FOUND | 3 => LoadError::NotFound,
                 ERROR_ACCESS_DENIED => LoadError::AccessDenied,
                 _ => LoadError::Other,
             });
         }
-        let mut size = 0i64;
-        if GetFileSizeEx(h, &mut size) == 0 || size < 0 {
-            // Not a regular file (a device, say): don't show it as empty.
-            CloseHandle(h);
-            return Err(LoadError::Other);
-        }
-        // The edit control tops out around 2^31 chars; refuse anything larger,
-        // or anything there isn't memory for.
+        let mut f = File { h, size: 0 };
+        // Not a regular file (a device, say): don't show it as empty.
+        if unsafe { GetFileSizeEx(h, &mut f.size) } == 0 || f.size < 0 { return Err(LoadError::Other); }
+        Ok(f)
+    }
+
+    /// Up to `n` bytes from byte `at`: fewer only at the end of the file.
+    /// `TooLarge` if there isn't memory for them.
+    pub fn read(&self, at: u64, n: usize) -> Result<Vec<u8>, LoadError> {
         let mut buf: Vec<u8> = Vec::new();
-        if size > max || buf.try_reserve_exact(size as usize).is_err() {
-            CloseHandle(h);
-            return Err(LoadError::TooLarge);
-        }
+        if buf.try_reserve_exact(n).is_err() { return Err(LoadError::TooLarge); }
         let mut total = 0usize;
-        while total < size as usize {
-            let want = ((size as usize - total).min(1 << 30)) as u32;
+        while total < n {
+            let want = (n - total).min(1 << 30) as u32;
             let mut got = 0u32;
-            if ReadFile(h, buf.as_mut_ptr().add(total), want, &mut got, null_mut()) == 0 {
-                CloseHandle(h);
-                return Err(LoadError::Other);
-            }
+            // An OVERLAPPED, whose third field is where to read.
+            let mut ov = [0u64, 0, at + total as u64, 0];
+            if unsafe { ReadFile(self.h, buf.as_mut_ptr().add(total), want, &mut got, ov.as_mut_ptr().cast()) } == 0
+                && unsafe { GetLastError() } != ERROR_HANDLE_EOF { return Err(LoadError::Other); }
             if got == 0 { break; }
             total += got as usize;
         }
-        buf.set_len(total);
-        CloseHandle(h);
+        unsafe { buf.set_len(total) };
         Ok(buf)
     }
+}
+
+/// `path`'s contents, refusing a file larger than `max` bytes as `TooLarge`.
+pub fn read_file_max(path: &[u16], max: i64) -> Result<Vec<u8>, LoadError> {
+    let f = File::open(path)?;
+    if f.size > max { return Err(LoadError::TooLarge); }
+    f.read(0, f.size as usize)
 }
 
 pub fn detect(b: &[u8]) -> Encoding {
@@ -95,36 +104,53 @@ fn memchr0(b: &[u8]) -> bool { b.iter().take(4096).any(|&c| c == 0) }
 /// as in the original; otherwise the edit control would stop at the first
 /// one and saving would truncate the file.
 pub fn decode(b: &[u8], enc: Encoding) -> Vec<u16> {
-    let mut v = match enc {
-        Encoding::Utf16Le | Encoding::Utf16Be => {
-            let le = enc == Encoding::Utf16Le;
-            let bom: &[u8] = if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] };
-            let body = b.strip_prefix(bom).unwrap_or(b);
-            let mut v: Vec<u16> = Vec::with_capacity(body.len() / 2 + 1);
-            if le {
-                v.extend(body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
-            } else {
-                v.extend(body.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])));
-            }
-            v
-        }
-        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Ansi => {
-            let body = if enc == Encoding::Utf8Bom { b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b) } else { b };
-            let cp = if enc == Encoding::Ansi { CP_ACP } else { CP_UTF8 };
-            mb_to_wide(cp, body)
-        }
-    };
-    crate::logic::nul_to_space(&mut v);
+    let mut v = decode_part(&b[bom_len(b, enc)..], enc);
     v.push(0);
     v
 }
+
+/// The length of the byte order mark `b` starts with, if it is `enc`'s.
+pub fn bom_len(b: &[u8], enc: Encoding) -> usize {
+    let bom: &[u8] = match enc {
+        Encoding::Utf16Le => &[0xFF, 0xFE],
+        Encoding::Utf16Be => &[0xFE, 0xFF],
+        Encoding::Utf8Bom => &[0xEF, 0xBB, 0xBF],
+        Encoding::Utf8 | Encoding::Ansi => &[],
+    };
+    if b.starts_with(bom) { bom.len() } else { 0 }
+}
+
+/// `decode` for bytes from anywhere in a file: no byte order mark is
+/// removed and no NUL added (there is room for one).
+pub fn decode_part(b: &[u8], enc: Encoding) -> Vec<u16> {
+    let mut v = match enc {
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            let mut v: Vec<u16> = Vec::with_capacity(b.len() / 2 + 1);
+            if enc == Encoding::Utf16Le {
+                v.extend(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
+            } else {
+                v.extend(b.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])));
+            }
+            v
+        }
+        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Ansi => mb_to_wide(if enc == Encoding::Ansi { CP_ACP } else { CP_UTF8 }, b),
+    };
+    crate::logic::nul_to_space(&mut v);
+    v
+}
+
+/// The ANSI code page is UTF-8 (a Windows setting).
+pub fn acp_is_utf8() -> bool { unsafe { GetACP() == CP_UTF8 } }
+
+/// `c` starts a two-byte character of the ANSI code page.
+pub fn is_lead_byte(c: u8) -> bool { unsafe { IsDBCSLeadByte(c) != 0 } }
 
 /// Without the terminating NUL.
 fn mb_to_wide(cp: u32, s: &[u8]) -> Vec<u16> {
     if s.is_empty() { return Vec::new(); }
     unsafe {
         // Converting in one call is fastest, but the API takes i32 lengths;
-        // anything we accept already fits (size is capped in read_file).
+        // anything we accept already fits (size is capped by MAX_FILE_SIZE).
         let len = s.len().min(i32::MAX as usize) as i32;
         let n = MultiByteToWideChar(cp, 0, s.as_ptr(), len, null_mut(), 0).max(0);
         let mut v: Vec<u16> = Vec::with_capacity(n as usize + 1);

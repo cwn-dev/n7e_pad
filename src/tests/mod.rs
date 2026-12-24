@@ -3,12 +3,15 @@
 //!
 //! - `unit`: example-based tests of `logic`, `text`, `settings` and helpers.
 //! - `history`: the undo history (`undo.rs`), examples and a property test.
+//! - `sections`: large files' sections, line index and search (`sections.rs`),
+//!   against the same file read whole; examples and property tests.
 //! - `fuzz`: randomised property tests. They run a few thousand cases by
 //!   default; set `N7E_FUZZ_ITERS` for a longer run and `N7E_FUZZ_SEED`
 //!   (a number, or `random`) to change or reproduce a run.
 
 mod fuzz;
 mod history;
+mod sections;
 mod unit;
 
 /// UTF-16 from a `&str`, without a terminator.

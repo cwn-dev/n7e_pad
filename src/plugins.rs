@@ -54,6 +54,8 @@ static HOST: HostApi = HostApi {
     doc_selection_top: h_doc_selection_top,
     open_doc: h_open_doc,
     tabs_to_spaces: h_tabs_to_spaces,
+    first_line: h_first_line,
+    load_line: h_load_line,
 };
 
 /// The first command id of plugin menus; the k-th menu added gets 256 from
@@ -161,7 +163,10 @@ fn guarded<R>(f: impl FnOnce() -> R) -> R {
     app().in_plugin = false;
     app().sel_follows = false;
     unlock_text();
+    let said = app().note_later.take();
     if core::mem::take(&mut app().loaded_in_plugin) { document_loaded(); }
+    large::follow();
+    if let Some(s) = said { note(&s); }
     r
 }
 
@@ -316,6 +321,21 @@ extern "C" fn h_line_ending(_: *mut c_void) -> Utf16 { Utf16::new(eol_str()) }
 
 extern "C" fn h_tabs_to_spaces(_: *mut c_void) -> bool { app().s.tabs_to_spaces }
 
+/// How many lines of the file come before the text, and in all.
+extern "C" fn h_first_line(_: *mut c_void, lines: *mut usize) -> usize {
+    let (first, all) = match large::lines() {
+        None => (Some(0), 0),
+        Some((n, _)) => (large::first_line(), n),
+    };
+    if !lines.is_null() { unsafe { *lines = all as usize }; }
+    first.map_or(usize::MAX, |n| n as usize)
+}
+
+extern "C" fn h_load_line(_: *mut c_void, line: usize, extend: bool) -> usize {
+    unlock_text();
+    large::load_line(line as u64, extend).unwrap_or(usize::MAX)
+}
+
 extern "C" fn h_visible_lines(_: *mut c_void) -> usize {
     let a = app();
     let mut rc = RECT::default();
@@ -324,6 +344,7 @@ extern "C" fn h_visible_lines(_: *mut c_void) -> usize {
 }
 
 extern "C" fn h_replace(_: *mut c_void, s: usize, e: usize, t: Utf16) {
+    if view_only() { return; }
     // Copy first, as the new text may point into the buffer being replaced,
     // with room for replace_sel's NUL, and without aborting if memory is short.
     let src = unsafe { t.as_slice() };
@@ -449,7 +470,8 @@ extern "C" fn h_switch_doc(_: *mut c_void, i: usize) {
 static NO_TEXT: [u16; 1] = [0];
 
 extern "C" fn h_doc_text(ctx: *mut c_void, i: usize) -> Utf16 {
-    if i >= app().docs.len() { return Utf16::EMPTY; }
+    // A large file's control holds only a section: that must never be kept as the document.
+    if i >= app().docs.len() || doc_large(i).is_some() { return Utf16::EMPTY; }
     let e = doc_edit(i);
     let len = unsafe { GetWindowTextLengthW(e) }.max(0) as usize;
     if len == 0 { return Utf16 { ptr: NO_TEXT.as_ptr(), len: 0 }; }
@@ -468,7 +490,7 @@ fn doc_state(i: usize) -> (Encoding, Option<text::Stamp>) {
 }
 
 extern "C" fn h_doc_encoding(_: *mut c_void, i: usize) -> u32 {
-    if i < app().docs.len() { filedlg::picker_id(doc_state(i).0) } else { ENCODING_DETECT }
+    if i < app().docs.len() && !doc_large(i).is_some_and(|l| l.unsure()) { filedlg::picker_id(doc_state(i).0) } else { ENCODING_DETECT }
 }
 
 extern "C" fn h_doc_stamp(_: *mut c_void, i: usize, out: *mut Stamp) -> bool {
@@ -480,14 +502,10 @@ extern "C" fn h_doc_stamp(_: *mut c_void, i: usize, out: *mut Stamp) -> bool {
 
 extern "C" fn h_doc_selection_top(_: *mut c_void, i: usize, anchor: *mut usize, caret: *mut usize, top: *mut usize) {
     if i >= app().docs.len() { return; }
-    let h = doc_edit(i);
-    let (mut a, mut b) = (0u32, 0u32);
-    unsafe { send(h, EM_GETSEL, &mut a as *mut u32 as usize, &mut b as *mut u32 as isize) };
-    let at = unsafe { send(h, EM_GETCARETINDEX, 0, 0) } as usize;
-    let t = unsafe { send(h, EM_GETFIRSTVISIBLELINE, 0, 0) }.max(0) as usize;
-    // The caret is at one end; the anchor is the other.
-    let (s, e) = (a as usize, b as usize);
-    let (an, ca) = if at == s && s != e { (e, s) } else { (s, e) };
+    let (an, ca, t) = match large::place(i) {
+        Some((an, ca, t)) => (an as usize, ca as usize, t as usize),
+        None => selection_top(doc_edit(i)),
+    };
     unsafe {
         if !anchor.is_null() { *anchor = an; }
         if !caret.is_null() { *caret = ca; }

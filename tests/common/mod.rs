@@ -139,6 +139,7 @@ extern "system" {
     fn CreateFileMappingW(file: isize, sa: *mut std::ffi::c_void, protect: u32, hi: u32, lo: u32, name: *const u16) -> isize;
     fn MapViewOfFile(map: isize, access: u32, hi: u32, lo: u32, n: usize) -> *mut std::ffi::c_void;
     fn UnmapViewOfFile(view: *const std::ffi::c_void) -> i32;
+    fn LockFile(file: isize, from: u32, from_hi: u32, len: u32, len_hi: u32) -> i32;
     fn CloseHandle(h: isize) -> i32;
     fn GetShortPathNameW(path: *const u16, out: *mut u16, n: u32) -> u32;
     fn GetLongPathNameW(path: *const u16, out: *mut u16, n: u32) -> u32;
@@ -363,7 +364,9 @@ pub fn process_windows(pid: u32) -> Vec<(HWND, String, bool)> {
 
 pub fn send(h: HWND, m: u32, w: usize, l: isize) -> usize {
     let mut r = 0usize;
-    let ok = unsafe { SendMessageTimeoutW(h, m, w, l, SMTO_ABORTIFHUNG, TIMEOUT.as_millis() as u32, &mut r) };
+    // Not SMTO_ABORTIFHUNG: after 5 s of work on a busy machine it came back as
+    // if answered, with the window still at it.
+    let ok = unsafe { SendMessageTimeoutW(h, m, w, l, 0 /* SMTO_NORMAL */, TIMEOUT.as_millis() as u32, &mut r) };
     assert!(ok != 0, "window {h:#x} did not answer message {m:#x}: hung or gone");
     r
 }
@@ -474,6 +477,17 @@ fn icacls(dir: &Path, args: &[&str]) {
     assert!(out.status.success(), "icacls {args:?}: {}", String::from_utf8_lossy(&out.stdout));
 }
 
+/// Part of a file that no other process can read, until dropped.
+pub struct RangeLock(std::fs::File);
+
+impl RangeLock {
+    pub fn new(p: &Path, from: u32, len: u32) -> RangeLock {
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(p).unwrap();
+        assert_ne!(unsafe { LockFile(f.as_raw_handle() as isize, from, 0, len, 0) }, 0);
+        RangeLock(f)
+    }
+}
+
 /// A running n7e_pad.exe.
 pub struct Pad {
     pub child: Child,
@@ -535,9 +549,8 @@ impl Pad {
 
     /// The edit control shown (id 15, as in the original); background documents' have id 0.
     pub fn edit(&self) -> HWND {
-        let e = unsafe { GetDlgItem(self.hwnd, 15) };
-        assert!(e != 0, "no edit control");
-        e
+        // For a moment, while another document is being shown, none has the id.
+        wait_for("the edit control", || Some(unsafe { GetDlgItem(self.hwnd, 15) }).filter(|&e| e != 0))
     }
 
     pub fn text(&self) -> String { get_text(self.edit()) }

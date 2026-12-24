@@ -104,7 +104,7 @@ pub struct HostApi {
     pub ctx: *mut c_void,
 
     // ---- read
-    /// The whole document. Valid only until the plugin changes the text or
+    /// The whole document (or a section: see `first_line`). Valid only until the plugin changes the text or
     /// its callback returns, whichever comes first.
     pub text: extern "C" fn(ctx: *mut c_void) -> Utf16,
     /// The caret position (the moving end of the selection).
@@ -216,6 +216,27 @@ pub struct HostApi {
     /// config file turns it off. A plugin that indents lines itself should
     /// follow it; a Tab typed through `call_edit` already does.
     pub tabs_to_spaces: extern "C" fn(ctx: *mut c_void) -> bool,
+    // ---- large files (added later: check `size`). A file over the
+    // `large_file_mb` preference opens for viewing only, and the edit control
+    // holds only a section of it: `text` is that section, and positions are
+    // in it. The host changes the section between callbacks as the view nears
+    // its end. `replace` and every other change does nothing but tell the
+    // user; `save` returns false; `doc_text` can't be read (a null `ptr`);
+    // `doc_selection_top`, and `open_doc` for such a file, use byte offsets
+    // in the file instead.
+    /// How many lines of the file come before `text`: 0 unless the document
+    /// is a large file, `usize::MAX` while they are still being counted.
+    /// `*lines` (unless null) is set to the lines counted so far in the whole
+    /// file, or 0 if it isn't a large one.
+    pub first_line: extern "C" fn(ctx: *mut c_void, lines: *mut usize) -> usize,
+    /// In a large file, change the section to the one holding line `line` of
+    /// the file (from 0; past the last, the last) and return where that line
+    /// starts in the new `text`. The caret goes there if the section changed;
+    /// with `extend` the selection's anchor stays, as far as it is still
+    /// loaded. `usize::MAX`, with nothing changed, if it isn't a large file or
+    /// the line can't be found (yet): the user has been told why. (Added
+    /// later than `first_line`: check `size`.)
+    pub load_line: extern "C" fn(ctx: *mut c_void, line: usize, extend: bool) -> usize,
 }
 
 /// A file's last-write time (a `FILETIME` as one number) and size in bytes,

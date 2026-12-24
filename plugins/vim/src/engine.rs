@@ -68,6 +68,9 @@ pub enum Effect {
     Wrap(bool),
     /// Line numbers: 'number', 'relativenumber'.
     Numbers(bool, bool),
+    /// In a part of a file (`Vim::part`), go to this line of the whole file,
+    /// from 0 (`usize::MAX`: the last): the adapter has it loaded, then calls `at_line`.
+    Line(usize),
     /// Put this text on the Windows clipboard (`"+y`, `"+d`; Ctrl+C and Ctrl+X in Visual mode).
     Clip(Vec<u16>),
 }
@@ -184,6 +187,9 @@ pub struct Vim {
     /// adapter sets it from the host's `tabs_to_spaces` preference, which the
     /// host's own Tab (Insert mode's) follows too.
     pub expandtab: bool,
+    /// The text is only a part of the file (a large one, for viewing only), so
+    /// `G`, `gg` and `:12` are the adapter's to do (`Effect::Line`).
+    pub part: bool,
 }
 
 // ---------------------------------------------------------------- text helpers
@@ -481,6 +487,19 @@ fn parse_count(k: &[u16], i: &mut usize) -> Option<usize> {
     } else { None }
 }
 
+/// The line of the whole file that `G` or `gg` goes to, from 0; None for any
+/// other motion. `count` stops at `MAX_COUNT`, which a large file can have
+/// more lines than, so the digits that begin `k` count for themselves.
+fn file_line(m: Motion, k: &[u16], count: Option<usize>) -> Option<usize> {
+    if !matches!(m, Motion::FirstLine | Motion::LastLine) { return None; }
+    let typed = k.iter().take_while(|&&c| (b'0' as u16..=b'9' as u16).contains(&c))
+        .fold(0usize, |n, &c| n.saturating_mul(10).saturating_add((c - b'0' as u16) as usize));
+    Some(match count {
+        Some(n) => n.max(typed).saturating_sub(1),
+        None => if m == Motion::LastLine { usize::MAX } else { 0 },
+    })
+}
+
 /// The character typed at `k[i]` as a code point, and the index after it;
 /// None until both halves of a surrogate pair have arrived.
 fn key_char(k: &[u16], i: usize) -> Option<(u32, usize)> {
@@ -578,7 +597,7 @@ impl Vim {
             search_word: false, cmdline: None, cmd_op: None, msg: String::new(), rec: None,
             last_change: Vec::new(), replaying: false, last_visual: (0, 0),
             rep: Vec::new(), rep_at: 0, rep_count: 1, rep_high: 0,
-            number: false, relative: false, ignorecase: false, smartcase: false, expandtab: false,
+            number: false, relative: false, ignorecase: false, smartcase: false, expandtab: false, part: false,
         }
     }
 
@@ -680,6 +699,20 @@ impl Vim {
         let (s, e) = self.vrange(t);
         if (if self.cur >= self.anchor { (s, e) } else { (e, s) }) == (anchor, caret) { return; }
         if caret > anchor { self.anchor = anchor; self.cur = prev_char(t, caret); } else { self.anchor = prev_char(t, anchor); self.cur = caret; }
+    }
+
+    /// The line `Effect::Line` asked for is loaded: it is the one `at` is on
+    /// in `t`, now that part of the file, and the selection's anchor is at
+    /// `anchor`. What to select, as `Effect::Select` has it.
+    pub fn at_line(&mut self, t: &[u16], at: usize, anchor: usize) -> (usize, usize) {
+        self.want_col = None;
+        let p = clamp(t, first_nonblank(t, at));
+        if !matches!(self.mode, Mode::Visual | Mode::VisualLine) { return (p, p); }
+        // A selection made backwards ends after its anchor's character.
+        self.anchor = if self.cur >= self.anchor { anchor } else { prev_char(t, anchor) };
+        self.cur = p;
+        let (s, e) = self.vrange(t);
+        if self.cur >= self.anchor { (s, e) } else { (e, s) }
     }
 
     pub fn feed(&mut self, k: u16, c: &Ctx) -> Out {
@@ -893,6 +926,10 @@ impl Vim {
         match parse_motion(k, i, false) {
             Parse::More => return None,
             Parse::Done(m, _) => {
+                if let Some(n) = file_line(m, k, count1).filter(|_| self.part) {
+                    out.effects.push(Effect::Line(n));
+                    return Some(false);
+                }
                 let count = count1.unwrap_or(1);
                 if let Some((_, b, _)) = self.motion(m, t, cur, count, count1, false) {
                     let p = clamp(t, b);
@@ -1556,6 +1593,10 @@ impl Vim {
         match parse_motion(k, i, false) {
             Parse::More => return None,
             Parse::Done(m, _) => {
+                if let Some(n) = file_line(m, k, count).filter(|_| self.part) {
+                    out.effects.push(Effect::Line(n));
+                    return Some(false);
+                }
                 if let Some((_, b, _)) = self.motion(m, t, self.cur, n, count, false) { self.cur = clamp(t, b); }
                 self.show_visual(t, out);
                 return Some(false);
@@ -1732,6 +1773,11 @@ impl Vim {
             (&rest[..p], rest[p..].trim_start())
         };
         match name {
+            // `:12` and `:$` are lines of the file. shortcut: `:.+5` and ranges count
+            // within the part; when large files can be edited, number them from `first_line`.
+            "" if self.part && (s == "$" || !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) => {
+                out.effects.push(Effect::Line(if s == "$" { usize::MAX } else { s.parse::<usize>().unwrap_or(usize::MAX).saturating_sub(1) }));
+            }
             "" => {
                 if let Some((_, l)) = range {
                     let p = first_nonblank(t, line_index(t, l));
@@ -1892,6 +1938,8 @@ mod tests {
                     Effect::Save => self.saved = true,
                     Effect::Quit(f) => self.quit = Some(f),
                     Effect::SaveQuit => { self.saved = true; self.quit = Some(false); }
+                    // All of it is loaded here.
+                    Effect::Line(n) => (self.anchor, self.caret) = self.v.at_line(&self.t, line_index(&self.t, n), self.anchor),
                     Effect::Clip(t) => self.clip = t,
                     _ => {}
                 }
@@ -2226,6 +2274,33 @@ mod tests {
         assert_eq!(b.at(), 4);
         let b = run("(a [b] c)", "%");
         assert_eq!(b.at(), 8);
+    }
+
+    /// In a part of a large file, the lines `G`, `gg` and `:12` name are the
+    /// whole file's, so the adapter goes there. With all of the file loaded
+    /// that comes to what the engine does by itself, selections included.
+    #[test] fn lines_of_a_file_loaded_in_part() {
+        let part = |s: &str, keys: &str| {
+            let mut b = Buf::new(s);
+            b.v.part = true;
+            b.keys(keys);
+            b
+        };
+        for keys in ["G", "Ggg", "3G", "2gg", "9G", ":3<CR>", ":$<CR>", ":0<CR>", "jvG", "jvgg", "jVG", "jVgg", "jlvhG", "jlvhgg", "Gvkgg", "vGgg", "vG3G", "jvGo2G"] {
+            let (a, b) = (run("  1x\n 2x\n  3x\n4x", keys), part("  1x\n 2x\n  3x\n4x", keys));
+            assert_eq!((b.anchor, b.caret, b.v.mode), (a.anchor, a.caret, a.v.mode), "{keys}");
+        }
+        let line = |keys: &str| {
+            let mut v = Vim::new();
+            v.part = true;
+            let mut all = Vec::new();
+            for k in keys.encode_utf16() { all.extend(v.feed(k, &Ctx { t: &[], caret: 0, nl: &[LF], page: 20, clip: &Vec::new }).effects); }
+            all
+        };
+        // Past MAX_COUNT.
+        assert_eq!(line("43860002G"), [Effect::Line(43_860_001)]);
+        assert_eq!(line("G"), [Effect::Line(usize::MAX)]);
+        assert_eq!(line(":43860002\r"), [Effect::Line(43_860_001)]);
     }
 
     #[test] fn ex_commands() {

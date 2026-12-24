@@ -1,0 +1,221 @@
+//! `sections.rs` against the same file read and decoded whole. The property
+//! tests cut small files every few bytes, so every boundary case comes up.
+
+use super::fuzz::{iters, rng};
+use super::Rng;
+use crate::logic;
+use crate::sections::*;
+use crate::text::{self, Encoding};
+use std::sync::Mutex;
+
+const ENCODINGS: [Encoding; 5] = [Encoding::Ansi, Encoding::Utf16Le, Encoding::Utf16Be, Encoding::Utf8, Encoding::Utf8Bom];
+
+/// `b` as a file.
+fn read(b: &[u8]) -> impl Fn(u64, usize) -> Option<Vec<u8>> + '_ {
+    |at, n| { let at = (at as usize).min(b.len()); Some(b[at..(at + n).min(b.len())].to_vec()) }
+}
+
+/// `text` as a file's bytes, byte order mark included.
+fn file(text: &str, enc: Encoding) -> (Vec<u8>, Shape) {
+    let w: Vec<u16> = text.encode_utf16().collect();
+    let b = text::encode(&w, enc).unwrap().0;
+    let s = Shape { enc, body: text::bom_len(&b, enc) as u64, len: b.len() as u64 };
+    (b, s)
+}
+
+fn whole(b: &[u8], s: Shape) -> Vec<u16> { text::decode_part(&b[s.body as usize..], s.enc) }
+
+/// The line (from 0) of each character position of `t`, by counting from the top.
+fn line_at(t: &[u16], i: usize) -> u64 {
+    (0..i).filter(|&k| t[k] == 10 || t[k] == 13 && t.get(k + 1) != Some(&10)).count() as u64
+}
+
+fn index(b: &[u8], s: Shape, step: usize) -> Index {
+    let i = Mutex::new(Index::new(step));
+    scan(&read(b), s, true, &i, &mut || true);
+    i.into_inner().unwrap()
+}
+
+/// Random text: many line breaks of every kind, or few; characters of one to
+/// four UTF-8 bytes (ANSI ones only for ANSI).
+fn text(r: &mut Rng, enc: Encoding, max: usize) -> String {
+    let breaks = r.pick(&[2, 5, 40]);
+    let chars: &[char] = if enc == Encoding::Ansi { &['a', 'b', ' ', 'é', '\t'] } else { &['a', 'b', ' ', 'é', '中', '😀', '\u{FEFF}', 'A'] };
+    (0..r.below(max + 1)).map(|_| if r.chance(breaks) { r.pick(&['\r', '\n', '\n']) } else { r.pick(chars) }).collect()
+}
+
+#[test]
+fn a_section_starts_and_ends_at_lines() {
+    let t: String = (0..100).map(|i| format!("line {i}\r\n")).collect();
+    for enc in ENCODINGS {
+        let (b, s) = file(&t, enc);
+        let (from, part) = section(&read(&b), s, s.len / 2, 256, 64).unwrap();
+        let got = String::from_utf16(&text::decode_part(&part, enc)).unwrap();
+        assert!(from > s.body && got.starts_with("line ") && got.ends_with("\r\n"), "{enc:?}: {got:?}");
+        assert!(part.len() > 128 && part.len() <= 256 + 64, "{enc:?}: {}", part.len());
+        // At the ends of the file it holds them, less than that shows all of it.
+        assert_eq!(section(&read(&b), s, s.body, 256, 64).unwrap().0, s.body);
+        let (from, part) = section(&read(&b), s, s.len, 256, 64).unwrap();
+        assert_eq!(from + part.len() as u64, s.len);
+        assert_eq!(section(&read(&b), s, s.body, 1 << 20, 64).unwrap(), (s.body, b[s.body as usize..].to_vec()));
+    }
+}
+
+/// One line much longer than a section is cut between two characters.
+#[test]
+fn a_long_line_is_cut_between_characters() {
+    for enc in [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf16Be] {
+        let (b, s) = file(&"é中😀".repeat(500), enc);
+        for at in (s.body..s.len).step_by(2) {
+            let (_, part) = section(&read(&b), s, at, 64, 16).unwrap();
+            String::from_utf16(&text::decode_part(&part, enc)).expect("no half pair");
+            assert!(!text::decode_part(&part, enc).contains(&0xFFFD), "{enc:?} at {at}");
+        }
+    }
+}
+
+#[test]
+fn a_file_that_shrank_has_no_section() {
+    let (b, s) = file("abc\n", Encoding::Utf8);
+    let s = Shape { len: s.len + 1, ..s };
+    assert_eq!(section(&read(&b), s, 0, 64, 16), None);
+    assert_eq!(section(&|_, _| None, s, 0, 64, 16), None);
+    assert_eq!(Hunt::new(true, true, 0).step(&read(&b), s, 64, 8, &mut |_, _, _| None), Step::Unreadable);
+    let i = index(&b, s, 2);
+    assert_eq!((i.total, i.lines()), (None, 1), "the scan stops");
+}
+
+#[test]
+fn finds_the_encoding_of_a_cut_file() {
+    let t = "aé中😀".repeat(20);
+    for n in 1..t.len() { assert_eq!(detect(&t.as_bytes()[..n]), Encoding::Utf8, "{n}"); }
+    assert_eq!(detect(b"caf\xE9 au lait"), Encoding::Ansi);
+    assert_eq!(detect(&[0xFF, 0xFE, 65, 0]), Encoding::Utf16Le);
+}
+
+/// Bytes that aren't UTF-8 are found wherever the scan is cut, a character cut
+/// off at the end of the file included; good UTF-8 never is.
+#[test]
+fn the_scan_checks_utf8() {
+    let good = "aé中😀\r\n".repeat(3);
+    for step in (2..20).step_by(2) {
+        let s = |b: &[u8]| Shape { enc: Encoding::Utf8, body: 0, len: b.len() as u64 };
+        assert!(!index(good.as_bytes(), s(good.as_bytes()), step).bad_utf8, "{step}");
+        for i in 0..good.len() {
+            let mut b = good.clone().into_bytes();
+            b[i] = 0xFF;
+            assert!(index(&b, s(&b), step).bad_utf8, "{step} {i}");
+        }
+        let cut = &"abc中".as_bytes()[..5];
+        assert!(index(cut, s(cut), step).bad_utf8, "{step}");
+    }
+}
+
+/// Any section of any file is the same characters as that part of the whole
+/// text, holds the place asked for, and is found again from its bytes.
+#[test]
+fn fuzz_sections() {
+    let mut r = rng("fuzz_sections");
+    for _ in 0..iters() {
+        let enc = r.pick(&ENCODINGS);
+        let (b, s) = file(&text(&mut r, enc, 200), enc);
+        let all = whole(&b, s);
+        let at = s.body + r.below((s.len - s.body) as usize + 1) as u64;
+        let line = 4 * (1 + r.below(8));
+        let (from, part) = section(&read(&b), s, at, 4 * line, line).unwrap();
+        let to = from + part.len() as u64;
+        assert!(s.body <= from && from <= at && at <= to && to <= s.len, "{enc:?} {from} {at} {to}");
+        assert!(at < to || to == s.len, "more to come after it");
+        let t = text::decode_part(&part, enc);
+        let start = units(&b[s.body as usize..from as usize], enc);
+        assert_eq!(all[start..start + t.len()], t[..], "{enc:?} {from}..{to} of {b:?}");
+        assert!(!(all.get(start) == Some(&10) && start > 0 && all[start - 1] == 13), "inside a CR LF");
+        assert_eq!(units(&part, enc), t.len());
+        // Every position there and back; the second half of a pair gives the pair.
+        let u = r.below(t.len() + 1);
+        let i = byte_at(&part, u, enc);
+        let back = units(&part[..i], enc);
+        assert!(back == u || back + 1 == u && t[u] & 0xFC00 == 0xDC00, "{enc:?} {u} {i} {back}");
+    }
+}
+
+/// Bytes that aren't valid in their encoding still map the same way both ways.
+#[test]
+fn fuzz_positions_in_any_bytes() {
+    let mut r = rng("fuzz_positions_in_any_bytes");
+    for _ in 0..iters() {
+        let b: Vec<u8> = (0..r.below(30)).map(|_| r.pick(&[b'a', 0, 0x80, 0xBF, 0xC3, 0xA9, 0xE4, 0xB8, 0xAD, 0xF0, 0x9F, 0x98, 0xED, 0xF4, 0xFF, 10])).collect();
+        for enc in [Encoding::Ansi, Encoding::Utf8] {
+            let n = text::decode_part(&b, enc).len();
+            assert_eq!(units(&b, enc), n);
+            assert_eq!(byte_at(&b, n, enc), b.len(), "{enc:?} {b:X?}");
+            let u = r.below(n + 1);
+            let i = byte_at(&b, u, enc);
+            let back = units(&b[..i], enc);
+            assert!(back == u || back + 1 == u, "{enc:?} {b:X?}: {u} -> {i} -> {back}");
+        }
+    }
+}
+
+/// The index gives the line of any place, and the start of any line, that
+/// counting from the top gives.
+#[test]
+fn fuzz_index() {
+    let mut r = rng("fuzz_index");
+    for _ in 0..iters() {
+        let enc = r.pick(&ENCODINGS);
+        let (b, s) = file(&text(&mut r, enc, 120), enc);
+        let all = whole(&b, s);
+        let step = 2 * (1 + r.below(12));
+        let i = index(&b, s, step);
+        let last = line_at(&all, all.len());
+        assert_eq!((i.total, i.lines(), i.bad_utf8), (Some(last), last + 1, enc != Encoding::Utf8 && enc != Encoding::Utf8Bom && std::str::from_utf8(&b).is_err()));
+        let u = r.below(all.len() + 1);
+        let inside = u > 0 && (all[u - 1] == 13 && all.get(u) == Some(&10) || all.get(u).is_some_and(|c| c & 0xFC00 == 0xDC00));
+        let at = s.body + byte_at(&b[s.body as usize..], u, enc) as u64;
+        if !inside { assert_eq!(i.line_of(&read(&b), s, at), Some(line_at(&all, u)), "{enc:?} step {step}, unit {u} of {all:?}"); }
+        let n = r.below(last as usize + 3) as u64;
+        let want = (0..=all.len()).find(|&u| line_at(&all, u) == n && !(u > 0 && all[u - 1] == 13 && all.get(u) == Some(&10)));
+        assert_eq!(i.line_start(&read(&b), s, n), want.map(|u| s.body + byte_at(&b[s.body as usize..], u, enc) as u64), "{enc:?} step {step}, line {n} of {all:?}");
+    }
+}
+
+/// A search piece by piece finds what one through the whole text does.
+#[test]
+fn fuzz_hunt() {
+    let mut r = rng("fuzz_hunt");
+    for _ in 0..iters() {
+        let enc = r.pick(&ENCODINGS);
+        let (b, s) = file(&text(&mut r, enc, 150), enc);
+        let all = whole(&b, s);
+        // A piece of the text, or something else.
+        let p: Vec<u16> = if all.is_empty() || r.chance(4) { "ab".encode_utf16().collect() } else {
+            let i = r.below(all.len());
+            all[i..(i + 1 + r.below(4)).min(all.len())].to_vec()
+        };
+        // Patterns and carets are whole characters, as the user's are.
+        let whole_chars = |t: &[u16]| String::from_utf16(t).is_ok();
+        let u = r.below(all.len() + 1);
+        if !whole_chars(&p) || !whole_chars(&all[..u]) || u > 0 && all[u - 1] == 13 && all.get(u) == Some(&10) { continue; }
+        let (down, wrap) = (r.chance(2), r.chance(2));
+        let fold = if r.chance(2) { Some(logic::fold_table()) } else { None };
+        let place = |u: usize| s.body + byte_at(&b[s.body as usize..], u, enc) as u64;
+        let want = match logic::find_next(&all, &p, u, u, down, wrap, fold) {
+            Some((i, wrapped)) => Step::Found(place(i), place(i + p.len()), wrapped),
+            None => Step::Missing,
+        };
+        let mut h = Hunt::new(down, wrap, place(u));
+        let size = 8 + r.below(40);
+        let mut n = 0;
+        let got = loop {
+            n += 1;
+            assert!(n < 200, "never ends");
+            assert!(h.percent(s) <= 100);
+            match h.step(&read(&b), s, size, 32, &mut |t, from, _| logic::find_in(t, &p, from, down, fold).map(|i| (i, i + p.len()))) {
+                Step::More => {}
+                end => break end,
+            }
+        };
+        assert_eq!(got, want, "{enc:?} {p:?} from {u} down={down} wrap={wrap} size={size} in {all:?}");
+    }
+}

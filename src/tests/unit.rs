@@ -510,7 +510,7 @@ fn files_round_trip_on_disk() {
                      (Encoding::Utf16Be, "z"), (Encoding::Ansi, "ascii")] {
         let (bytes, _) = text::encode(&w(s), enc).unwrap();
         text::write_file(&wp, &bytes).unwrap();
-        let back = text::read_file(&wp).ok().unwrap();
+        let back = text::read_file_max(&wp, text::MAX_FILE_SIZE).ok().unwrap();
         assert_eq!(back, bytes);
         // Pure ASCII saved as ANSI is indistinguishable from UTF-8, and reads back as UTF-8.
         let expect = if enc == Encoding::Ansi { Encoding::Utf8 } else { enc };
@@ -528,10 +528,10 @@ fn files_round_trip_on_disk() {
 
     // Errors.
     let missing = wide(dir.join("missing.txt").to_str().unwrap());
-    assert_eq!(text::read_file(&missing).err(), Some(text::LoadError::NotFound));
+    assert_eq!(text::read_file_max(&missing, text::MAX_FILE_SIZE).err(), Some(text::LoadError::NotFound));
     let missing_dir = wide(dir.join("no such dir").join("x.txt").to_str().unwrap());
-    assert_eq!(text::read_file(&missing_dir).err(), Some(text::LoadError::NotFound));
-    assert!(text::read_file(&wide(dir.to_str().unwrap())).is_err(), "a directory isn't a file");
+    assert_eq!(text::read_file_max(&missing_dir, text::MAX_FILE_SIZE).err(), Some(text::LoadError::NotFound));
+    assert!(text::read_file_max(&wide(dir.to_str().unwrap()), text::MAX_FILE_SIZE).is_err(), "a directory isn't a file");
     assert!(text::write_file(&missing_dir, b"x").is_err());
 
     std::fs::remove_dir_all(&dir).unwrap();
@@ -610,6 +610,12 @@ fn settings_sanitize_clamps_junk() {
     (s.x, s.y, s.w, s.h) = (-8, -8, 1000, 700);
     s.sanitize();
     assert_eq!((s.x, s.y, s.w, s.h), (-8, -8, 1000, 700), "a maximised-style negative origin is kept");
+
+    for (mb, want) in [(-1, 1), (0, 1), (1, 1), (2047, 2047), (i32::MAX, 2047)] {
+        s.large_file_mb = mb;
+        s.sanitize();
+        assert_eq!(s.large_file_mb, want);
+    }
 }
 
 fn face_of(s: &Settings) -> String {
@@ -621,7 +627,7 @@ fn face_of(s: &Settings) -> String {
 fn config_file_parses_every_setting() {
     let s = Settings::parse(
         "font=Courier New\nfont_size=10.5\nfont_weight=700\nfont_italic=true\nfont_charset=0\n\
-         font_pitch_and_family=2\nword_wrap=true\nstatus_bar=false\ntabs_to_spaces=off\nopen_in_existing_window=no\nwindow_x=-8\nwindow_y=20\n\
+         font_pitch_and_family=2\nword_wrap=true\nstatus_bar=false\ntabs_to_spaces=off\nopen_in_existing_window=no\nlarge_file_mb=100\nwindow_x=-8\nwindow_y=20\n\
          window_width=800\nwindow_height=600\nwindow_maximized=yes\nfind_up=1\nfind_wrap_around=on\nfind_match_case=TRUE\nfind_mode=yes\n");
     assert_eq!(face_of(&s), "Courier New");
     assert_eq!((s.point10, s.weight, s.italic, s.charset, s.pitch), (105, 700, 1, 0, 2));
@@ -629,6 +635,7 @@ fn config_file_parses_every_setting() {
     assert_eq!(s.in_file, (1 << crate::settings::NAMES.len()) - 1, "every name known");
     assert!(Settings::default().tabs_to_spaces, "on unless the file says otherwise");
     assert!(Settings::default().open_in_existing_window, "on unless the file says otherwise");
+    assert_eq!((s.large_file_mb, Settings::default().large_file_mb), (100, 32));
     assert_eq!((s.x, s.y, s.w, s.h), (-8, 20, 800, 600));
     assert!(s.reverse && s.wrap_around && s.match_case && s.find_mode);
     assert!(!s.find_used, "only Find or Replace sets that");

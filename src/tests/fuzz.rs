@@ -407,7 +407,7 @@ fn fuzz_config_file() {
         let any = |r: &mut Rng| if r.chance(3) { r.next() as i32 } else { r.below(3000) as i32 - 1000 };
         if r.chance(2) { s.point10 = any(&mut r); }
         if r.chance(2) { s.x = any(&mut r); s.w = any(&mut r); }
-        if r.chance(2) { s.weight = any(&mut r); }
+        if r.chance(2) { s.weight = any(&mut r); s.large_file_mb = any(&mut r); }
         if r.chance(2) {
             // A face name of any characters but line breaks, and not starting or ending in a space.
             let t: String = String::from_utf16_lossy(&valid_text(&mut r, 20)).chars()

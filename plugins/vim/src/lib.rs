@@ -217,6 +217,9 @@ fn key(k: u16) -> bool {
         st().vim.feed(k, &Ctx { t: &[], caret: 0, nl: &[], page: 1, clip: &clipboard })
     } else {
         st().vim.expandtab = (h.tabs_to_spaces)(h.ctx);
+        let mut lines = 0;
+        (h.first_line)(h.ctx, &mut lines);
+        st().vim.part = lines > 0;
         let nl = unsafe { (h.line_ending)(h.ctx).as_slice() };
         let (t, c, (s, e)) = (text(), caret(), selection());
         st().vim.follow_selection(t, if c == s { e } else { s }, c);
@@ -227,17 +230,27 @@ fn key(k: u16) -> bool {
     let typing = |m| matches!(m, Mode::Insert | Mode::Replace);
     let group = outer && !typing(before) && !out.effects.is_empty();
     if group { (h.undo_group)(h.ctx, true); }
-    for e in out.effects { apply(e); }
+    for e in out.effects {
+        // Refused, nothing was done: don't move the caret, nor say "3 fewer lines".
+        if !apply(e) { st().vim.msg.clear(); break; }
+    }
     if outer && !typing(st().vim.mode) && (group || typing(before)) { (h.undo_group)(h.ctx, false); }
     refresh(Some(before));
     !out.pass
 }
 
-fn apply(e: Effect) {
+/// False if it was an edit that the host refused: a large file can only be
+/// viewed, or there wasn't the memory for it.
+fn apply(e: Effect) -> bool {
     let h = st().host;
     let c = h.ctx;
     match e {
-        Effect::Edit(s, e, t) => (h.replace)(c, s, e, Utf16::new(&t)),
+        Effect::Edit(s, e, t) => {
+            let n = text().len();
+            (h.replace)(c, s, e, Utf16::new(&t));
+            let now = text();
+            return now.len() + (e - s) == n + t.len() && now.get(s..s + t.len()) == Some(&t[..]);
+        }
         Effect::Select(anchor, caret) => set_selection(anchor, caret),
         // As Ctrl+Z and Ctrl+Y: the host gives back the selection, kept highlighted (PR 83).
         Effect::Undo => (h.undo)(c),
@@ -264,8 +277,18 @@ fn apply(e: Effect) {
             let shown = unsafe { SendMessageW((h.edit_window)(c), RegisterWindowMessageA(LINE_NUMBERS_MSG.as_ptr()), flags, 0) };
             if shown == 0 && flags != 0 { st().vim.msg = "Line numbers need plugins\\lines.dll".into(); }
         }
+        Effect::Line(n) => {
+            let visual = matches!(st().vim.mode, Mode::Visual | Mode::VisualLine);
+            let at = (h.load_line)(c, n, visual);
+            if at != usize::MAX {
+                let (c, (s, e)) = (caret(), selection());
+                let (anchor, caret) = st().vim.at_line(text(), at, if c == s { e } else { s });
+                set_selection(anchor, caret);
+            }
+        }
         Effect::Clip(t) => set_clipboard(&t),
     }
+    true
 }
 
 /// Show the mode or command line, and switch caret shape if the mode changed.
