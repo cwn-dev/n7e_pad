@@ -1,6 +1,6 @@
 # Plan: a large-file mode (sections of the file in the edit control)
 
-> **Status (2026-12-23, issue 4): phases 0 and 1 are built.** Files over 32 MB open a section at a time, for viewing only. Phases 2 to 4 (editing and saving, whole-document operations, speed-ups) aren't started. "What phases 0 and 1 built" below says what was done and where it departs from the design further down, which is kept as the plan for the rest; CLAUDE.md §4 "Large files" says how the code works. This is v2 work (`main`) only; `v1` doesn't get it.
+> **Status (2026-12-24, issue 4): phases 0, 1 and 2 are built, and of phase 4 saving from the first change on and sections for smaller files with Word Wrap on.** Files over 32 MB open a section at a time and can be edited and saved. Phase 3 (whole-document operations: Replace All, selections, Vim's search, ranges and operators) isn't started. The two "What … built" sections below say what was done and where it departs from the design further down, which is kept as the plan for the rest; CLAUDE.md §4 "Large files" says how the code works. This is v2 work (`main`) only; `v1` doesn't get it.
 
 Handover for a new Claude session. Read the repo's `CLAUDE.md` first: its build traps (§3), invariants (§4), startup-performance rules (§5), testing setup (§6) and git rules (§8) all apply here.
 
@@ -17,6 +17,17 @@ Where it departs from the design below:
 - **The section** is 1 MB, or 64 KB with Word Wrap on, not 3 MB and 256 KB: setting it takes 35 to 45 ms at either size, which is what the user sees as a hitch every 8,000 lines or so. It is always set whole, with `WM_SETTEXT`.
 - **The scroll bar** goes by bytes, also once the scan is done. Going by lines would only make the thumb jump when it finishes.
 - **NULs** show as spaces, as in every file.
+
+## What phase 2 built
+
+`src/pieces.rs` (the edits), `src/document.rs` (reading, the lock, saving) and the editing half of `src/large.rs`. Where it departs from the design below:
+
+- **A piece table, not dirty blocks:** a list of runs of the file and of text added since. Only what is typed or pasted takes memory, and nothing has to be scanned or cut into blocks first. `sections.rs` reads it as it reads a file, so viewing, Find and Go To needed little change.
+- **Positions** are bytes in the document as Save would write it. Undo keeps what it needs to give back the very bytes, NULs included, so undoing everything gives back the file byte for byte.
+- **The file is locked while it has unsaved edits**, and only then (the user's decision, 2026-12-24): other programs can read it, but not write, rename over or delete it. An edit is refused, saying why, if the file can't be locked or has changed since it was opened. There is no fallback that shares writing.
+- **Save writes from the first changed byte on** (the user's decision, 2026-12-24; it was phase 4). The temporary file holds only those bytes, so the free space needed is the size of that range, not of the file. It is in place before the first byte of the original is overwritten, and its name says where it joins on. If the copy back stops, the document reads from the original's start and the temporary file. Moving the tail in place with only the edits stored was turned down as less reliable.
+- **Sections with Word Wrap** from 256K characters on, for files loaded whole too (phase 4's last item). Their text is held in memory.
+- **The history** is cleared by a save in another encoding, and by one that loses characters in ANSI. A save in the same encoding keeps it.
 
 ## The idea
 
@@ -143,9 +154,9 @@ Details:
 2. **Editing:** dirty blocks, Save through the temporary file, undo in whole-document positions, and the ANSI-loss prompt.
 3. **Whole-document operations:** streaming Replace All, a selection beyond the section, and Vim's search, ranges and operators over the whole document (`G`, `gg` and `:500` came with phase 1).
 4. **Speed-ups:**
-   - save only from the first changed byte onwards (good for appending to logs);
+   - save only from the first changed byte onwards (good for appending to logs) (built with phase 2);
    - tune the section size;
-   - consider sections for smaller files when Word Wrap is on.
+   - consider sections for smaller files when Word Wrap is on (built with phase 2).
 
 Each phase is benchmarked against the commit before it, per CLAUDE.md §5, and gets its own entry there.
 
@@ -179,8 +190,8 @@ The user's (2026-12-23, issue 4): viewing only first is fine; and the limit must
 
 1. **Two modes:** sections only above the size limit.
 2. **Read-only first:** phase 1 ships on its own.
-3. **Locking:** none while viewing. Other programs may write, rename over or delete the file, and a change is asked about as for any file. Open again for phase 2.
+3. **Locking:** none while viewing: other programs may write, rename over or delete the file, and a change is asked about as for any file. Locked against all of those while there are unsaved edits (the user, 2026-12-24).
 4. **Selection beyond the section:** Select All, Copy and any selection cover only the loaded section for now; the status bar says so. Phase 3.
-5. **NULs:** shown as spaces. What saving does with them is still open, for phase 2: keep them in unchanged parts (unlike the original), or spaces everywhere, which means encoding every part again.
+5. **NULs:** shown as spaces. Saving keeps them in what wasn't edited, as all of that is copied byte for byte; what is typed or pasted has none (the default proposed on the issue).
 6. **Plugins:** two new `HostApi` fields: `first_line`, for `lines.dll`, and `load_line`, for Vim's `G`, `gg` and `:500` (the user's wish on trying phase 1, 2026-12-24). The rest of Vim keys work within the section until phase 3.
 7. **Invalid UTF-8 found late by the scan:** the file switches to ANSI and the section is loaded again.

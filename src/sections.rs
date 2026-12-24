@@ -1,7 +1,8 @@
 //! Large files (v2, issue 4), the part with no window state: which bytes of
 //! the file go in the edit control (a section), what a place in its text is
-//! in the file and back, how many lines come before it (`Index`) and
-//! searching the file a piece at a time (`Hunt`). `large.rs` puts it to work.
+//! in the file and back, how many lines the file has (`Index`) and searching
+//! it a piece at a time (`Hunt`). `large.rs` puts it to work. With edits, the
+//! file is what `Pieces` reads as.
 //!
 //! Places in the file are byte offsets. A section, and a piece of a search,
 //! starts and ends between two characters, never between a CR and its LF,
@@ -15,6 +16,9 @@ use std::sync::Mutex;
 /// it can't be read.
 pub type Read<'a> = &'a dyn Fn(u64, usize) -> Option<Vec<u8>>;
 
+/// The text of some bytes read from a place in the file.
+pub type Decode<'a> = &'a dyn Fn(u64, &[u8]) -> Vec<u16>;
+
 const LF: u16 = 10;
 const CR: u16 = 13;
 
@@ -24,10 +28,10 @@ const CR: u16 = 13;
 pub struct Shape { pub enc: Encoding, pub body: u64, pub len: u64 }
 
 /// Bytes to a code unit.
-fn width(enc: Encoding) -> usize { if matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be) { 2 } else { 1 } }
+pub fn width(enc: Encoding) -> usize { if matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be) { 2 } else { 1 } }
 
 /// The code unit at byte `i` of `b`.
-fn unit(b: &[u8], i: usize, enc: Encoding) -> Option<u16> {
+pub fn unit(b: &[u8], i: usize, enc: Encoding) -> Option<u16> {
     match enc {
         Encoding::Utf16Le => Some(u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?])),
         Encoding::Utf16Be => Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?])),
@@ -55,7 +59,7 @@ fn last_line_start(b: &[u8], from: usize, to: usize, enc: Encoding) -> Option<us
 /// shortcut: a double-byte ANSI character (Japanese, Chinese or Korean
 /// Windows) may be cut in two, in a line longer than `LINE` only; walk from
 /// the line's start if that ever shows.
-fn char_start(b: &[u8], i: usize, enc: Encoding) -> usize {
+pub fn char_start(b: &[u8], i: usize, enc: Encoding) -> usize {
     let w = width(enc);
     let mut i = i / w * w;
     let at = |i: usize| unit(b, i, enc);
@@ -159,7 +163,7 @@ fn start(b: &[u8], base: u64, lo: usize, s: Shape) -> usize {
 // ---------------------------------------------------------------- lines
 
 /// The line breaks in `b`: LFs, and CRs with no LF after them.
-fn breaks(b: &[u8], enc: Encoding) -> u64 {
+pub fn breaks(b: &[u8], enc: Encoding) -> u64 {
     if width(enc) == 1 {
         let count = |c: u8| b.iter().filter(|&&x| x == c).count();
         let cr = count(b'\r');
@@ -175,11 +179,12 @@ fn breaks(b: &[u8], enc: Encoding) -> u64 {
     n
 }
 
-/// The line breaks before each `step` bytes of the file, as far as `scan` has got.
+/// The line breaks before each `step` bytes of the file, as far as `scan` has
+/// got. `Pieces` finds lines with it.
 pub struct Index {
-    step: usize,
+    pub step: usize,
     /// `marks[k]`: the breaks before byte `k * step`. A CR LF across it isn't counted yet.
-    marks: Vec<u64>,
+    pub marks: Vec<u64>,
     /// All the breaks, once the whole file has been scanned.
     pub total: Option<u64>,
     /// The file isn't UTF-8 after all.
@@ -189,46 +194,30 @@ pub struct Index {
 impl Index {
     pub fn new(step: usize) -> Index { Index { step, marks: Vec::new(), total: None, bad_utf8: false } }
 
-    /// The lines found so far.
-    pub fn lines(&self) -> u64 { self.total.or(self.marks.last().copied()).unwrap_or(0) + 1 }
+    /// The breaks counted so far.
+    pub fn breaks(&self) -> u64 { self.total.or(self.marks.last().copied()).unwrap_or(0) }
 
-    /// How many line breaks come before byte `at`, which isn't between a CR
-    /// and its LF. None if the scan hasn't got there.
-    pub fn line_of(&self, read: Read, s: Shape, at: u64) -> Option<u64> {
-        if at == s.len { return self.total; }
-        let k = (at / self.step as u64) as usize;
-        let mark = *self.marks.get(k)?;
-        let n = at as usize - k * self.step;
-        let b = read((k * self.step) as u64, n)?;
-        (b.len() == n).then(|| mark + breaks(&b, s.enc))
-    }
-
-    /// The byte where line `n` (from 0) starts; None if there is none that
-    /// far as yet.
-    pub fn line_start(&self, read: Read, s: Shape, n: u64) -> Option<u64> {
-        if n == 0 { return Some(s.body); }
-        let k = self.marks.partition_point(|&m| m < n).checked_sub(1)?;
-        let (w, at) = (width(s.enc), k * self.step);
-        let b = read(at as u64, self.step + w)?;
-        let mut left = n - self.marks[k];
-        let mut i = 0;
-        while let Some(c) = unit(&b, i, s.enc) {
-            i += w;
-            if c == LF || c == CR && unit(&b, i, s.enc) != Some(LF) { left -= 1; }
-            if left == 0 { return Some((at + i) as u64); }
-        }
-        None
+    /// What still holds for a file that is the same as this one before byte `at`: `scan` goes on from there.
+    pub fn up_to(&self, at: u64) -> Index {
+        let n = at.div_ceil(self.step as u64).min(self.marks.len() as u64) as usize;
+        Index { marks: self.marks[..n].to_vec(), ..Index::new(self.step) }
     }
 }
 
 /// Read the whole file, `step` bytes at a time (an even number), into
-/// `index`; with `check`, note there if it isn't UTF-8. `go_on` is called
+/// `index`, or what is missing there; with `check`, note there if it isn't
+/// UTF-8 (`index` must then be a new one). `go_on` is called
 /// after each step and stops the scan by returning false. Ends early if the
 /// file can't be read or has become shorter.
 pub fn scan(read: Read, s: Shape, check: bool, index: &Mutex<Index>, go_on: &mut dyn FnMut() -> bool) {
-    let step = index.lock().unwrap().step;
+    let (step, mut total, mut at) = {
+        let mut i = index.lock().unwrap();
+        // From the last mark on: its own is added again below.
+        let last = i.marks.pop().unwrap_or(0);
+        (i.step, last, (i.marks.len() * i.step) as u64)
+    };
     let w = width(s.enc);
-    let (mut at, mut total, mut was_cr, mut utf8, mut tail) = (0, 0, false, check, Vec::new());
+    let (mut was_cr, mut utf8, mut tail) = (false, check, Vec::new());
     while at < s.len {
         let n = ((s.len - at) as usize).min(step);
         let Some(b) = read(at, n).filter(|b| b.len() == n) else { return };
@@ -315,7 +304,7 @@ impl Hunt {
     /// text's length, so that an empty match at the end counts); `fresh` on
     /// the first call. Matches up to `more` bytes long are found whole, one
     /// longer than that may come out cut short.
-    pub fn step(&mut self, read: Read, s: Shape, size: usize, more: usize,
+    pub fn step(&mut self, read: Read, decode: Decode, s: Shape, size: usize, more: usize,
                 find: &mut dyn FnMut(&[u16], usize, bool) -> Option<(usize, usize)>) -> Step {
         let (lo, hi) = if self.down { (self.at, (self.at + size as u64).min(s.len)) }
                        else { (self.at.saturating_sub(size as u64).max(s.body), self.at) };
@@ -328,7 +317,7 @@ impl Hunt {
         // text after `hi`, for a match that starts before it.
         let from = start(&b, base, lo.saturating_sub(1), s).min(lo);
         let to = if base + b.len() as u64 == s.len { b.len() } else { char_start(&b, b.len() - 4, s.enc).max(hi) };
-        let text = text::decode_part(&b[from..to], s.enc);
+        let text = decode(base + from as u64, &b[from..to]);
         let first = units(&b[from..lo], s.enc);
         let last = text.len() - units(&b[hi..to], s.enc);
         let (at_top, at_end) = (base + lo as u64 <= s.body, base + hi as u64 >= s.len);

@@ -55,6 +55,119 @@ fn monkey() { run(false); }
 #[test]
 fn monkey_vim() { run(true); }
 
+/// A large file, of which the app has only a part and its edits: saving must
+/// write the whole document, checked by undoing everything and saving again,
+/// which must give the file as it was, NULs and lone line breaks included;
+/// and by redoing as much. Word Wrap comes and goes meanwhile.
+#[test]
+fn monkey_large() { run_large(false); }
+#[test]
+fn monkey_large_vim() { run_large(true); }
+
+fn run_large(vim: bool) {
+    let steps: usize = std::env::var("N7E_MONKEY_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500) / 6;
+    let seed = seed();
+    let mut r = Rng(seed ^ 0x1A26E);
+    println!("monkey_large: N7E_FUZZ_SEED={seed:#x} N7E_MONKEY_STEPS={} vim={vim}", steps * 6);
+
+    let d = TempDir::new("monkey_large");
+    let mut start = Vec::new();
+    // Of uneven lengths, with each kind of line break, and bytes that aren't text. Those only after
+    // what the encoding is told from, and never late enough to turn it: forced below.
+    let ansi = r.below(3) == 0;
+    while start.len() < 1_600_000 {
+        let n = start.len();
+        // Rarely, as the control takes several times as long to lay these out.
+        let other = if r.below(16) == 0 { "é中😀 word (a [b])\t" } else { "word (a [b], \"c\")\t " };
+        start.extend(format!("{n:07} ").bytes().chain(other.bytes()).take(8 + r.below(26)));
+        // Cut characters are left only in an ANSI file.
+        if !ansi { while std::str::from_utf8(&start[n..]).is_err() { start.pop(); } }
+        if n > 100_000 && r.below(4) == 0 { start.push(0); }
+        for _ in 0..if r.below(200) == 0 { 3000 } else { r.below(40) } { start.push(b'a' + r.below(26) as u8); }
+        start.extend_from_slice([&b"\r\n"[..], b"\n", b"\r", b"\r\n\r\n"][r.below(4)]);
+    }
+    if ansi { start.insert(0, 0xE9); }
+    let p = d.file("large.txt", &start);
+    let key = new_key();
+    config_set(&key, "large_file_mb", "1");
+    let install = if vim { Some(Install::with_vim("monkey_large_exe")) } else { None };
+    let args = format!("\"{}\"", p.display());
+    let mut pad = match &install {
+        Some(i) => i.launch(&args, Some(&key)),
+        None => Pad::launch_with_key(&args, Some(&key)),
+    };
+    pad.wait_visible();
+    let scroll = |pad: &Pad, code: usize| send(pad.hwnd, 0x0115, code, child_of_class(pad.hwnd, "ScrollBar").expect("large"));
+
+    let mut saved = 0;
+    for step in 0..steps {
+        let e = pad.edit();
+        match r.below(12) {
+            0..=4 => {
+                let c = if vim && r.below(3) != 0 { VIM_CHARS[r.below(VIM_CHARS.len())] } else if r.below(8) == 0 { '😀' } else { CHARS[r.below(CHARS.len())] };
+                let mut buf = [0u16; 2];
+                for u in c.encode_utf16(&mut buf) { send(e, WM_CHAR, *u as usize, 1); }
+            }
+            5 | 6 => { send(e, WM_KEYDOWN, VK_KEYS[r.below(VK_KEYS.len())], 1); }
+            7 => {
+                // Anywhere, mostly near the ends of what is loaded.
+                let n = send(e, WM_GETTEXTLENGTH, 0, 0);
+                let a = match r.below(4) { 0 => r.below(60), 1 => n.saturating_sub(r.below(60)), _ => r.below(n + 1) };
+                let b = if r.below(2) == 0 { a } else { a + r.below(200) };
+                pad.set_sel(a, b as isize);
+            }
+            // Not Select All: Word Wrap's part of the file would be gone in one step.
+            8 => pad.command([IDM_UNDO, IDM_REDO, IDM_DELETE, IDM_TIMEDATE, IDM_OUTDENT, IDM_UNDO][r.below(6)]),
+            9 => match r.below(8) { 0 => pad.command(IDM_WRAP), 1 => { scroll(&pad, 6); } 2 => { scroll(&pad, 7); } i => { for _ in 0..i * 10 { scroll(&pad, 2 + r.below(2)); } } },
+            10 => pad.type_text(&(0..r.below(30)).map(|_| CHARS[r.below(5)]).collect::<String>()),
+            _ if r.below(20) == 0 => { pad.command_async(IDM_SAVE); saved += answered(&pad); }
+            _ => {}
+        }
+        if step % 50 == 0 || step + 1 == steps {
+            assert!(pad.alive(), "step {step}: process died (seed {seed:#x})");
+            assert!(pad.responsive(), "step {step}: UI hung (seed {seed:#x})");
+            assert!(!pad.has_message_box(), "step {step}: unexpected message box (seed {seed:#x})");
+        }
+    }
+
+    pad.type_text("\u{1b}");
+    pad.command_async(IDM_SAVE);
+    // A save in ANSI that lost characters starts the history again.
+    let lossy = saved + answered(&pad) > 0;
+    let end = std::fs::read(&p).unwrap();
+    let mut n = 0;
+    while pad.can_undo() { pad.command(IDM_UNDO); n += 1; }
+    pad.command_async(IDM_SAVE);
+    let lossy = lossy || answered(&pad) > 0;
+    if !lossy { assert!(std::fs::read(&p).unwrap() == start, "undoing everything and saving doesn't give back the file (seed {seed:#x})"); }
+    for _ in 0..n { pad.command(IDM_REDO); }
+    pad.command_async(IDM_SAVE);
+    let lossy = lossy || answered(&pad) > 0;
+    if !lossy { assert!(std::fs::read(&p).unwrap() == end, "redoing what was undone and saving doesn't give back the end (seed {seed:#x})"); }
+    // And what is on the screen is what the file has there.
+    let shown = pad.text().replace('\0', " ").into_bytes();
+    let file = std::fs::read(&p).unwrap().iter().map(|&b| if b == 0 { b' ' } else { b }).collect::<Vec<_>>();
+    if !ansi { assert!(shown.is_empty() || file.windows(shown.len()).any(|w| w[0] == shown[0] && w == shown), "the section isn't what was saved (seed {seed:#x})"); }
+    pad.close_discarding();
+    config_delete(&key);
+}
+
+/// Wait until a posted Save is done, saying to save as ANSI all the same if it asks: 1 if it did.
+fn answered(pad: &Pad) -> usize {
+    let done = std::cell::Cell::new(0);
+    wait_for("saved", || {
+        if let Some(h) = pad.find_dialog("n7e_pad") {
+            let said = get_text(dlg_item(h, 0xFFFF));
+            assert!(said.contains("can't be saved in the ANSI encoding"), "{said}");
+            pad.press(h, IDNO);
+            wait_for("answered", || (pad.find_dialog("n7e_pad") != Some(h)).then_some(()));
+            done.set(1);
+        }
+        (!pad.modified()).then_some(())
+    });
+    done.get()
+}
+
 fn run(vim: bool) {
     let steps: usize = std::env::var("N7E_MONKEY_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);
     let seed = seed();

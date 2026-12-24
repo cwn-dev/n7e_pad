@@ -23,7 +23,7 @@ impl Encoding {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum LoadError { NotFound, AccessDenied, Other, TooLarge }
+pub enum LoadError { NotFound, AccessDenied, InUse, Other, TooLarge }
 
 /// Largest file we will open, in bytes.
 pub const MAX_FILE_SIZE: i64 = 0x7FFF_FFFE;
@@ -37,13 +37,20 @@ impl Drop for File {
 
 impl File {
     /// `path` is NUL-terminated.
-    pub fn open(path: &[u16]) -> Result<File, LoadError> {
-        let h = unsafe { CreateFileW(path.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                     null_mut(), OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, 0) };
+    pub fn open(path: &[u16]) -> Result<File, LoadError> { File::share(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE) }
+
+    /// Open it so that other programs can only read it: they can't write,
+    /// rename or delete it until this is dropped. `InUse` if one has it open
+    /// for that already.
+    pub fn lock(path: &[u16]) -> Result<File, LoadError> { File::share(path, FILE_SHARE_READ) }
+
+    fn share(path: &[u16], share: u32) -> Result<File, LoadError> {
+        let h = unsafe { CreateFileW(path.as_ptr(), GENERIC_READ, share, null_mut(), OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, 0) };
         if h == INVALID_HANDLE_VALUE {
             return Err(match unsafe { GetLastError() } {
                 ERROR_FILE_NOT_FOUND | 3 => LoadError::NotFound,
                 ERROR_ACCESS_DENIED => LoadError::AccessDenied,
+                ERROR_SHARING_VIOLATION => LoadError::InUse,
                 _ => LoadError::Other,
             });
         }
@@ -109,16 +116,18 @@ pub fn decode(b: &[u8], enc: Encoding) -> Vec<u16> {
     v
 }
 
-/// The length of the byte order mark `b` starts with, if it is `enc`'s.
-pub fn bom_len(b: &[u8], enc: Encoding) -> usize {
-    let bom: &[u8] = match enc {
+/// The byte order mark a file in `enc` is saved with.
+pub fn bom(enc: Encoding) -> &'static [u8] {
+    match enc {
         Encoding::Utf16Le => &[0xFF, 0xFE],
         Encoding::Utf16Be => &[0xFE, 0xFF],
         Encoding::Utf8Bom => &[0xEF, 0xBB, 0xBF],
         Encoding::Utf8 | Encoding::Ansi => &[],
-    };
-    if b.starts_with(bom) { bom.len() } else { 0 }
+    }
 }
+
+/// The length of the byte order mark `b` starts with, if it is `enc`'s.
+pub fn bom_len(b: &[u8], enc: Encoding) -> usize { if b.starts_with(bom(enc)) { bom(enc).len() } else { 0 } }
 
 /// `decode` for bytes from anywhere in a file: no byte order mark is
 /// removed and no NUL added (there is room for one).
@@ -170,13 +179,12 @@ pub fn encode(text: &[u16], enc: Encoding) -> Option<(Vec<u8>, bool)> {
             let mut out = Vec::new();
             out.try_reserve_exact(text.len().checked_mul(2)?.checked_add(2)?).ok()?;
             let le = enc == Encoding::Utf16Le;
-            out.extend_from_slice(if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
+            out.extend_from_slice(bom(enc));
             for &c in text { out.extend_from_slice(&if le { c.to_le_bytes() } else { c.to_be_bytes() }); }
             Some((out, false))
         }
         Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Ansi => {
-            let mut out = Vec::new();
-            if enc == Encoding::Utf8Bom { out.extend_from_slice(&[0xEF, 0xBB, 0xBF]); }
+            let mut out = bom(enc).to_vec();
             if text.is_empty() { return Some((out, false)); }
             let len = i32::try_from(text.len()).ok()?;
             // As in the original: without WC_NO_BEST_FIT_CHARS, Windows silently saves a

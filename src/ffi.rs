@@ -284,6 +284,8 @@ extern "system" {
     pub fn ShowCaret(h: HWND) -> BOOL;
     pub fn SetCaretPos(x: i32, y: i32) -> BOOL;
     pub fn InvalidateRect(h: HWND, r: *const RECT, erase: BOOL) -> BOOL;
+    pub fn UpdateWindow(h: HWND) -> BOOL;
+    pub fn DisableProcessWindowsGhosting();
     pub fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, ini: u32) -> BOOL;
     pub fn GetWindow(h: HWND, cmd: u32) -> HWND;
     pub fn MapWindowPoints(from: HWND, to: HWND, pts: *mut POINT, n: u32) -> i32;

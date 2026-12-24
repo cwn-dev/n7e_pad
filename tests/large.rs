@@ -1,18 +1,15 @@
 //! End-to-end tests of large files (`src/large.rs`): the real exe with
 //! `large_file_mb=1` and files of 3 MB, which it then shows a section at a
-//! time, for viewing only. Above all, that no part of one is ever taken for
-//! the whole. As for gui.rs, they need an interactive desktop session.
+//! time; and long texts with Word Wrap. Above all, that no part of one is
+//! ever taken for the whole, and that no failure costs the user their text.
+//! As for gui.rs, they need an interactive desktop session.
 
 mod common;
 use common::*;
 use std::path::{Path, PathBuf};
 
 const LINES: usize = 48_000;
-const IDM_REDO: u16 = 1002;
-const IDM_LASTDOC: u16 = 1004;
 const WM_VSCROLL: u32 = 0x0115;
-const WM_CUT: u32 = 0x0300;
-const WM_PASTE: u32 = 0x0302;
 const WM_CLEAR: u32 = 0x0303;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const EM_LINEINDEX: u32 = 0x00BB;
@@ -20,13 +17,18 @@ const EM_REPLACESEL: u32 = 0x00C2;
 const VK_PRIOR: usize = 0x21;
 const VK_NEXT: usize = 0x22;
 const FIND_EDIT: i32 = 0x480;
-const REFUSED: &str = "View only: a file over 1 MB can't be changed or saved";
+const PART: &str = "Only part of the file is loaded: this works in files that are loaded whole";
 
 /// Line `n` (from 1) is 64 bytes of UTF-8 but 59 UTF-16 units, so that a
-/// place in the file is never the same number as one in the text.
-fn line(n: usize) -> String { format!("{n:07} é中😀 {}\r\n", if n == 100 || n == 40_000 { "a needle in the haystack...................." } else { "nothing to see on this one.................." }) }
+/// place in the file is never the same number as one in the text. Only some
+/// have characters that aren't in the font: the control takes several times as
+/// long to lay those out.
+fn line(n: usize) -> String { format!("{n:07} {}{}\r\n", if n % 100 < 10 { "é中😀 " } else { "ééééé" }, if n == 100 || n == 40_000 { "a needle in the haystack...................." } else { "nothing to see on this one.................." }) }
 
 fn bytes(lines: std::ops::RangeInclusive<usize>) -> Vec<u8> { lines.map(line).collect::<String>().into_bytes() }
+
+/// Line `n` starts at this byte of the file.
+const fn at(n: usize) -> usize { (n - 1) * 64 }
 
 struct Large { dir: TempDir, file: PathBuf, key: String }
 
@@ -39,12 +41,50 @@ impl Large {
         let (dir, key) = (TempDir::new(tag), new_key());
         config_set(&key, "large_file_mb", "1");
         let file = dir.file("big.txt", &bytes(1..=LINES));
+        std::fs::create_dir(dir.0.join("tmp")).unwrap();
         Large { dir, file, key }
     }
+    /// `exe` with this file, and a folder of its own for temporary files.
+    fn launch(&self, exe: &Path, args: &str) -> Pad { self.launch_tmp(exe, args, &self.dir.0.join("tmp")) }
+    fn launch_tmp(&self, exe: &Path, args: &str, tmp: &Path) -> Pad {
+        let tmp = tmp.to_str().unwrap();
+        shown(Pad::launch_exe(exe, args, Some(&self.key), None, &[("TMP", tmp), ("TEMP", tmp)]))
+    }
     fn args(&self) -> String { format!("\"{}\"", self.file.display()) }
-    fn open(&self) -> Pad { shown(Pad::launch_with_key(&self.args(), Some(&self.key))) }
-    fn open_in(&self, i: &Install) -> Pad { shown(i.launch(&self.args(), Some(&self.key))) }
-    fn untouched(&self) { assert!(std::fs::read(&self.file).unwrap() == bytes(1..=LINES), "the file has changed"); }
+    fn open(&self) -> Pad { self.launch(Path::new(env!("CARGO_BIN_EXE_n7e_pad")), &self.args()) }
+    fn open_in(&self, i: &Install) -> Pad { self.launch(&i.exe, &self.args()) }
+    fn is(&self, b: &[u8], what: &str) { same(&std::fs::read(&self.file).unwrap(), b, what); }
+    fn untouched(&self) { self.is(&bytes(1..=LINES), "the file is as it was"); }
+    /// The temporary files there are.
+    fn temps(&self) -> Vec<PathBuf> { std::fs::read_dir(self.dir.0.join("tmp")).unwrap().map(|e| e.unwrap().path()).collect() }
+}
+
+/// Without printing megabytes.
+fn same(got: &[u8], want: &[u8], what: &str) {
+    if got == want { return; }
+    let i = got.iter().zip(want).take_while(|(a, b)| a == b).count();
+    let near = |b: &[u8]| String::from_utf8_lossy(&b[i.saturating_sub(40).min(b.len())..(i + 40).min(b.len())]).into_owned();
+    panic!("{what}: {} bytes, not {}; from byte {i} on: {:?}, not {:?}", got.len(), want.len(), near(got), near(want));
+}
+
+/// `b` with `new` in place of the `cut` bytes at `at`.
+fn splice(b: &mut Vec<u8>, at: usize, cut: usize, new: &str) { b.splice(at..at + cut, new.bytes()); }
+
+/// The document is shown a section at a time.
+fn is_large(pad: &Pad) -> bool { child_of_class(pad.hwnd, "ScrollBar").is_some() }
+
+/// Wait for a message box, answer it, and wait until it has gone; what it said.
+fn answer(pad: &Pad, button: i32) -> String {
+    let (h, msg) = pad.message_box();
+    pad.press(h, button);
+    wait_for("answered", || (pad.find_dialog("n7e_pad") != Some(h)).then_some(()));
+    msg
+}
+
+fn undo_all(pad: &Pad) -> usize {
+    let mut n = 0;
+    while pad.can_undo() { pad.command(IDM_UNDO); n += 1; }
+    n
 }
 
 fn shown(pad: Pad) -> Pad { pad.wait_visible(); pad }
@@ -66,6 +106,14 @@ fn number_at(pad: &Pad, i: usize) -> usize {
 /// The number of the first line in view, and of the caret's line if the caret is at its start.
 fn top(pad: &Pad) -> usize { number_at(pad, send(pad.edit(), EM_LINEINDEX, send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0), 0)) }
 fn caret(pad: &Pad) -> usize { number_at(pad, pad.caret()) }
+
+/// The number of the first line in view that still has all of it, edited or not.
+fn about(pad: &Pad) -> usize {
+    let t: Vec<u16> = pad.text().encode_utf16().skip(send(pad.edit(), EM_LINEINDEX, send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0), 0)).take(20_000).collect();
+    let t = String::from_utf16_lossy(&t);
+    let n = t.split(|c: char| !c.is_ascii_digit()).find(|n| n.len() == 7).expect("a line's number");
+    n.parse().unwrap()
+}
 
 fn key(pad: &Pad, vk: usize) { send(pad.edit(), WM_KEYDOWN, vk, 1); }
 
@@ -116,7 +164,8 @@ fn only_a_file_over_the_limit_is_large() {
     pad.close_discarding();
     // That was the byte more.
     let pad = shown(Pad::launch_with_key(&format!("\"{}\"", p.display()), Some(&l.key)));
-    assert_eq!(pad.title(), "at.txt (view only) - n7e_pad");
+    assert_eq!(pad.title(), "at.txt - n7e_pad");
+    assert!(is_large(&pad));
     close(pad);
 }
 
@@ -243,84 +292,6 @@ fn find_searches_the_whole_file() {
     l.untouched();
 }
 
-/// Whatever would change the text, or save it, changes nothing and says why.
-#[test]
-fn every_change_is_refused() {
-    let l = Large::new("refuse");
-    let i = install("refuse_i", &["move_lines"]);
-    let pad = l.open_in(&i);
-    let e = pad.edit();
-    go_to(&pad, 20_000);
-    let at = pad.caret();
-    let text = pad.text();
-    let refused = |what: &str, act: &dyn Fn()| {
-        pad.set_sel(at, at as isize + 7);
-        key(&pad, 0x10); // Shift alone: takes the last message away
-        assert_eq!(status(&pad), "", "before {what}");
-        act();
-        assert_eq!(status(&pad), REFUSED, "{what}");
-        assert!(pad.text() == text, "{what} changed the text");
-        assert!(!pad.modified() && !pad.can_undo() && pad.title() == "big.txt (view only) - n7e_pad", "{what}");
-        assert!(pad.find_dialog("Save As").is_none() && !pad.has_message_box(), "{what}");
-    };
-    refused("typing", &|| pad.type_text("x"));
-    refused("Enter", &|| pad.type_text("\r"));
-    refused("Backspace", &|| pad.type_text("\u{8}"));
-    refused("Ctrl+Backspace", &|| pad.type_text("\u{7F}"));
-    refused("Tab", &|| pad.type_text("\t"));
-    refused("Ctrl+V", &|| pad.type_text("\u{16}"));
-    refused("Delete", &|| key(&pad, 0x2E));
-    refused("paste", &|| { send(e, WM_PASTE, 0, 0); });
-    refused("clear", &|| { send(e, WM_CLEAR, 0, 0); });
-    refused("cut", &|| { pad.set_sel(at, at as isize); send(e, WM_CUT, 0, 0); });
-    let w: Vec<u16> = "x\0".encode_utf16().collect();
-    refused("EM_REPLACESEL", &|| { send(e, EM_REPLACESEL, 1, w.as_ptr() as isize); });
-    refused("WM_SETTEXT", &|| set_text(e, "x"));
-    refused("EM_SETMODIFY", &|| { send(e, 0xB9, 1, 0); });
-    for (what, id) in [("Delete item", IDM_DELETE), ("Time/Date", IDM_TIMEDATE), ("Shift+Tab", IDM_OUTDENT), ("Save", IDM_SAVE), ("Save As", IDM_SAVEAS)] {
-        refused(what, &|| pad.command(id));
-    }
-    refused("Alt+Down", &|| { send(e, 0x0104, 0x28, 1 | 1 << 24 | 1 << 29); });
-    assert_eq!(pad.caret(), at + 7, "the selection stays too");
-    pad.command(IDM_UNDO);
-    pad.command(IDM_REDO);
-    assert!(pad.text() == text);
-
-    pad.command_async(IDM_REPLACE);
-    let dlg = pad.dialog("Replace");
-    set_text(dlg_item(dlg, FIND_EDIT), "0");
-    set_text(dlg_item(dlg, 0x481), "x");
-    for (what, id) in [("Replace", 0x400), ("Replace All", 0x401)] {
-        refused(what, &|| { pad.press(dlg, id); wait_for(what, || (status(&pad) == REFUSED).then_some(())); });
-    }
-    close(pad);
-    l.untouched();
-}
-
-/// Vim keys move about the section and can't change or save it either.
-#[test]
-fn vim_keys_only_look() {
-    let l = Large::new("vim");
-    let pad = l.open_in(&Install::with_vim("vim_i"));
-    let text = pad.text();
-    for keys in ["dd", "3dd", "x", "p", "cw", "cwtext", ">>", ":%s/nothing/x/\r", "J", ":w\r", ":wq\r"] {
-        pad.set_sel(1, 1);
-        pad.type_text(keys);
-        assert_eq!(status(&pad), REFUSED, "{keys}");
-        assert!(pad.text() == text && !pad.modified(), "{keys}");
-        assert_eq!(pad.caret(), 1, "{keys}: as if it hadn't been typed");
-        key(&pad, 0x10); // Shift alone: takes the message away
-        assert_eq!(status(&pad), if keys.starts_with("cw") { "-- INSERT --" } else { "" }, "{keys}: nothing was done");
-        pad.type_text("\u{1b}");
-    }
-    pad.type_text("u");
-    assert!(pad.text() == text && !pad.modified(), "u");
-    pad.type_text(":q\r");
-    let mut pad = pad;
-    assert_eq!(pad.wait_exit(), 0);
-    l.untouched();
-}
-
 /// The caret is on the empty line after the file's last line break, with the
 /// end of the file filling the view.
 fn at_the_end(pad: &Pad, what: &str) {
@@ -334,7 +305,8 @@ fn at_the_end(pad: &Pad, what: &str) {
 #[test]
 fn vim_keys_go_to_any_line() {
     let l = Large::new("vimgo");
-    let pad = l.open_in(&install("vimgo_i", &["vim", "lines"]));
+    let i = install("vimgo_i", &["vim", "lines"]);
+    let pad = l.open_in(&i);
     // Until the lines are counted, one further on can't be found.
     wait_for("the count", || { pad.type_text(&format!("{LINES}G")); (caret(&pad) == LINES).then_some(()) });
     for wrap in [false, true] {
@@ -458,14 +430,12 @@ fn the_session_keeps_a_large_file_by_its_path() {
     let pad = shown(i.launch("", Some(&l.key)));
     assert_eq!(pad.text(), "draft");
     pad.command(IDM_LASTDOC);
-    assert_eq!(pad.title(), "big.txt (view only) - n7e_pad");
+    assert_eq!(pad.title(), "big.txt - n7e_pad");
     assert_eq!((caret(&pad), top(&pad)), (at, first), "the same place");
-    pad.type_text("x");
-    assert_eq!(status(&pad), REFUSED);
     // Shown when the window closes this time.
     close(pad);
     let pad = shown(i.launch("", Some(&l.key)));
-    assert_eq!((pad.title().as_str(), caret(&pad), top(&pad)), ("big.txt (view only) - n7e_pad", at, first));
+    assert_eq!((pad.title().as_str(), caret(&pad), top(&pad)), ("big.txt - n7e_pad", at, first));
     close(pad);
     l.untouched();
 }
@@ -485,21 +455,23 @@ fn a_large_file_beside_other_documents() {
     assert!(pad.can_undo());
     pad.command(IDM_LASTDOC);
     assert_eq!((caret(&pad), top(&pad)), (30_000, first));
+    key(&pad, 0x28); // Down
     pad.type_text("x");
-    assert_eq!(status(&pad), REFUSED);
     pad.command(IDM_LASTDOC);
     pad.command(IDM_WRAP);
     assert_eq!(pad.text(), "abc");
     pad.command(IDM_LASTDOC);
-    assert_eq!((caret(&pad), top(&pad)), (30_000, first));
     assert!(pad.text().len() < 70_000);
-    pad.type_text("x");
-    assert_eq!(status(&pad), REFUSED, "still, in Word Wrap's new control");
+    assert!(pad.modified() && pad.title() == "*big.txt - n7e_pad", "in Word Wrap's new control too");
+    assert_eq!((number_at(&pad, pad.caret()), top(&pad)), (30_001, first), "the same places");
+    pad.command(IDM_UNDO);
+    assert_eq!((caret(&pad), pad.title().as_str()), (30_001, "big.txt - n7e_pad"));
     pad.command(IDM_WRAP);
-    assert_eq!((caret(&pad), top(&pad)), (30_000, first));
+    assert_eq!((caret(&pad), top(&pad)), (30_001, first));
 
-    // Closed: its place is taken by a document that can be changed.
-    pad.command(1003);
+    // Closed: its place is taken by the other document.
+    pad.command(IDM_CLOSE);
+    assert!(!is_large(&pad));
     assert_eq!(pad.text(), "abc");
     pad.type_text("d");
     assert!(pad.modified());
@@ -527,7 +499,7 @@ fn a_change_by_another_program_is_asked_about() {
     std::fs::write(&l.file, &b).unwrap();
     answer(IDNO);
     assert!(!pad.modified());
-    assert_eq!(pad.title(), "big.txt (view only) - n7e_pad");
+    assert_eq!(pad.title(), "big.txt - n7e_pad");
     b = String::from_utf8(b).unwrap().replace("nothing", "changed").into_bytes();
     b.extend_from_slice(b"x");
     // Renamed over it, as many editors save: nothing may hold the file.
@@ -545,9 +517,7 @@ fn a_change_by_another_program_is_asked_about() {
     assert_eq!(std::fs::read(&l.file).unwrap(), b"xsmall\r\n");
     std::fs::write(&l.file, bytes(1..=LINES)).unwrap();
     answer(IDYES);
-    assert_eq!(pad.title(), "big.txt (view only) - n7e_pad");
-    pad.type_text("x");
-    assert_eq!(status(&pad), REFUSED);
+    assert!(is_large(&pad) && pad.title() == "big.txt - n7e_pad");
     close(pad);
     l.untouched();
 }
@@ -626,5 +596,815 @@ fn a_file_that_goes_away_leaves_what_is_loaded() {
     std::fs::rename(away, &l.file).unwrap();
     scroll_bar(&pad, 7);
     assert!(pad.text().ends_with(&line(LINES)));
+    close(pad);
+}
+
+// ---------------------------------------------------------------- editing
+
+/// Whatever changes the text does to a line of a large file just what it does
+/// to that line of a small one: to the text, the selection, the `*` and the
+/// undo steps, and to the file when it is saved.
+#[test]
+fn every_change_is_as_in_a_small_file() {
+    let i = install("every_i", &["move_lines"]);
+    for wrap in [false, true] {
+        let l = Large::new("every");
+        if wrap { config_set(&l.key, "word_wrap", "true"); }
+        let small = l.dir.file("small.txt", &bytes(19_990..=20_010));
+        let (big, little) = (l.open_in(&i), l.launch(&i.exe, &format!("\"{}\"", small.display())));
+        assert!(is_large(&big) && !is_large(&little));
+        type Op<'a> = (&'a str, &'a dyn Fn(&Pad, usize));
+        let replace = |pad: &Pad| {
+            pad.command_async(IDM_REPLACE);
+            let dlg = pad.dialog("Replace");
+            set_text(dlg_item(dlg, FIND_EDIT), "é");
+            set_text(dlg_item(dlg, 0x481), "[中]");
+            let was = pad.caret();
+            pad.press(dlg, 0x400);
+            wait_for("found", || (pad.caret() != was).then_some(()));
+            pad.press(dlg, 0x400);
+            wait_for("replaced", || pad.text().contains("[中]").then_some(()));
+            wait_for("found the next", || (pad.caret() > was + 50).then_some(()));
+            pad.press(dlg, IDCANCEL);
+            wait_for("closed", || pad.find_dialog("Replace").is_none().then_some(()));
+        };
+        let e = |pad: &Pad| pad.edit();
+        let ops: &[Op] = &[
+            ("typing", &|p, _| p.type_text("a word 中😀")),
+            ("Enter", &|p, _| p.type_text("\r")),
+            ("Backspace", &|p, _| p.type_text("\u{8}\u{8}\u{8}")),
+            ("Ctrl+Backspace", &|p, _| p.type_text("\u{7F}")),
+            ("over a selection", &|p, at| { p.set_sel(at + 9, at as isize + 13); p.type_text("x"); }),
+            ("Backspace over the emoji", &|p, at| { p.set_sel(at + 66, at as isize + 66); p.type_text("\u{8}\u{8}"); }),
+            ("Tab", &|p, _| p.type_text("\t")),
+            ("Tab on lines", &|p, at| { p.set_sel(at, at as isize + 100); p.type_text("\t"); }),
+            ("Shift+Tab", &|p, _| p.command(IDM_OUTDENT)),
+            ("Delete", &|p, at| { p.set_sel(at, at as isize); key(p, 0x2E); key(p, 0x2E); }),
+            ("Delete item", &|p, at| { p.set_sel(at + 5, at as isize + 70); p.command(IDM_DELETE); }),
+            ("clear", &|p, at| { p.set_sel(at, at as isize + 3); send(e(p), WM_CLEAR, 0, 0); }),
+            ("a paste", &|p, _| { let t: Vec<u16> = "some\r\nlines, é\r\n\0".encode_utf16().collect(); send(e(p), EM_REPLACESEL, 1, t.as_ptr() as isize); }),
+            ("Alt+Down", &|p, _| { send(e(p), 0x0104, 0x28, 1 | 1 << 24 | 1 << 29); }),
+            ("Alt+Up twice", &|p, _| for _ in 0..2 { send(e(p), 0x0104, 0x26, 1 | 1 << 24 | 1 << 29); }),
+            ("Replace", &|p, at| { p.set_sel(at, at as isize); replace(p); }),
+            ("undo", &|p, _| p.command(IDM_UNDO)),
+            ("undo twice", &|p, _| { p.command(IDM_UNDO); p.command(IDM_UNDO); }),
+            ("redo", &|p, _| p.command(IDM_REDO)),
+            ("typing on", &|p, _| p.type_text("end")),
+        ];
+        go_to(&big, 20_000);
+        go_to(&little, 11);
+        // The text from line 19,990 to 20,010, and where the caret is in it.
+        let look = |p: &Pad| {
+            let t = p.text();
+            let (from, to) = (t.find("0019990 ").unwrap(), t.find("0020010 ").unwrap());
+            (t[from..to].to_string(), p.caret() - t[..from].encode_utf16().count(), p.modified(), p.can_redo())
+        };
+        let start = big.text().find("0020000 ").map(|i| big.text()[..i].encode_utf16().count()).unwrap();
+        assert_eq!((big.caret(), little.caret()), (start, 590));
+        for (what, op) in ops {
+            // The section stays put, as the caret does.
+            op(&big, start);
+            op(&little, 590);
+            assert_eq!(look(&big), look(&little), "{what}, wrap {wrap}");
+        }
+        // Time/Date isn't the same in both for sure.
+        let was = look(&big);
+        big.command(IDM_TIMEDATE);
+        assert_ne!(look(&big), was);
+        big.command(IDM_UNDO);
+        assert_eq!(look(&big).0, was.0, "Time/Date undone");
+
+        big.command(IDM_SAVE);
+        little.command(IDM_SAVE);
+        let edited = [bytes(1..=19_989), std::fs::read(&small).unwrap(), bytes(20_011..=LINES)].concat();
+        assert_ne!(edited, bytes(1..=LINES));
+        l.is(&edited, "saved");
+        assert_eq!((big.title().as_str(), little.title().as_str()), ("big.txt - n7e_pad", "small.txt - n7e_pad"));
+        assert!(l.temps().is_empty());
+
+        // From elsewhere in the file: undo comes back to it.
+        go_to(&big, 1);
+        big.command(IDM_UNDO);
+        assert!((19_900..20_010).contains(&about(&big)), "{} is at the top", about(&big));
+        let steps = 1 + undo_all(&big);
+        assert_eq!(steps, undo_all(&little), "as many steps");
+        assert_eq!(look(&big).0, look(&little).0);
+        assert!(big.modified(), "not what was saved");
+        big.command(IDM_SAVE);
+        l.untouched();
+        // Not all: the last to redo is the Time/Date.
+        for _ in 0..steps { big.command(IDM_REDO); }
+        big.command(IDM_SAVE);
+        l.is(&edited, "redone");
+        close(big);
+        little.close_discarding();
+    }
+}
+
+/// Edits all over the file, each out of the last one's section: they stay,
+/// lines are counted with them, Find finds them, and undoing them goes to each.
+#[test]
+fn edits_stay_when_the_section_moves() {
+    for wrap in [false, true] {
+        let l = Large::new("stay");
+        if wrap { config_set(&l.key, "word_wrap", "true"); }
+        let i = install("stay_i", &["lines"]);
+        let pad = l.open_in(&i);
+        let mut want = bytes(1..=LINES);
+        go_to(&pad, 40_000);
+        pad.type_text("x\ry");
+        splice(&mut want, at(40_000), 0, "x\r\ny");
+        go_to(&pad, 20_000);
+        let c = pad.caret();
+        pad.set_sel(c, c as isize + 59);
+        pad.command(IDM_DELETE);
+        splice(&mut want, at(20_000), 64, "");
+        scroll_bar(&pad, 7);
+        ctrl_key(&pad, 0x23, false);
+        pad.type_text("the end é");
+        want.extend("the end é".bytes());
+        go_to(&pad, 1);
+        pad.type_text("中😀");
+        splice(&mut want, 0, 0, "中😀");
+
+        // The line it was on, as the Go To box suggests, counts all of these.
+        assert_eq!(go_to(&pad, 30_000), "1");
+        assert_eq!(caret(&pad), 30_001);
+        assert_eq!(go_to(&pad, 40_000), "30000");
+        assert!(pad.text().split_at(byte_of(&pad, pad.caret())).1.starts_with("y0040000 "));
+        assert_eq!(go_to(&pad, LINES + 1), "40000");
+        assert_eq!(pad.text().split_at(byte_of(&pad, pad.caret())).1, "the end é", "the last line");
+        // Back to each: still there.
+        go_to(&pad, 1);
+        assert!(pad.text().starts_with("中😀0000001 "));
+        go_to(&pad, 20_000);
+        assert_eq!(caret(&pad), 20_001);
+        pad.command_async(IDM_FIND);
+        let dlg = pad.dialog("Find");
+        for what in ["y004", "end é"] {
+            set_text(dlg_item(dlg, FIND_EDIT), what);
+            pad.press(dlg, IDOK);
+            wait_for(what, || pad.text()[..byte_of(&pad, pad.caret())].ends_with(what).then_some(()));
+        }
+        pad.press(dlg, IDCANCEL);
+
+        assert_eq!(pad.title(), "*big.txt - n7e_pad");
+        l.untouched();
+        pad.command(IDM_SAVE);
+        l.is(&want, "saved");
+        assert_eq!((pad.title().as_str(), l.temps().len()), ("big.txt - n7e_pad", 0));
+
+        // The last edit first, wherever the view is: 😀, 中, the end, line 20,000, line 40,000.
+        pad.command(IDM_UNDO);
+        assert!(top(&pad) < 20 && pad.modified());
+        let mut n = 1;
+        while pad.can_undo() {
+            pad.command(IDM_UNDO);
+            n += 1;
+            let there = pad.text()[..byte_of(&pad, pad.caret())].len();
+            assert!(there > 0 || n < 4, "step {n}");
+        }
+        assert_eq!(top(&pad).max(39_900), top(&pad), "the first edit");
+        pad.command(IDM_SAVE);
+        l.untouched();
+        while pad.can_redo() { pad.command(IDM_REDO); }
+        pad.command(IDM_SAVE);
+        l.is(&want, "redone");
+        // Undone back to what was saved: nothing to save, and nothing asked.
+        pad.type_text("z");
+        assert!(pad.modified());
+        pad.command(IDM_UNDO);
+        assert_eq!(pad.title(), "big.txt - n7e_pad");
+        close(pad);
+        l.is(&want, "as saved");
+    }
+}
+
+/// The byte of `pad`'s text (UTF-8) that code unit `i` is at.
+fn byte_of(pad: &Pad, i: usize) -> usize {
+    String::from_utf16_lossy(&pad.text().encode_utf16().take(i).collect::<Vec<_>>()).len()
+}
+
+/// What needs all of the text says that it can't be done, and does nothing.
+#[test]
+fn what_needs_the_whole_file_says_so() {
+    let l = Large::new("whole");
+    let pad = l.open();
+    go_to(&pad, 20_000);
+    let text = pad.text();
+    set_text(pad.edit(), "x");
+    assert_eq!(status(&pad), PART);
+    pad.command(IDM_SELECTALL);
+    assert_eq!(status(&pad), "Selected the part of the file that is loaded, not all of it");
+    pad.command_async(IDM_REPLACE);
+    let dlg = pad.dialog("Replace");
+    set_text(dlg_item(dlg, FIND_EDIT), "0");
+    set_text(dlg_item(dlg, 0x481), "x");
+    pad.press(dlg, 0x401);
+    assert_eq!(answer(&pad, IDCANCEL), "Replace All isn't possible in a file over 1 MB, of which only a part is loaded.");
+    pad.press(dlg, IDCANCEL);
+    assert!(pad.text() == text && !pad.modified() && !pad.can_undo());
+    close(pad);
+    l.untouched();
+}
+
+/// Vim keys change and save the file; what they'd do to lines that aren't
+/// loaded, they don't do to the part that is.
+#[test]
+fn vim_keys_edit() {
+    let l = Large::new("vim");
+    let i = install("vim_i", &["vim", "lines"]);
+    let pad = l.open_in(&i);
+    let mut want = bytes(1..=LINES);
+    let go = |n: usize| wait_for("the count", || { pad.type_text(&format!("{n}G")); (caret(&pad).abs_diff(n) < 2).then_some(()) });
+    go(30_000);
+    pad.type_text("2dd");
+    splice(&mut want, at(30_000), 128, "");
+    assert_eq!(caret(&pad), 30_002);
+    pad.type_text("ggOnew 中😀\u{1b}");
+    splice(&mut want, 0, 0, "new 中😀\r\n");
+    pad.type_text("40000G");
+    assert_eq!(caret(&pad), 40_001, "with a line more and two fewer");
+    pad.type_text("cwtext\u{1b}>>");
+    let find = |want: &[u8], s: &str| want.windows(s.len()).position(|w| w == s.as_bytes()).unwrap();
+    let i = find(&want, "0040001 ");
+    splice(&mut want, i, 7, "    text");
+    // Same again on the next line.
+    pad.type_text("j0.");
+    let i = find(&want, "0040002 ");
+    splice(&mut want, i, 0, "    ");
+    pad.type_text(":w\r");
+    l.is(&want, ":w");
+    assert!(!pad.modified());
+
+    // With more of the file after what is loaded. (Saved, its lines are counted again.)
+    go(20_000);
+    let (text, at_) = (pad.text(), pad.caret());
+    for keys in ["dG", "dgg", ":%s/n/x/\r", ":1,$d\r", "yG", "300000dd", "200000>>"] {
+        pad.type_text(keys);
+        assert!(status(&pad).contains("of the file is loaded"), "{keys}: {}", status(&pad));
+        assert!(pad.text() == text && !pad.modified(), "{keys}");
+        assert_eq!(pad.caret(), at_, "{keys}");
+        pad.type_text("\u{1b}");
+    }
+    pad.type_text("/NEVER\r");
+    assert!(status(&pad).contains("in the part of the file that is loaded"), "{}", status(&pad));
+    pad.type_text("\u{1b}uuuuu");
+    pad.type_text(":w\r");
+    l.untouched();
+    pad.type_text("x:q!\r");
+    let mut pad = pad;
+    assert_eq!(pad.wait_exit(), 0);
+    l.untouched();
+}
+
+// ---------------------------------------------------------------- the lock
+
+/// Whether another program can write to `p`, and rename over it, now; it can read it.
+fn free(p: &Path) -> bool {
+    assert!(std::fs::read(p).is_ok(), "others can read it");
+    let write = std::fs::OpenOptions::new().write(true).open(p).is_ok();
+    let away = p.with_extension("away");
+    let rename = std::fs::rename(p, &away).is_ok();
+    if rename { std::fs::rename(&away, p).unwrap(); }
+    assert_eq!(write, rename);
+    write
+}
+
+/// While it has unsaved edits, and only then, no other program can change the file.
+#[test]
+fn a_file_with_unsaved_edits_is_locked() {
+    let l = Large::new("lock");
+    let pad = l.open();
+    go_to(&pad, 30_000);
+    assert!(free(&l.file), "only looked at");
+    pad.type_text("x");
+    assert!(!free(&l.file));
+    pad.command(IDM_UNDO);
+    assert!(free(&l.file), "undone");
+    pad.command(IDM_REDO);
+    assert!(!free(&l.file), "redone");
+    pad.type_text("\u{8}");
+    assert!(free(&l.file), "the same text again, however it came to be");
+    pad.type_text("y");
+    pad.command(IDM_SAVE);
+    assert!(free(&l.file), "saved");
+    pad.type_text("z");
+    // Hidden, it keeps its lock.
+    pad.command(IDM_NEW);
+    assert!(!free(&l.file), "hidden");
+    pad.type_text("abc");
+    pad.command(IDM_UNDO);
+    pad.command(IDM_WRAP);
+    assert!(!free(&l.file), "hidden, Word Wrap");
+    pad.command(IDM_LASTDOC);
+    assert!(!free(&l.file) && pad.modified());
+    // Closed without saving.
+    pad.command_async(IDM_CLOSE);
+    assert!(answer(&pad, IDNO).contains("big.txt"));
+    wait_for("closed", || (!is_large(&pad)).then_some(()));
+    assert!(free(&l.file), "closed");
+    let mut want = bytes(1..=LINES);
+    splice(&mut want, at(30_000), 0, "y");
+    l.is(&want, "only what was saved");
+    close(pad);
+}
+
+/// A file that can't be locked, or isn't what is shown any more, takes no
+/// edits, and says why.
+#[test]
+fn a_file_in_use_or_changed_takes_no_edits() {
+    let l = Large::new("inuse");
+    let pad = l.open();
+    go_to(&pad, 30_000);
+    let text = pad.text();
+    let refused = |what: &str, why: &str, act: &dyn Fn()| {
+        key(&pad, 0x10); // Shift alone: takes the last message away
+        assert_eq!(status(&pad), "", "before {what}");
+        act();
+        assert_eq!(status(&pad), format!("This can't be changed: {why}"), "{what}");
+        assert!(pad.text() == text && !pad.modified() && !pad.can_undo(), "{what}");
+        assert_eq!(pad.title(), "big.txt - n7e_pad", "{what}");
+    };
+    let writer = std::fs::OpenOptions::new().append(true).open(&l.file).unwrap();
+    let in_use = "another program has the file open for writing";
+    let w: Vec<u16> = "x\0".encode_utf16().collect();
+    refused("typing", in_use, &|| pad.type_text("x"));
+    refused("Ctrl+Backspace", in_use, &|| pad.type_text("\u{7F}"));
+    refused("Delete", in_use, &|| key(&pad, 0x2E));
+    refused("EM_REPLACESEL", in_use, &|| { send(pad.edit(), EM_REPLACESEL, 1, w.as_ptr() as isize); });
+    refused("Time/Date", in_use, &|| pad.command(IDM_TIMEDATE));
+    refused("Shift+Tab", in_use, &|| pad.command(IDM_OUTDENT));
+    drop(writer);
+    assert_eq!(caret(&pad), 30_000);
+    pad.type_text("x");
+    assert!(pad.modified());
+    pad.command(IDM_UNDO);
+
+    // Changed meanwhile, and not asked about yet: the edit asks.
+    pad.deactivate();
+    let mut b = bytes(1..=LINES);
+    b[at(30_000)..][..7].copy_from_slice(b"changed");
+    std::thread::sleep(std::time::Duration::from_millis(20)); // a new write time
+    std::fs::write(&l.file, &b).unwrap();
+    for button in [IDNO, IDYES] {
+        post(pad.edit(), WM_CHAR, b'x' as usize, 1);
+        let msg = answer(&pad, button);
+        assert!(msg.contains("changed by another program"), "{msg}");
+        let no = "This can't be changed: another program has changed the file";
+        if button == IDNO { wait_for("refused", || (status(&pad) == no).then_some(())); }
+        assert!(!pad.modified() && !pad.can_undo());
+    }
+    wait_for("reloaded", || pad.text().contains("changed é").then_some(()));
+    l.is(&b, "not ours to change");
+    pad.type_text("x");
+    assert!(pad.modified());
+    pad.command(IDM_UNDO);
+    close(pad);
+}
+
+// ---------------------------------------------------------------- saving
+
+fn encoded(s: &str, enc: &str) -> Vec<u8> {
+    match enc {
+        "ANSI" => s.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect(),
+        "UTF-16 LE" => s.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        "UTF-16 BE" => s.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        _ => s.as_bytes().to_vec(),
+    }
+}
+
+/// In every encoding, what isn't edited is saved byte for byte, NULs and lone
+/// line breaks included, and what is, in that encoding.
+#[test]
+fn every_encoding_is_kept() {
+    if acp() != 1252 { return; } // the ANSI bytes are Windows-1252's
+    let line = |n: usize| format!("{n:07} é{}nothing to see on this one\r\n", if n > 5000 { "\0\r\n\n\r" } else { " " });
+    for (enc, bom) in [("ANSI", &b""[..]), ("UTF-8", b""), ("UTF-8 with BOM", b"\xEF\xBB\xBF"), ("UTF-16 LE", b"\xFF\xFE"), ("UTF-16 BE", b"\xFE\xFF")] {
+        let l = Large::new("encs");
+        let part = |r: std::ops::RangeInclusive<usize>| encoded(&r.map(line).collect::<String>(), enc);
+        let all = [bom, &part(1..=40_000)].concat();
+        std::fs::write(&l.file, &all).unwrap();
+        let pad = l.open();
+        assert!(is_large(&pad), "{enc}");
+        // Line 5000 and before have one break each, the ones after four.
+        go_to(&pad, 5000 + 10_000 * 4 + 1);
+        assert_eq!(caret(&pad), 15_001, "{enc}");
+        let typed = if enc == "ANSI" { "é\r" } else { "é中😀\r" };
+        pad.type_text(typed);
+        pad.command(IDM_SAVE);
+        let want = [bom, &part(1..=15_000), &encoded(&typed.replace('\r', "\r\n"), enc), &part(15_001..=40_000)].concat();
+        l.is(&want, enc);
+        // Edited, a line's NULs become spaces, as in any file that is loaded whole.
+        undo_all(&pad);
+        pad.command(IDM_SAVE);
+        l.is(&all, enc);
+        close(pad);
+    }
+}
+
+fn save_as(pad: &Pad, to: &Path, encoding: Option<&str>) {
+    pad.command_async(IDM_SAVEAS);
+    let dlg = pad.dialog("Save As");
+    if let Some(e) = encoding { choose_encoding(dlg, e); }
+    // The box has the file's own name. Text that is only set doesn't count
+    // over that, as typing does: so type the last character.
+    let own = pad.title().trim_start_matches('*').split(" - ").next().unwrap().to_string();
+    let name = wait_for("its own name", || descendants(dlg).into_iter().find(|&h| style(h) & 0x1000_0000 != 0 && try_get_text(h).as_deref() == Some(&own)));
+    let edit = descendants(name).pop().unwrap_or(name);
+    let (start, last) = to.to_str().unwrap().split_at(to.to_str().unwrap().len() - 1);
+    set_text(edit, start);
+    send(edit, EM_SETSEL, start.len(), start.len() as isize);
+    send(edit, WM_CHAR, last.as_bytes()[0] as usize, 1);
+    assert_eq!(get_text(edit), to.to_str().unwrap());
+    post(dlg, WM_COMMAND, IDOK as usize, 0);
+}
+
+/// Characters that ANSI doesn't have: asked about, as in a small file.
+#[test]
+fn saving_as_ansi_asks_first() {
+    if acp() != 1252 { return; }
+    let l = Large::new("lossy");
+    let ansi = encoded(&(1..=LINES).map(|n| format!("{n:07} caf\u{E9}, and nothing to see on this one ..................\r\n")).collect::<String>(), "ANSI");
+    std::fs::write(&l.file, &ansi).unwrap();
+    let size = ansi.len() / LINES;
+    let pad = l.open();
+    go_to(&pad, 30_000);
+    pad.type_text("a中b");
+    assert!(number_at(&pad, pad.caret()) == 30_000 && pad.text().contains("a中b0030000"));
+    let ask = |button| {
+        pad.command_async(IDM_SAVE);
+        assert!(answer(&pad, button).contains("can't be saved in the ANSI encoding"));
+        assert!(pad.responsive());
+    };
+    ask(IDCANCEL);
+    assert!(pad.modified());
+    l.is(&ansi, "not saved");
+    // As ANSI anyway: the text shown is then what was saved.
+    ask(IDNO);
+    wait_for("saved", || (!pad.modified()).then_some(()));
+    let with = |s: &[u8]| [&ansi[..29_999 * size], s, &ansi[29_999 * size..]].concat();
+    l.is(&with(b"a?b"), "with a ?");
+    assert!(pad.text().contains("a?b0030000"));
+    assert!(!pad.can_undo(), "the history had what was lost");
+    // As UTF-8 instead: all of the file.
+    pad.type_text("中");
+    ask(IDYES);
+    wait_for("saved", || (!pad.modified()).then_some(()));
+    let utf8 = String::from_utf8(with(b"a?bXYZ").iter().flat_map(|&b| (b as char).to_string().into_bytes()).collect()).unwrap().replace("XYZ", "中");
+    l.is(utf8.as_bytes(), "UTF-8");
+    assert_eq!(number_at(&pad, pad.caret()), 30_000, "the same place");
+    pad.type_text("é");
+    pad.command(IDM_SAVE);
+    l.is(utf8.replace("中", "中é").as_bytes(), "UTF-8 from then on");
+
+    // And another encoding for another file.
+    let to = l.dir.0.join("le.txt");
+    save_as(&pad, &to, Some("UTF-16 LE"));
+    wait_for("saved", || pad.title().starts_with("le.txt").then_some(()));
+    same(&std::fs::read(&to).unwrap(), &[b"\xFF\xFE".to_vec(), encoded(&utf8.replace("中", "中é"), "UTF-16 LE")].concat(), "UTF-16 LE");
+    assert_eq!(number_at(&pad, pad.caret()), 30_000);
+    close(pad);
+}
+
+/// Save As writes the whole document to the other file and leaves the first alone.
+#[test]
+fn save_as_leaves_the_file_alone() {
+    let l = Large::new("saveas");
+    let pad = l.open();
+    go_to(&pad, 30_000);
+    pad.type_text("mine ");
+    let mut want = bytes(1..=LINES);
+    splice(&mut want, at(30_000), 0, "mine ");
+    let to = l.dir.0.join("other.txt");
+    save_as(&pad, &to, None);
+    wait_for("saved", || (pad.title() == "other.txt - n7e_pad").then_some(()));
+    same(&std::fs::read(&to).unwrap(), &want, "the other file");
+    l.untouched();
+    assert!(free(&l.file) && free(&to));
+    // Edits, undo and saves go on there.
+    pad.command(IDM_UNDO);
+    assert!(!free(&to) && free(&l.file));
+    pad.command(IDM_SAVE);
+    same(&std::fs::read(&to).unwrap(), &bytes(1..=LINES), "undone");
+    close(pad);
+    assert!(l.temps().is_empty());
+}
+
+/// The copy over the file stops partway. The start of the file and the
+/// temporary file have it all between them, the document is whole here, and
+/// saving once more, or elsewhere, writes all of it.
+#[test]
+fn a_save_that_stops_partway_loses_nothing() {
+    for (elsewhere, grows) in [(false, true), (true, true), (false, false), (true, false)] {
+        let l = Large::new("partway");
+        let what = format!("elsewhere {elsewhere}, grows {grows}");
+        let pad = l.open();
+        go_to(&pad, 40_000);
+        let c = pad.caret();
+        if grows { pad.type_text("one more"); } else { pad.set_sel(c, c as isize + 59 * 100); pad.command(IDM_DELETE); }
+        go_to(&pad, 10_000);
+        pad.type_text("first ");
+        let mut want = bytes(1..=LINES);
+        if grows { splice(&mut want, at(40_000), 0, "one more"); } else { splice(&mut want, at(40_000), 6400, ""); }
+        splice(&mut want, at(10_000), 0, "first ");
+        // Written a MB at a time: some of it gets through.
+        let stop = NoWriting::new(&l.file, 2 << 20);
+        let fails = || {
+            pad.command_async(IDM_SAVE);
+            let msg = answer(&pad, IDCANCEL);
+            let temps = l.temps();
+            assert_eq!(temps.len(), 1, "{what}: {temps:?}");
+            assert!(msg.contains("stopped partway") && msg.contains(&temps[0].file_name().unwrap().to_string_lossy().into_owned()), "{what}: {msg}");
+            temps[0].clone()
+        };
+        let joined = |temp: &Path| {
+            // As the README says to do by hand.
+            let name = temp.file_name().unwrap().to_string_lossy().into_owned();
+            let from: usize = name.strip_prefix("big.txt.from-").unwrap().split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap();
+            let mut b = std::fs::read(&l.file).unwrap();
+            b.truncate(from);
+            b.extend(std::fs::read(temp).unwrap());
+            (from, b)
+        };
+        let (from, b) = joined(&fails());
+        assert_eq!(from, at(10_000), "{what}: from the first change on");
+        same(&b, &want, &what);
+        assert_ne!(std::fs::read(&l.file).unwrap(), want);
+        assert!(pad.modified() && pad.title() == "*big.txt - n7e_pad", "{what}");
+        assert!(!free(&l.file), "{what}: still ours");
+
+        // All of the text can be looked at, and changed.
+        go_to(&pad, 45_000);
+        assert_eq!(caret(&pad), if grows { 45_000 } else { 45_100 }, "{what}");
+        pad.type_text("then ");
+        splice(&mut want, at(45_000) + if grows { 14 } else { 6 }, 0, "then ");
+        go_to(&pad, 9000);
+        pad.type_text("before ");
+        splice(&mut want, at(9000), 0, "before ");
+        go_to(&pad, 10_000);
+        assert!(pad.text().contains("\r\nfirst 0010000 "), "{what}");
+        // Again, and it fails again: only the new temporary file is needed.
+        let (from, b) = joined(&fails());
+        assert_eq!(from, at(9000), "{what}");
+        same(&b, &want, &what);
+        if elsewhere {
+            let to = l.dir.0.join("rescued.txt");
+            save_as(&pad, &to, None);
+            wait_for("saved", || (pad.title() == "rescued.txt - n7e_pad").then_some(()));
+            same(&std::fs::read(&to).unwrap(), &want, &what);
+        } else {
+            drop(stop);
+            pad.command(IDM_SAVE);
+            l.is(&want, &what);
+            assert_eq!(pad.title(), "big.txt - n7e_pad");
+        }
+        assert!(l.temps().is_empty(), "{what}: not needed any more");
+        // The history goes back past all that.
+        undo_all(&pad);
+        assert!(pad.modified());
+        let end = l.dir.0.join("undone.txt");
+        save_as(&pad, &end, None);
+        wait_for("saved", || (pad.title() == "undone.txt - n7e_pad").then_some(()));
+        same(&std::fs::read(&end).unwrap(), &bytes(1..=LINES), &what);
+        close(pad);
+    }
+}
+
+/// With nowhere to put the temporary file, or no way to write to the file,
+/// nothing is touched, and the text can be saved elsewhere.
+#[test]
+fn a_save_that_cant_start_changes_nothing() {
+    for read_only in [false, true] {
+        let l = Large::new("cant");
+        let exe = Path::new(env!("CARGO_BIN_EXE_n7e_pad"));
+        let pad = if read_only { l.open() } else { l.launch_tmp(exe, &l.args(), &l.dir.0.join("nowhere")) };
+        go_to(&pad, 30_000);
+        pad.type_text("mine ");
+        let set = |on| { let mut p = std::fs::metadata(&l.file).unwrap().permissions(); p.set_readonly(on); std::fs::set_permissions(&l.file, p).unwrap(); };
+        if read_only { set(true); }
+        for _ in 0..2 {
+            pad.command_async(IDM_SAVE);
+            let msg = answer(&pad, IDCANCEL);
+            assert!(msg.starts_with("Cannot save the ") && msg.ends_with("Your changes are still here, unsaved."), "{msg}");
+        }
+        l.untouched();
+        assert!(l.temps().is_empty() && pad.modified());
+        // Closing asks, and a save that fails calls it off.
+        post(pad.hwnd, WM_CLOSE, 0, 0);
+        answer(&pad, IDYES);
+        answer(&pad, IDCANCEL);
+        assert!(pad.modified() && pad.responsive());
+        let to = l.dir.0.join("other.txt");
+        save_as(&pad, &to, None);
+        wait_for("saved", || (pad.title() == "other.txt - n7e_pad").then_some(()));
+        let mut want = bytes(1..=LINES);
+        splice(&mut want, at(30_000), 0, "mine ");
+        same(&std::fs::read(&to).unwrap(), &want, "elsewhere");
+        if read_only { set(false); }
+        close(pad);
+    }
+}
+
+/// A file that is only looked at, and has gone: Save doesn't say that it is saved.
+#[test]
+fn a_file_that_has_gone_isnt_saved() {
+    let l = Large::new("gone_save");
+    let pad = l.open();
+    std::fs::remove_file(&l.file).unwrap();
+    pad.command_async(IDM_SAVE);
+    let msg = answer(&pad, IDCANCEL);
+    assert!(msg.contains("Cannot save the ") && msg.contains("the file can't be reached") && !msg.contains("Your changes"), "{msg}");
+    close(pad);
+}
+
+// ---------------------------------------------------------------- closing
+
+/// Closing the window, or the session's end, asks about a large file's
+/// edits, also with sessions.dll, which can't keep them.
+#[test]
+fn closing_asks_about_unsaved_edits() {
+    for sessions in [false, true] {
+        let l = Large::new("closing");
+        let i = install("closing_i", if sessions { &["sessions"] } else { &[] });
+        let what = format!("sessions {sessions}");
+        let mut pad = l.open_in(&i);
+        go_to(&pad, 30_000);
+        pad.type_text("x");
+        pad.command(IDM_NEW);
+        pad.type_text("draft");
+        // The large one is hidden: shown, and asked about.
+        post(pad.hwnd, WM_CLOSE, 0, 0);
+        let msg = answer(&pad, IDCANCEL);
+        assert!(msg.contains("big.txt"), "{what}: {msg}");
+        assert!(pad.alive() && pad.responsive() && pad.title() == "*big.txt - n7e_pad", "{what}");
+        assert!(!free(&l.file), "{what}: still unsaved");
+        // Asked again next time, as nothing was answered for good.
+        let ask = std::thread::spawn({ let h = pad.hwnd; move || send_plain(h, WM_QUERYENDSESSION) });
+        assert!(answer(&pad, IDCANCEL).contains("big.txt"), "{what}");
+        assert_eq!(ask.join().unwrap(), 0, "{what}: logoff called off");
+        l.untouched();
+
+        // No: closes, and the file is as it was.
+        post(pad.hwnd, WM_CLOSE, 0, 0);
+        assert!(answer(&pad, IDNO).contains("big.txt"), "{what}");
+        if !sessions { assert!(answer(&pad, IDNO).contains("Untitled")); }
+        assert_eq!(pad.wait_exit(), 0, "{what}");
+        l.untouched();
+        drop(pad);
+        if sessions {
+            let pad = l.launch(&i.exe, "");
+            assert_eq!(pad.menu_items(SESSIONS_MENU).iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["&1 big.txt", "&2 Untitled *"], "{what}");
+            pad.command(SESSIONS_FIRST);
+            assert!(!pad.modified() && is_large(&pad), "{what}: without the edits");
+            assert_eq!(top(&pad), 30_000, "{what}: its place");
+            go_to(&pad, 30_000);
+            pad.command(SESSIONS_FIRST + 1);
+            assert_eq!(pad.text(), "draft");
+            pad.command(SESSIONS_FIRST);
+            // Yes: saved.
+            pad.type_text("y");
+            post(pad.hwnd, WM_CLOSE, 0, 0);
+            answer(&pad, IDYES);
+            let mut pad = pad;
+            assert_eq!(pad.wait_exit(), 0);
+            let mut want = bytes(1..=LINES);
+            splice(&mut want, at(30_000), 0, "y");
+            l.is(&want, "saved on closing");
+        }
+    }
+}
+
+/// `send`, from another thread (which is on another desktop).
+fn send_plain(h: HWND, m: u32) -> usize {
+    #[link(name = "user32")]
+    extern "system" { fn SendMessageW(h: HWND, m: u32, w: usize, l: isize) -> isize; }
+    unsafe { SendMessageW(h, m, 0, 0) as usize }
+}
+
+// ---------------------------------------------------------------- Word Wrap
+
+/// 12,800 lines, 800 KB: under the limit for large files, but Word Wrap would
+/// take over a second to lay it out.
+const LONG: usize = 12_800;
+
+/// A long text with Word Wrap is in the control only in part. It can be
+/// edited, undone and saved all the same, and Word Wrap switched with all that in it.
+#[test]
+fn word_wrap_loads_a_long_text_in_parts() {
+    let l = Large::new("wrap");
+    std::fs::write(&l.file, bytes(1..=LONG)).unwrap();
+    let mut want = bytes(1..=LONG);
+    let pad = l.open();
+    assert!(!is_large(&pad));
+    // Unsaved edits from before it was turned on.
+    go_to(&pad, 6000);
+    pad.type_text("before ");
+    splice(&mut want, at(6000), 0, "before ");
+    pad.command(IDM_WRAP);
+    assert!(is_large(&pad) && pad.text().len() < 200_000);
+    assert!(pad.modified() && pad.title() == "*big.txt - n7e_pad");
+    assert_eq!(caret(&pad), 6000, "the caret");
+    pad.type_text("and ");
+    splice(&mut want, at(6000) + 7, 0, "and ");
+    go_to(&pad, 12_000);
+    pad.type_text("with wrap ");
+    splice(&mut want, at(12_000) + 11, 0, "with wrap ");
+    let whole = |p: &Pad| p.text().into_bytes();
+
+    // Switched off: all of it, and undo still knows what was done in either.
+    pad.command(IDM_WRAP);
+    assert!(!is_large(&pad) && pad.modified());
+    same(&whole(&pad), &want, "all of the text");
+    assert_eq!(caret(&pad), 12_000);
+    assert_eq!(undo_all(&pad), 4, "a word a step");
+    same(&whole(&pad), &bytes(1..=LONG), "undone");
+    assert_eq!(pad.title(), "big.txt - n7e_pad");
+    // And on again, with all of that to redo.
+    pad.command(IDM_WRAP);
+    while pad.can_redo() { pad.command(IDM_REDO); }
+    assert!(is_large(&pad) && pad.modified() && about(&pad) > 11_900);
+    pad.command(IDM_SAVE);
+    l.is(&want, "saved with Word Wrap on");
+    assert_eq!(pad.title(), "big.txt - n7e_pad");
+    assert!(free(&l.file) && l.temps().is_empty(), "as a small file is saved");
+    pad.type_text("x");
+    assert!(free(&l.file), "nothing is read from it again, so it isn't locked");
+    pad.command(IDM_UNDO);
+
+    // Replace All reaches all of it, in one step.
+    pad.command_async(IDM_REPLACE);
+    let dlg = pad.dialog("Replace");
+    set_text(dlg_item(dlg, FIND_EDIT), "nothing");
+    set_text(dlg_item(dlg, 0x481), "a lot");
+    pad.press(dlg, 0x401);
+    wait_for("replaced", || pad.text().contains("a lot").then_some(()));
+    pad.press(dlg, IDCANCEL);
+    let replaced = String::from_utf8(want.clone()).unwrap().replace("nothing", "a lot").into_bytes();
+    pad.command(IDM_SAVE);
+    l.is(&replaced, "Replace All");
+    pad.command(IDM_UNDO);
+    pad.command(IDM_WRAP);
+    same(&whole(&pad), &want, "Replace All undone");
+    pad.close_discarding();
+}
+
+/// Word Wrap switched while the document is hidden, and a new Untitled long text.
+#[test]
+fn word_wrap_switched_while_a_long_text_is_hidden() {
+    let l = Large::new("wraphid");
+    std::fs::write(&l.file, bytes(1..=LONG)).unwrap();
+    let mut want = bytes(1..=LONG);
+    let pad = l.open();
+    go_to(&pad, 6000);
+    pad.type_text("x");
+    splice(&mut want, at(6000), 0, "x");
+    for _ in 0..2 {
+        pad.command(IDM_NEW);
+        pad.command(IDM_WRAP);
+        pad.command(IDM_LASTDOC);
+        assert!(pad.modified() && number_at(&pad, pad.caret()) == 6000);
+        pad.type_text("y");
+        splice(&mut want, at(6000) + 1, 0, "y");
+        pad.command(IDM_LASTDOC);
+        pad.command(IDM_CLOSE);
+    }
+    assert!(!is_large(&pad));
+    same(&pad.text().into_bytes(), &want, "switched twice");
+    assert_eq!(undo_all(&pad), 3, "x, y and y");
+    same(&pad.text().into_bytes(), &bytes(1..=LONG), "undone");
+    close(pad);
+    l.is(&bytes(1..=LONG), "never saved");
+}
+
+/// The session keeps a long text's unsaved edits, all of the text, whether
+/// Word Wrap shows it in part or not.
+#[test]
+fn the_session_keeps_all_of_a_long_text() {
+    let l = Large::new("wrapsess");
+    std::fs::write(&l.file, bytes(1..=LONG)).unwrap();
+    config_set(&l.key, "word_wrap", "true");
+    let mut want = bytes(1..=LONG);
+    let i = install("wrapsess_i", &["sessions"]);
+    let pad = l.open_in(&i);
+    assert!(is_large(&pad));
+    go_to(&pad, 9000);
+    pad.type_text("kept ");
+    splice(&mut want, at(9000), 0, "kept ");
+    close(pad);
+    l.is(&bytes(1..=LONG), "not saved");
+    let pad = l.launch(&i.exe, "");
+    assert!(is_large(&pad) && pad.modified() && pad.title() == "*big.txt - n7e_pad");
+    assert_eq!(caret(&pad), 9000);
+    config_set(&l.key, "word_wrap", "false");
+    close(pad);
+    // Without Word Wrap next time.
+    config_set(&l.key, "word_wrap", "false");
+    let pad = l.launch(&i.exe, "");
+    assert!(!is_large(&pad) && pad.modified());
+    assert_eq!(caret(&pad), 9000);
+    same(&pad.text().into_bytes(), &want, "all of it");
+    pad.command(IDM_SAVE);
+    l.is(&want, "saved");
     close(pad);
 }

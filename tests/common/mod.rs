@@ -140,6 +140,7 @@ extern "system" {
     fn MapViewOfFile(map: isize, access: u32, hi: u32, lo: u32, n: usize) -> *mut std::ffi::c_void;
     fn UnmapViewOfFile(view: *const std::ffi::c_void) -> i32;
     fn LockFile(file: isize, from: u32, from_hi: u32, len: u32, len_hi: u32) -> i32;
+    fn LockFileEx(file: isize, flags: u32, reserved: u32, len: u32, len_hi: u32, overlapped: *mut u64) -> i32;
     fn CloseHandle(h: isize) -> i32;
     fn GetShortPathNameW(path: *const u16, out: *mut u16, n: u32) -> u32;
     fn GetLongPathNameW(path: *const u16, out: *mut u16, n: u32) -> u32;
@@ -475,6 +476,20 @@ impl Drop for DenyListing {
 fn icacls(dir: &Path, args: &[&str]) {
     let out = Command::new("icacls").arg(dir).args(args).output().expect("icacls");
     assert!(out.status.success(), "icacls {args:?}: {}", String::from_utf8_lossy(&out.stdout));
+}
+
+/// Lets other processes read a file, but not write byte `from` or any after
+/// it, until dropped: a save then stops there. It doesn't count as having the
+/// file open for writing.
+pub struct NoWriting(#[allow(dead_code)] std::fs::File);
+
+impl NoWriting {
+    pub fn new(p: &Path, from: u64) -> NoWriting {
+        let f = std::fs::File::open(p).unwrap();
+        let mut ov = [0u64, 0, from, 0];
+        assert_ne!(unsafe { LockFileEx(f.as_raw_handle() as isize, 0 /* shared */ | 1 /* at once */, 0, u32::MAX, 0, ov.as_mut_ptr()) }, 0);
+        NoWriting(f)
+    }
 }
 
 /// Part of a file that no other process can read, until dropped.

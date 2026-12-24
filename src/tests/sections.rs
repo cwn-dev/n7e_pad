@@ -4,6 +4,7 @@
 use super::fuzz::{iters, rng};
 use super::Rng;
 use crate::logic;
+use crate::pieces::Pieces;
 use crate::sections::*;
 use crate::text::{self, Encoding};
 use std::sync::Mutex;
@@ -80,9 +81,9 @@ fn a_file_that_shrank_has_no_section() {
     let s = Shape { len: s.len + 1, ..s };
     assert_eq!(section(&read(&b), s, 0, 64, 16), None);
     assert_eq!(section(&|_, _| None, s, 0, 64, 16), None);
-    assert_eq!(Hunt::new(true, true, 0).step(&read(&b), s, 64, 8, &mut |_, _, _| None), Step::Unreadable);
+    assert_eq!(Hunt::new(true, true, 0).step(&read(&b), &|_, b| text::decode_part(b, s.enc), s, 64, 8, &mut |_, _, _| None), Step::Unreadable);
     let i = index(&b, s, 2);
-    assert_eq!((i.total, i.lines()), (None, 1), "the scan stops");
+    assert_eq!((i.total, i.breaks()), (None, 0), "the scan stops");
 }
 
 #[test]
@@ -158,7 +159,7 @@ fn fuzz_positions_in_any_bytes() {
 }
 
 /// The index gives the line of any place, and the start of any line, that
-/// counting from the top gives.
+/// counting from the top gives. (`tests/document.rs` has the same with edits.)
 #[test]
 fn fuzz_index() {
     let mut r = rng("fuzz_index");
@@ -169,14 +170,15 @@ fn fuzz_index() {
         let step = 2 * (1 + r.below(12));
         let i = index(&b, s, step);
         let last = line_at(&all, all.len());
-        assert_eq!((i.total, i.lines(), i.bad_utf8), (Some(last), last + 1, enc != Encoding::Utf8 && enc != Encoding::Utf8Bom && std::str::from_utf8(&b).is_err()));
+        let p = Pieces::new(enc, s.len);
+        assert_eq!((i.total, p.lines(&i), i.bad_utf8), (Some(last), last + 1, enc != Encoding::Utf8 && enc != Encoding::Utf8Bom && std::str::from_utf8(&b).is_err()));
         let u = r.below(all.len() + 1);
         let inside = u > 0 && (all[u - 1] == 13 && all.get(u) == Some(&10) || all.get(u).is_some_and(|c| c & 0xFC00 == 0xDC00));
         let at = s.body + byte_at(&b[s.body as usize..], u, enc) as u64;
-        if !inside { assert_eq!(i.line_of(&read(&b), s, at), Some(line_at(&all, u)), "{enc:?} step {step}, unit {u} of {all:?}"); }
+        if !inside { assert_eq!(p.line_of(&read(&b), &i, s.body, at), Some(line_at(&all, u)), "{enc:?} step {step}, unit {u} of {all:?}"); }
         let n = r.below(last as usize + 3) as u64;
         let want = (0..=all.len()).find(|&u| line_at(&all, u) == n && !(u > 0 && all[u - 1] == 13 && all.get(u) == Some(&10)));
-        assert_eq!(i.line_start(&read(&b), s, n), want.map(|u| s.body + byte_at(&b[s.body as usize..], u, enc) as u64), "{enc:?} step {step}, line {n} of {all:?}");
+        assert_eq!(p.line_start(&read(&b), &i, s.body, n), want.map(|u| s.body + byte_at(&b[s.body as usize..], u, enc) as u64), "{enc:?} step {step}, line {n} of {all:?}");
     }
 }
 
@@ -211,7 +213,7 @@ fn fuzz_hunt() {
             n += 1;
             assert!(n < 200, "never ends");
             assert!(h.percent(s) <= 100);
-            match h.step(&read(&b), s, size, 32, &mut |t, from, _| logic::find_in(t, &p, from, down, fold).map(|i| (i, i + p.len()))) {
+            match h.step(&read(&b), &|_, b| text::decode_part(b, enc), s, size, 32, &mut |t, from, _| logic::find_in(t, &p, from, down, fold).map(|i| (i, i + p.len()))) {
                 Step::More => {}
                 end => break end,
             }
