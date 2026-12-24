@@ -108,11 +108,11 @@ So in a file indented with tabs, indenting a line puts the 4 spaces in front of 
 
 A file over 32 MB (`large_file_mb` in the [settings](#settings)) opens about as fast as an empty window, whatever its size, and n7e pad stays at about 20 MB of memory: it loads only the part of the file around what is in view, about 1 MB (64 KB with Word Wrap on), and the next part as you get near its end. The title bar says `(view only)`.
 
-- Scrolling, the scroll bar, Page Up and Page Down, Ctrl+Home and Ctrl+End, Go To, Find Next and Find Previous (also in Regex mode), Ln/Col and the line numbers of `lines.dll` work across the whole file.
+- Scrolling, the scroll bar, Page Up and Page Down, Ctrl+Home and Ctrl+End, Go To, Vim keys' `G`, `gg`, `500G` and `:500`, Find Next and Find Previous (also in Regex mode), Ln/Col and the line numbers of `lines.dll` work across the whole file.
 - The lines are counted in the background after the file opens, at a few hundred MB a second. Until that has got as far as the part in view, the status bar shows `Ln …`, and Go To can't go further than the lines counted.
 - A long search shows how far it has got in the status bar and leaves the window usable. Esc stops it.
 - The file can't be changed or saved, by typing, pasting, Replace, a plugin or anything else; the status bar says so when you try. To change it, raise `large_file_mb` and open it again.
-- Select All, a selection and Copy, and Vim keys' motions and search, reach only the part that is loaded. A selection is cut when what it covers is no longer loaded.
+- Select All, a selection and Copy, and Vim keys' search and other commands, reach only the part that is loaded. A selection is cut when what it covers is no longer loaded.
 - Other programs can go on writing to the file. You are asked whether to reload it, as for any other file. After No, what is loaded next comes from the changed file, so line numbers may be off until you open it again.
 
 ### Explorer context menu

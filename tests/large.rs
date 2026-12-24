@@ -315,12 +315,128 @@ fn vim_keys_only_look() {
     }
     pad.type_text("u");
     assert!(pad.text() == text && !pad.modified(), "u");
-    // To the end of the section, and so on into the next.
-    pad.type_text("G");
-    assert!(pad.text() != text && caret(&pad) > 16_000, "{}", caret(&pad));
     pad.type_text(":q\r");
     let mut pad = pad;
     assert_eq!(pad.wait_exit(), 0);
+    l.untouched();
+}
+
+/// The caret is on the empty line after the file's last line break, with the
+/// end of the file filling the view.
+fn at_the_end(pad: &Pad, what: &str) {
+    let t = pad.text();
+    assert!(t.ends_with(&line(LINES)), "{what}: the end is loaded");
+    assert_eq!(pad.caret(), t.encode_utf16().count(), "{what}: the caret");
+    assert!((LINES - 100..LINES - 3).contains(&top(pad)), "{what}: {} is at the top", top(pad));
+}
+
+/// Vim's `G`, `gg`, `30000G` and `:30000` go by the whole file, not by the part loaded.
+#[test]
+fn vim_keys_go_to_any_line() {
+    let l = Large::new("vimgo");
+    let pad = l.open_in(&install("vimgo_i", &["vim", "lines"]));
+    // Until the lines are counted, one further on can't be found.
+    wait_for("the count", || { pad.type_text(&format!("{LINES}G")); (caret(&pad) == LINES).then_some(()) });
+    for wrap in [false, true] {
+        if wrap { pad.command(IDM_WRAP); }
+        let to = |keys: &str, n: usize| {
+            pad.type_text(keys);
+            assert_eq!(caret(&pad), n, "{keys}, wrap {wrap}");
+            assert!(top(&pad) <= n && n < top(&pad) + 100, "{keys}: {} is at the top", top(&pad));
+        };
+        to("gg", 1);
+        assert_eq!(top(&pad), 1);
+        pad.type_text("G");
+        at_the_end(&pad, "G");
+        to("30000G", 30_000);
+        to("j", 30_001);
+        to("20000gg", 20_000);
+        to(":40000\r", 40_000);
+        to(":1\r", 1);
+        pad.type_text(":$\r");
+        at_the_end(&pad, ":$");
+        to("gg", 1);
+        pad.type_text("999999G");
+        at_the_end(&pad, "past the last line");
+
+        // Visual mode: the selection is cut to what is loaded, and says so.
+        to("30000G", 30_000);
+        pad.type_text("vG");
+        assert!(status(&pad).starts_with("The selection was cut"), "{}", status(&pad));
+        assert!(pad.text().ends_with(&line(LINES)));
+        pad.type_text("gg");
+        assert!(top(&pad) == 1 && status(&pad).starts_with("The selection was cut"));
+        pad.type_text("\u{1b}");
+        assert_eq!(caret(&pad), 1);
+        // Within what is loaded all of it stays.
+        to("gg", 1);
+        pad.type_text("4GVgg");
+        assert_eq!(send(pad.edit(), 0xB0 /* EM_GETSEL */, 0, 0), (59 * 4) << 16, "lines 1 to 4");
+        pad.type_text("\u{1b}");
+    }
+    pad.type_text(":q\r");
+    let mut pad = pad;
+    assert_eq!(pad.wait_exit(), 0);
+    l.untouched();
+}
+
+extern "system" {
+    fn GetWindowThreadProcessId(h: isize, pid: *mut u32) -> u32;
+    fn GetCurrentThreadId() -> u32;
+    fn AttachThreadInput(a: u32, b: u32, attach: i32) -> i32;
+    fn SetKeyboardState(keys: *const [u8; 256]) -> i32;
+}
+
+/// A key with Ctrl, and perhaps Shift, held down as far as the app can tell.
+fn ctrl_key(pad: &Pad, vk: usize, shift: bool) {
+    let mut keys = [0u8; 256];
+    keys[0x11] = 0x80;
+    if shift { keys[0x10] = 0x80; }
+    unsafe {
+        let (us, app) = (GetCurrentThreadId(), GetWindowThreadProcessId(pad.hwnd as isize, std::ptr::null_mut()));
+        assert!(AttachThreadInput(us, app, 1) != 0);
+        assert!(SetKeyboardState(&keys) != 0);
+        send(pad.edit(), WM_KEYDOWN, vk, 1 | 1 << 24);
+        SetKeyboardState(&[0; 256]);
+        AttachThreadInput(us, app, 0);
+    }
+}
+
+/// Ctrl+Home and Ctrl+End go to the file's ends, also with Vim keys on.
+#[test]
+fn ctrl_home_and_end_reach_the_files_ends() {
+    const VK_END: usize = 0x23;
+    const VK_HOME: usize = 0x24;
+    let l = Large::new("ends");
+    let i = Install::with_vim("ends_i");
+    for vim in [false, true] {
+        let pad = if vim { l.open_in(&i) } else { l.open() };
+        for wrap in [false, true] {
+            if wrap { pad.command(IDM_WRAP); }
+            let what = format!("vim {vim}, wrap {wrap}");
+            // From the start, the middle and the end itself.
+            ctrl_key(&pad, VK_END, false);
+            at_the_end(&pad, &what);
+            ctrl_key(&pad, VK_END, false);
+            at_the_end(&pad, &what);
+            ctrl_key(&pad, VK_HOME, false);
+            assert_eq!((caret(&pad), top(&pad)), (1, 1), "{what}");
+            go_to(&pad, 30_000);
+            ctrl_key(&pad, VK_HOME, false);
+            assert_eq!((caret(&pad), top(&pad)), (1, 1), "{what}");
+            go_to(&pad, 30_000);
+            ctrl_key(&pad, VK_END, true);
+            at_the_end(&pad, &format!("Shift, {what}"));
+            assert!(status(&pad).starts_with("The selection was cut"), "{what}: {}", status(&pad));
+            // Near enough, all of the selection is kept.
+            go_to(&pad, 5);
+            ctrl_key(&pad, VK_HOME, true);
+            assert_eq!(send(pad.edit(), 0xB0 /* EM_GETSEL */, 0, 0), (59 * 4) << 16, "{what}: lines 1 to 4");
+            assert_eq!((pad.caret(), top(&pad)), (0, 1), "{what}");
+        }
+        pad.command(IDM_WRAP);
+        close(pad);
+    }
     l.untouched();
 }
 

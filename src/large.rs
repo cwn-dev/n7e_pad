@@ -408,6 +408,32 @@ pub fn go_to(n: u64) {
     match at { Some(at) => select(at, at), None => note(UNREADABLE) }
 }
 
+/// Have line `n` (from 0; past the last, the last) loaded, for a plugin: where
+/// it starts in the control's text. If the section had to change, the caret is
+/// there, and with `extend` the selection runs from its anchor, as far as that is loaded.
+pub fn load_line(n: u64, extend: bool) -> Option<usize> {
+    let l = cur()?;
+    let i = l.scan.index.lock().unwrap();
+    let (total, counted) = (i.total, i.lines());
+    let mut at = i.line_start(&l.read(), l.s, n.min(total.unwrap_or(u64::MAX)));
+    drop(i);
+    // The last line, before it is known where it starts: the plugin sees that in the text.
+    if n >= total.unwrap_or(usize::MAX as u64) { at = at.or(Some(l.s.len)); }
+    let Some(at) = at else {
+        note(&if total.is_some() { UNREADABLE.into() } else { counting(counted) });
+        return None;
+    };
+    if at < l.from || at > l.to() || at == l.to() && at < l.s.len {
+        let (anchor, ..) = place(app().cur)?;
+        if !load(at) { return None; }
+        put(at, (if extend { anchor } else { at }, at));
+    }
+    Some(cur()?.unit(at))
+}
+
+/// Why a line can't be gone to yet.
+pub fn counting(lines: u64) -> String { format!("The lines are still being counted, up to line {lines} so far. Try again in a moment.") }
+
 /// Select these bytes and scroll to them.
 fn select(from: u64, to: u64) {
     let Some(l) = cur() else { return };

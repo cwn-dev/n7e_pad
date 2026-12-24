@@ -217,6 +217,9 @@ fn key(k: u16) -> bool {
         st().vim.feed(k, &Ctx { t: &[], caret: 0, nl: &[], page: 1, clip: &clipboard })
     } else {
         st().vim.expandtab = (h.tabs_to_spaces)(h.ctx);
+        let mut lines = 0;
+        (h.first_line)(h.ctx, &mut lines);
+        st().vim.part = lines > 0;
         let nl = unsafe { (h.line_ending)(h.ctx).as_slice() };
         let (t, c, (s, e)) = (text(), caret(), selection());
         st().vim.follow_selection(t, if c == s { e } else { s }, c);
@@ -273,6 +276,15 @@ fn apply(e: Effect) -> bool {
             let flags = if nu { NUMBERS_ON } else { 0 } | if rnu { NUMBERS_RELATIVE } else { 0 };
             let shown = unsafe { SendMessageW((h.edit_window)(c), RegisterWindowMessageA(LINE_NUMBERS_MSG.as_ptr()), flags, 0) };
             if shown == 0 && flags != 0 { st().vim.msg = "Line numbers need plugins\\lines.dll".into(); }
+        }
+        Effect::Line(n) => {
+            let visual = matches!(st().vim.mode, Mode::Visual | Mode::VisualLine);
+            let at = (h.load_line)(c, n, visual);
+            if at != usize::MAX {
+                let (c, (s, e)) = (caret(), selection());
+                let (anchor, caret) = st().vim.at_line(text(), at, if c == s { e } else { s });
+                set_selection(anchor, caret);
+            }
         }
         Effect::Clip(t) => set_clipboard(&t),
     }

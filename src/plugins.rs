@@ -55,6 +55,7 @@ static HOST: HostApi = HostApi {
     open_doc: h_open_doc,
     tabs_to_spaces: h_tabs_to_spaces,
     first_line: h_first_line,
+    load_line: h_load_line,
 };
 
 /// The first command id of plugin menus; the k-th menu added gets 256 from
@@ -328,6 +329,11 @@ extern "C" fn h_first_line(_: *mut c_void, lines: *mut usize) -> usize {
     };
     if !lines.is_null() { unsafe { *lines = all as usize }; }
     first.map_or(usize::MAX, |n| n as usize)
+}
+
+extern "C" fn h_load_line(_: *mut c_void, line: usize, extend: bool) -> usize {
+    unlock_text();
+    large::load_line(line as u64, extend).unwrap_or(usize::MAX)
 }
 
 extern "C" fn h_visible_lines(_: *mut c_void) -> usize {

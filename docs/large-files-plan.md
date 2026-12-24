@@ -141,7 +141,7 @@ Details:
    The results set the size limit and confirm what's actually slow.
 1. **Read-only large-file mode:** opening, the scan, the section and moving it, the scroll bar, Go To, Ln/Col, Find, and `lines.dll`'s starting line. Typing in large-file mode is refused with a status message (or `ES_READONLY`). This is useful on its own for logs, and it's the lower-risk half.
 2. **Editing:** dirty blocks, Save through the temporary file, undo in whole-document positions, and the ANSI-loss prompt.
-3. **Whole-document operations:** streaming Replace All, a selection beyond the section, and Vim's whole-document motions.
+3. **Whole-document operations:** streaming Replace All, a selection beyond the section, and Vim's search, ranges and operators over the whole document (`G`, `gg` and `:500` came with phase 1).
 4. **Speed-ups:**
    - save only from the first changed byte onwards (good for appending to logs);
    - tune the section size;
@@ -182,5 +182,5 @@ The user's (2026-12-23, issue 4): viewing only first is fine; and the limit must
 3. **Locking:** none while viewing. Other programs may write, rename over or delete the file, and a change is asked about as for any file. Open again for phase 2.
 4. **Selection beyond the section:** Select All, Copy and any selection cover only the loaded section for now; the status bar says so. Phase 3.
 5. **NULs:** shown as spaces. What saving does with them is still open, for phase 2: keep them in unchanged parts (unlike the original), or spaces everywhere, which means encoding every part again.
-6. **Plugins:** one new `HostApi` field, `first_line`, for `lines.dll`. Vim keys work within the section until phase 3.
+6. **Plugins:** two new `HostApi` fields: `first_line`, for `lines.dll`, and `load_line`, for Vim's `G`, `gg` and `:500` (the user's wish on trying phase 1, 2026-12-24). The rest of Vim keys work within the section until phase 3.
 7. **Invalid UTF-8 found late by the scan:** the file switches to ANSI and the section is loaded again.

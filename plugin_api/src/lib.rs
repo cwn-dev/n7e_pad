@@ -229,6 +229,14 @@ pub struct HostApi {
     /// `*lines` (unless null) is set to the lines counted so far in the whole
     /// file, or 0 if it isn't a large one.
     pub first_line: extern "C" fn(ctx: *mut c_void, lines: *mut usize) -> usize,
+    /// In a large file, change the section to the one holding line `line` of
+    /// the file (from 0; past the last, the last) and return where that line
+    /// starts in the new `text`. The caret goes there if the section changed;
+    /// with `extend` the selection's anchor stays, as far as it is still
+    /// loaded. `usize::MAX`, with nothing changed, if it isn't a large file or
+    /// the line can't be found (yet): the user has been told why. (Added
+    /// later than `first_line`: check `size`.)
+    pub load_line: extern "C" fn(ctx: *mut c_void, line: usize, extend: bool) -> usize,
 }
 
 /// A file's last-write time (a `FILETIME` as one number) and size in bytes,

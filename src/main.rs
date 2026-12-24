@@ -1914,7 +1914,7 @@ unsafe extern "system" fn goto_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> is
                 let (max, all) = large::lines().unwrap_or_else(|| (send(app().edit, EM_GETFILELINECOUNT, 0, 0) as u64, true));
                 if ok == 0 || n == 0 || n as u64 > max {
                     let t = if ok == 0 || n == 0 || all { wide("The line number is beyond the total number of lines") }
-                            else { wide(&format!("The lines are still being counted, up to line {max} so far. Try again in a moment.")) };
+                            else { wide(&large::counting(max)) };
                     MessageBoxW(h, t.as_ptr(), wz!("n7e_pad - Goto Line"), MB_OK);
                     send(GetDlgItem(h, 100), EM_SETSEL, 0, -1);
                     SetFocus(GetDlgItem(h, 100));
