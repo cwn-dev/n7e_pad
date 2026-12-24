@@ -19,7 +19,7 @@
 //! - Counts are capped at `MAX_COUNT`, and repeated motions stop once they
 //!   stop moving.
 
-use core::cell::OnceCell;
+use core::cell::{Cell, OnceCell};
 
 pub const ESC: u16 = 0x1B;
 const BS: u16 = 0x08;
@@ -187,10 +187,14 @@ pub struct Vim {
     /// adapter sets it from the host's `tabs_to_spaces` preference, which the
     /// host's own Tab (Insert mode's) follows too.
     pub expandtab: bool,
-    /// The text is only a part of the file (a large one, for viewing only), so
-    /// `G`, `gg` and `:12` are the adapter's to do (`Effect::Line`).
+    /// The text is only a part of the file (a large one), so `G`, `gg` and
+    /// `:12` are the adapter's to do (`Effect::Line`). Operators and ranges to
+    /// a line of the file are refused, and a search says that it was only here.
     pub part: bool,
 }
+
+/// Refusing what would have to reach outside the part that is loaded.
+const PART: &str = "Only part of the file is loaded: this command needs all of it";
 
 // ---------------------------------------------------------------- text helpers
 
@@ -907,6 +911,7 @@ impl Vim {
                 return match parse_motion(k, j, true) {
                     Parse::More => None,
                     Parse::Bad => Some(false),
+                    Parse::Done(Motion::FirstLine | Motion::LastLine, _) if self.part => { self.msg = PART.into(); Some(false) }
                     Parse::Done(m, _) => {
                         let m = if op == Op::Change && m == Motion::WordFwd(false) && cur < t.len() && class(t[cur], false) != 0 { Motion::WordEnd(false) }
                             else if op == Op::Change && m == Motion::WordFwd(true) && cur < t.len() && class(t[cur], true) != 0 { Motion::WordEnd(true) }
@@ -1218,6 +1223,8 @@ impl Vim {
         if r.is_some() { return r; }
         let r = if fwd { find_lit(t, p, 0, true, word, ic) } else { find_lit(t, p, t.len(), false, word, ic) };
         self.msg = match r {
+            _ if self.part => format!("{} in the part of the file that is loaded (Ctrl+F searches all of it): {}",
+                                      if r.is_some() { "No more matches" } else { "Pattern not found" }, to_s(&self.search)),
             Some(_) => if fwd { "search hit BOTTOM, continuing at TOP" } else { "search hit TOP, continuing at BOTTOM" }.into(),
             None => format!("E486: Pattern not found: {}", to_s(&self.search)),
         };
@@ -1736,11 +1743,13 @@ impl Vim {
             while *i < b.len() && b[*i].is_ascii_digit() { *i += 1; }
             (*i > st).then(|| s[st..*i].parse::<usize>().unwrap_or(usize::MAX))
         };
+        // A line of the whole file is named, not one from here.
+        let of_file = Cell::new(s.starts_with('%'));
         let addr = |i: &mut usize| -> Option<usize> {
             let mut base = match b.get(*i) {
                 Some(b'.') => { *i += 1; Some(here()) }
-                Some(b'$') => { *i += 1; Some(total() - 1) }
-                _ => num(i).map(|n| n.saturating_sub(1)),
+                Some(b'$') => { *i += 1; of_file.set(true); Some(total() - 1) }
+                _ => num(i).map(|n| { of_file.set(true); n.saturating_sub(1) }),
             };
             while let Some(&sign @ (b'+' | b'-')) = b.get(*i) {
                 *i += 1;
@@ -1773,11 +1782,12 @@ impl Vim {
             (&rest[..p], rest[p..].trim_start())
         };
         match name {
-            // `:12` and `:$` are lines of the file. shortcut: `:.+5` and ranges count
-            // within the part; when large files can be edited, number them from `first_line`.
+            // `:12` and `:$` are lines of the file.
             "" if self.part && (s == "$" || !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) => {
                 out.effects.push(Effect::Line(if s == "$" { usize::MAX } else { s.parse::<usize>().unwrap_or(usize::MAX).saturating_sub(1) }));
             }
+            // shortcut: refused also where those lines are loaded; number them from the host's `first_line` if missed.
+            _ if self.part && of_file.get() => self.msg = PART.into(),
             "" => {
                 if let Some((_, l)) = range {
                     let p = first_nonblank(t, line_index(t, l));
@@ -2301,6 +2311,28 @@ mod tests {
         assert_eq!(line("43860002G"), [Effect::Line(43_860_001)]);
         assert_eq!(line("G"), [Effect::Line(usize::MAX)]);
         assert_eq!(line(":43860002\r"), [Effect::Line(43_860_001)]);
+    }
+
+    /// What names lines of the whole file, or searches it, isn't done to the
+    /// part that is loaded as if it were all; the rest is.
+    #[test] fn a_part_is_not_the_whole_file() {
+        let run = |keys: &str| {
+            let mut b = Buf::new("a1\na2\na3\na4");
+            b.v.part = true;
+            b.keys(keys);
+            (b.text(), b.v.msg.clone())
+        };
+        for keys in ["dG", "jdgg", "d2G", ">G", "cG", ":%d<CR>", ":2,3d<CR>", ":.,$d<CR>", ":%s/a/b/<CR>", ":2d<CR>", ":$-1<CR>"] {
+            assert_eq!(run(keys).0, "a1\na2\na3\na4", "{keys}");
+        }
+        for keys in ["dG", ":%d<CR>", ":2,3d<CR>", ":.,$y<CR>"] { assert_eq!(run(keys).1, PART, "{keys}"); }
+        assert_eq!(run("jdd").0, "a1\na3\na4");
+        assert_eq!(run("dj").0, "a3\na4");
+        assert_eq!(run("j:d<CR>").0, "a1\na3\na4");
+        assert_eq!(run(":.,.+1d<CR>").0, "a3\na4");
+        assert_eq!(run("Vj:s/a/b/<CR>").0, "b1\nb2\na3\na4");
+        assert!(run("/a3<CR>").1.is_empty());
+        for keys in ["/a1<CR>", "/x<CR>", "j?a4<CR>"] { assert!(run(keys).1.contains("part of the file"), "{keys}"); }
     }
 
     #[test] fn ex_commands() {
