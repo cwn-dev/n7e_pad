@@ -1583,8 +1583,7 @@ fn a_file_with_unsaved_edits_is_locked() {
     // Closed without saving.
     pad.command_async(IDM_CLOSE);
     assert!(answer(&pad, IDNO).contains("big.txt"));
-    wait_for("closed", || (!is_large(&pad)).then_some(()));
-    assert!(free(&l.file), "closed");
+    wait_for("closed, and the file free", || (!is_large(&pad) && free(&l.file)).then_some(()));
     let mut want = bytes(1..=LINES);
     splice(&mut want, at(30_000), 0, "y");
     l.is(&want, "only what was saved");
