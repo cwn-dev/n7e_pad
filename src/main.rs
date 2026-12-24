@@ -1087,7 +1087,7 @@ fn update_status(force: bool) {
         }
         if force || zoom != a.last_status.2 { set_part(2, &format!(" {}%", zoom)); }
         if force {
-            if !a.plugins.is_empty() { set_part(0, &format!(" {}", a.plugin_status)); }
+            if !a.plugins.is_empty() && !a.noted { set_part(0, &format!(" {}", a.plugin_status)); }
             set_part(3, match a.eol { EC_ENDOFLINE_LF => " Unix (LF)", EC_ENDOFLINE_CR => " Macintosh (CR)", _ => " Windows (CRLF)" });
             set_part(4, &format!(" {}", a.encoding.label()));
         }
