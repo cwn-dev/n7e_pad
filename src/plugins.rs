@@ -345,7 +345,6 @@ extern "C" fn h_visible_lines(_: *mut c_void) -> usize {
 }
 
 extern "C" fn h_replace(_: *mut c_void, s: usize, e: usize, t: Utf16) {
-    if !large::may_change() { return; }
     if large::reaches_out(s, e) { return note(large::PART); }
     // Copy first, as the new text may point into the buffer being replaced,
     // with room for replace_sel's NUL, and without aborting if memory is short.
@@ -354,6 +353,7 @@ extern "C" fn h_replace(_: *mut c_void, s: usize, e: usize, t: Utf16) {
     if v.try_reserve_exact(src.len() + 1).is_err() { return out_of_memory(); }
     v.extend_from_slice(src);
     unlock_text();
+    if !large::may_change() { return; }
     // Undo gives back the user's selection, not the range selected here.
     let (ss, se) = get_sel();
     let caret = unsafe { send(app().edit, EM_GETCARETINDEX, 0, 0) } as usize;

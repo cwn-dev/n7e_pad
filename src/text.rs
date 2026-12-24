@@ -60,6 +60,17 @@ impl File {
         Ok(f)
     }
 
+    /// Its `Stamp` now. None if it can't be reached any more.
+    pub fn stamp(&self) -> Option<Stamp> {
+        let (mut w, mut size) = ([0u32; 2], 0);
+        if unsafe { GetFileTime(self.h, null_mut(), null_mut(), &mut w) == 0 || GetFileSizeEx(self.h, &mut size) == 0 } { return None; }
+        Some(((w[1] as u64) << 32 | w[0] as u64, size as u64))
+    }
+
+    /// One whose drive has been taken out.
+    #[cfg(test)]
+    pub fn unplugged() -> File { File { h: INVALID_HANDLE_VALUE, size: 0 } }
+
     /// Up to `n` bytes from byte `at`: fewer only at the end of the file.
     /// `TooLarge` if there isn't memory for them.
     pub fn read(&self, at: u64, n: usize) -> Result<Vec<u8>, LoadError> {

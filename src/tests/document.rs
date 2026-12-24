@@ -4,11 +4,12 @@
 
 use super::fuzz::{iters, rng};
 use super::{w, Rng};
-use crate::document::{Document, Failed, Refused};
+use crate::document::{Document, Failed, Refused, ROOM};
 use crate::sections::{breaks, scan, width, Index, Shape};
 use crate::text::{self, Encoding};
 use crate::undo::{Edit, History, Kind};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -168,6 +169,118 @@ fn a_file_that_cant_be_held_is_refused() {
     std::fs::remove_file(&p).unwrap();
     assert_eq!(doc.hold(), Err(Refused::Unreachable));
     assert!(!doc.locked());
+}
+
+fn stamp(p: &Path) -> Option<text::Stamp> { let mut z = path(p); z.push(0); text::stamp(&z) }
+
+/// Saving `d` over its file and to another one is refused, and changes neither.
+fn cant_be_saved(d: &mut Document, p: &Path) {
+    let was = std::fs::read(p).unwrap();
+    let to = p.with_extension("other");
+    let refused = |r: Result<u64, Failed>| assert!(matches!(&r, Err(Failed::Untouched(why)) if why == Refused::Changed.why()), "{r:?}");
+    refused(d.save(d.s.enc, &mut [], &mut |_| ()));
+    refused(d.save_as(&path(&to), d.s.enc, &mut [], &mut |_| ()));
+    assert_eq!(d.hold(), Err(Refused::Changed));
+    assert!(std::fs::read(p).unwrap() == was && !to.exists());
+}
+
+/// A lock that still works says that a file with another time has the same
+/// text. One that has ended, with its drive or its share, says nothing.
+#[test]
+fn a_lock_that_has_ended_is_no_lock() {
+    let d = Dir::new("ended");
+    let p = d.0.join(own("a"));
+    let mut doc = open(&p, b"one two three", Encoding::Utf8);
+    edit(&mut doc, 4, 3, "2");
+    let set_time = |s: u64| {
+        // FILE_WRITE_ATTRIBUTES, which a lock doesn't stop.
+        let f = std::fs::OpenOptions::new().access_mode(0x100).open(&p).unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(s)).unwrap();
+        stamp(&p)
+    };
+    let now = set_time(60);
+    assert!(doc.restamp(now));
+    assert_eq!(doc.stamp(), now);
+    let (time, size) = now.unwrap();
+    for other in [None, Some((time, size + 1)), Some((time + 1, size))] { assert!(!doc.restamp(other), "not the file that is locked: {other:?}"); }
+
+    // Ended, with the file as it was: locked again.
+    doc.unplug(false);
+    assert_eq!(doc.hold(), Ok(()));
+    assert!(std::fs::OpenOptions::new().write(true).open(&p).is_err());
+    // Another time, or another text of the same size: there is no telling which.
+    for theirs in [None, Some(b"ONE two three")] {
+        doc.unplug(false);
+        let was = doc.stamp();
+        if let Some(b) = theirs { std::fs::write(&p, b).unwrap(); }
+        let now = set_time(120);
+        assert!(!doc.restamp(now));
+        assert_eq!(doc.stamp(), was, "as it was locked");
+        cant_be_saved(&mut doc, &p);
+    }
+}
+
+/// A save stopped partway because the file went out of reach. Once it is back,
+/// only the user can say that nothing else has changed it.
+#[test]
+fn a_save_cut_off_goes_on_only_if_told_to() {
+    let d = Dir::new("cut_off");
+    let p = d.0.join(own("a"));
+    let mut doc = open(&p, &[b'a'; 100], Encoding::Utf8);
+    edit(&mut doc, 40, 1, "new");
+    let want = all(&doc);
+    let (temp, from) = fail(&mut doc, &p, 60);
+    assert_eq!(from, 40);
+    doc.unplug(true);
+    cant_be_saved(&mut doc, &p);
+    assert!(temp.exists());
+    doc.accept(stamp(&p));
+    assert_eq!(all(&doc), want);
+    doc.save(Encoding::Utf8, &mut [], &mut |_| ()).unwrap();
+    assert_eq!(std::fs::read(&p).unwrap(), want);
+    assert!(!temp.exists());
+    // What is known isn't given up for the asking.
+    let was = doc.stamp();
+    doc.accept(Some((1, 1)));
+    assert_eq!(doc.stamp(), was);
+}
+
+/// A full disk stops a save before it has written over anything: its own
+/// file, or one that Save As replaces, in this encoding or another.
+#[test]
+fn a_full_disk_costs_no_file_its_text() {
+    let d = Dir::new("full");
+    let (p, to) = (d.0.join(own("a")), d.0.join(own("b")));
+    let old: Vec<u8> = "caf\u{E9} ".repeat(20).into_bytes();
+    let mut doc = open(&p, &old, Encoding::Utf8);
+    edit(&mut doc, 6, 0, "\u{4E2D}\u{1F600} and more");
+    let want = all(&doc);
+    let full = |room: u64, save: &mut dyn FnMut() -> Result<u64, Failed>| {
+        ROOM.set(room);
+        assert!(matches!(save(), Err(Failed::Untouched(_))));
+        ROOM.set(u64::MAX);
+    };
+    full(want.len() as u64 - 1, &mut || doc.save(Encoding::Utf8, &mut [], &mut |_| ()));
+    assert_eq!(std::fs::read(&p).unwrap(), old);
+    for enc in [Encoding::Utf8, Encoding::Utf16Le, Encoding::Utf8Bom] {
+        let new = [text::bom(enc), &text::encode(&w(std::str::from_utf8(&want).unwrap()), enc).unwrap().0[text::bom(enc).len()..]].concat();
+        for theirs in [&b"theirs"[..], b""] {
+            std::fs::write(&to, theirs).unwrap();
+            // A byte too few, up to the last.
+            full(new.len() as u64 - 1, &mut || doc.save_as(&path(&to), enc, &mut [], &mut |_| ()));
+            assert_eq!(std::fs::read(&to).unwrap(), theirs, "{enc:?}");
+        }
+        assert!(all(&doc) == want && doc.locked());
+        // Just enough; and none more is needed over a longer file.
+        for theirs in [10, 1000] {
+            let mut doc = open(&d.0.join(own("c")), &want, Encoding::Utf8);
+            std::fs::write(&to, vec![b'x'; theirs]).unwrap();
+            ROOM.set(if theirs == 10 { new.len() as u64 } else { 0 });
+            doc.save_as(&path(&to), enc, &mut [], &mut |_| ()).unwrap();
+            ROOM.set(u64::MAX);
+            assert_eq!(std::fs::read(&to).unwrap(), new, "{enc:?}");
+        }
+    }
 }
 
 /// What ANSI can't hold stays on the screen and is `?` in the file.

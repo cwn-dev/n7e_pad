@@ -156,6 +156,11 @@ extern "system" {
     fn WaitForSingleObject(h: isize, ms: u32) -> u32;
     fn GetExitCodeProcess(h: isize, code: *mut u32) -> i32;
     fn TerminateProcess(h: isize, code: u32) -> i32;
+    fn GetCurrentProcess() -> isize;
+    fn DuplicateHandle(from: isize, h: isize, to: isize, new: *mut isize, access: u32, inherit: i32, options: u32) -> i32;
+    fn CreateEventW(sa: *const u8, manual: i32, set: i32, name: *const u16) -> isize;
+    fn GetFileType(h: isize) -> u32;
+    fn GetFinalPathNameByHandleW(h: isize, buf: *mut u16, n: u32, flags: u32) -> u32;
 }
 
 /// STARTUPINFOEXW.
@@ -492,12 +497,13 @@ impl NoWriting {
     }
 }
 
-/// Part of a file that no other process can read, until dropped.
+/// Part of a file that no other process can read, until dropped. It doesn't
+/// count as having the file open for writing.
 pub struct RangeLock(std::fs::File);
 
 impl RangeLock {
     pub fn new(p: &Path, from: u32, len: u32) -> RangeLock {
-        let f = std::fs::OpenOptions::new().read(true).write(true).open(p).unwrap();
+        let f = std::fs::File::open(p).unwrap();
         assert_ne!(unsafe { LockFile(f.as_raw_handle() as isize, from, 0, len, 0) }, 0);
         RangeLock(f)
     }
@@ -641,6 +647,32 @@ impl Pad {
     pub fn hold_file_checks(&self) {
         self.deactivate();
         unsafe { EnableWindow(self.hwnd, 0) };
+    }
+
+    /// End every handle it has to file `p`, as taking out the drive does: the
+    /// file is free, and can't be read through them any more.
+    pub fn unplug(&self, p: &Path) {
+        let (theirs, name) = (self.child.raw(), std::fs::canonicalize(p).unwrap());
+        let (mut buf, mut ended) = ([0u16; 1024], 0);
+        unsafe {
+            let (us, event) = (GetCurrentProcess(), CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()));
+            for h in (4..0x4000).step_by(4) {
+                let mut ours = 0;
+                if DuplicateHandle(theirs, h, us, &mut ours, 0, 0, 2 /* DUPLICATE_SAME_ACCESS */) == 0 { continue; }
+                // 1: FILE_TYPE_DISK. Asking a pipe for its name can hang.
+                let n = if GetFileType(ours) == 1 { GetFinalPathNameByHandleW(ours, buf.as_mut_ptr(), 1024, 0) as usize } else { 0 };
+                CloseHandle(ours);
+                if String::from_utf16_lossy(&buf[..n.min(1024)]) != name.to_str().unwrap() { continue; }
+                DuplicateHandle(theirs, h, 0, std::ptr::null_mut(), 0, 0, 1 /* DUPLICATE_CLOSE_SOURCE */);
+                // Something that isn't a file takes its number, before another file does.
+                let mut new = 0;
+                for _ in 0..1000 { if new != h { DuplicateHandle(us, event, theirs, &mut new, 0, 0, 2); } }
+                assert_eq!(new, h, "the handle's number");
+                ended += 1;
+            }
+            CloseHandle(event);
+        }
+        assert!(ended > 0, "{} isn't open", p.display());
     }
 
     pub fn show(&self, cmd: i32) { unsafe { ShowWindow(self.hwnd, cmd) }; }

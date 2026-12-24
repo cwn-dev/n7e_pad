@@ -569,7 +569,7 @@ unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -
         if !a.undo_busy && (change_kind(m, w).is_some() || m == WM_CHAR && w == 0x7F) && !large::may_change() { return 0; }
         if a.edit_depth == 0 {
             match if m == WM_CHAR { large::half(w as u16) } else { None } {
-                Some(None) => return 0,
+                Some(None) => { large::settle(); return 0; }
                 Some(Some(c)) => return recorded(h, EM_REPLACESEL, 0, c.as_ptr() as LPARAM, undo::Kind::Typing),
                 None => {}
             }
@@ -578,9 +578,9 @@ unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -
     }
     match m {
         // Ctrl+Backspace arrives as WM_CHAR 0x7F; delete the previous word instead of inserting a box.
-        WM_CHAR if w == 0x7F => { delete_prev_word(); return 0; }
+        WM_CHAR if w == 0x7F => { delete_prev_word(); large::settle(); return 0; }
         // Tab indents the selected lines rather than replacing the selection.
-        WM_CHAR if w == 9 && app_has_selection() => { shift_lines(true); return 0; }
+        WM_CHAR if w == 9 && app_has_selection() => { shift_lines(true); large::settle(); return 0; }
         // With tabs_to_spaces, spaces up to the next tab stop: typing, for undo, as a tab is.
         WM_CHAR if w == 9 && a.s.tabs_to_spaces => {
             let p = get_sel().0;
@@ -907,7 +907,6 @@ fn delete_prev_word() {
 /// Tab (`indent`) or Shift+Tab on the selected lines, as one undo step,
 /// keeping the caret at its end of the selection.
 fn shift_lines(indent: bool) {
-    if !large::may_change() { return; }
     let (s, e) = get_sel();
     let caret = unsafe { send(app().edit, EM_GETCARETINDEX, 0, 0) } as usize;
     let (anchor, caret) = if caret == s && s != e { (e, s) } else { (s, e) };
@@ -917,6 +916,8 @@ fn shift_lines(indent: bool) {
     let mut new = Vec::new();
     if new.try_reserve_exact(o.len + 1).is_err() { out_of_memory(); return; }
     with_text(|t| logic::shift_text(t, &o, indent, spaces, &mut new));
+    if o.from == 0 && large::starts_mid_line() { return large::refuse(large::PART); }
+    if !large::may_change() { return; }
     // Undo gives back the user's selection, redo the one Tab leaves.
     app().sel_before = Some((anchor, caret));
     app().sel_follows = false;
@@ -1276,13 +1277,19 @@ fn ask_reload(saving: bool) -> bool {
     // A file that can't be read now (deleted, or mid-save by another editor) hasn't changed yet.
     if now.is_none() || now == a.disk { return true; }
     a.disk = now;
-    // Locked, so only its time can have been set.
-    if let Some(l) = a.large.as_mut().filter(|l| l.doc.locked()) { l.doc.restamp(now); return true; }
+    // Locked still, so only its time can have been set.
+    if a.large.as_mut().is_some_and(|l| l.doc.restamp(now)) { return true; }
     let modified = unsafe { send(a.edit, EM_GETMODIFY, 0, 0) } != 0;
-    let msg = format!("{}\n\nThis file has been changed by another program.\nDo you want to reload it{}?{}",
+    let on_disk = a.large.as_ref().is_some_and(|l| !l.is_held());
+    // A save of ours stopped partway, and the file has been out of reach since.
+    let cut_off = on_disk && a.large.as_ref().is_some_and(|l| l.doc.stamp().is_none());
+    let msg = format!("{}\n\n{}\nDo you want to reload it{}?{}",
                       String::from_utf16_lossy(&a.path),
+                      if cut_off { "The last save of this file stopped partway, and another program may have changed it since." } else { "This file has been changed by another program." },
                       if modified { " and lose your changes" } else { "" },
-                      if saving { "\n\nNo saves your version over it." } else { "" });
+                      if cut_off { "\n\nNo keeps your text, to be saved again. Choose that only if nothing else has changed the file: the start of the text is still read from it." }
+                      else if on_disk && modified { "\n\nIf you choose No, your changes stay on the screen but can't be saved any more, not even as another file: the rest of the text was only in the file as it was." }
+                      else if saving && !on_disk { "\n\nNo saves your version over it." } else { "" });
     let default_no = if modified { MB_DEFBUTTON2 } else { 0 };
     let reload = msgbox(a.hwnd, &msg, MB_YESNO | MB_ICONWARNING | default_no) == IDYES;
     if reload {
@@ -1304,8 +1311,11 @@ fn ask_reload(saving: bool) -> bool {
         if app().path.is_empty() { return false; }
     }
     // The rest of a file that isn't in memory is gone, so it can't be kept:
-    // it takes no edits until it is loaded again.
-    if app().large.as_ref().is_some_and(|l| !l.is_held()) { return !reload; }
+    // it takes no edits, and none can be saved, until it is loaded again.
+    if let Some(l) = app().large.as_mut().filter(|l| !l.is_held()) {
+        if cut_off && !reload { l.doc.accept(now); }
+        return !reload;
+    }
     // Kept, or the reload failed: this text isn't what's on disk, and nor is
     // any text undo can get back to.
     unsafe { send(app().edit, EM_SETMODIFY, 1, 0) };
@@ -1392,9 +1402,9 @@ fn write_to(path: &[u16], mut enc: Encoding) -> bool {
                                      &String::from_utf16_lossy(path)), MB_OK | MB_ICONWARNING);
         return false;
     }
-    if app().large.as_ref().is_some_and(|l| !l.is_held()) { return write_on_disk(path, same, enc); }
     // Over a change another program made: ask first, as Yes reloads instead.
     if same && !ask_reload(true) { return false; }
+    if app().large.as_ref().is_some_and(|l| !l.is_held()) { return write_on_disk(path, same, enc); }
     let a = app();
     let encode_failed = || { out_of_memory(); false };
     let encode = |enc| whole_text(|t| text::encode(t, enc)).flatten();
@@ -1929,7 +1939,6 @@ fn on_find_msg() {
         msgbox(a.find_dlg, &format!("Replace All isn't possible in a file over {} MB, of which only a part is loaded.", a.s.large_file_mb), MB_OK | MB_ICONINFORMATION);
         return;
     }
-    if !large::may_change() { return; }
     let p = pattern();
     let r = logic::until_nul(&a.repl_buf).to_vec();
     if let Some(m) = search_mode().filter(|_| f & (FR_REPLACE | FR_REPLACEALL) != 0) {
@@ -1938,7 +1947,10 @@ fn on_find_msg() {
     if f & FR_REPLACE != 0 {
         let (s, e) = get_sel();
         let selected_matches = e - s == p.len() && with_text(|t| logic::matches_at(t, s, &p, fold(case)));
-        if selected_matches { replace_sel(r); }
+        if selected_matches {
+            if !large::may_change() { return; }
+            replace_sel(r);
+        }
         search(true);
     } else if f & FR_REPLACEALL != 0 {
         if p.is_empty() { return; }
@@ -1971,7 +1983,10 @@ fn mode_replace(m: usize, p: &[u16], r: &[u16], all: bool, case: bool) {
     if !all {
         let (s, e) = get_sel();
         match with_text(|t| plugins::find(m, t, p, r, s, flags)) {
-            Found::At(i, j, new) if (i, j) == (s, e) => replace_sel(new),
+            Found::At(i, j, new) if (i, j) == (s, e) => {
+                if !large::may_change() { return; }
+                replace_sel(new);
+            }
             Found::Bad(why) => return bad_pattern(&why),
             _ => {}
         }

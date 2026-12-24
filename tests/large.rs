@@ -538,6 +538,32 @@ fn bytes_that_are_not_utf8_late_in_the_file_make_it_ansi() {
     close(pad);
 }
 
+/// What was typed and undone before that came out can't be redone: the undo
+/// history has it in UTF-8.
+#[test]
+fn nothing_in_utf8_is_redone_once_the_file_is_ansi() {
+    if acp() != 1252 { return; }
+    let l = Large::new("ansi_redo");
+    let mut b = bytes(1..=LINES);
+    b.extend_from_slice(b"caf\xE9");
+    std::fs::write(&l.file, &b).unwrap();
+    let lock = RangeLock::new(&l.file, (b.len() - 1000) as u32, 1000); // for this process alone
+    let pad = l.open();
+    pad.type_text("é");
+    assert!(pad.text().starts_with("é0000001 é"));
+    pad.command(IDM_UNDO);
+    assert!(pad.can_redo());
+    drop(lock);
+    wait_for("ANSI", || pad.text().starts_with("0000001 Ã©").then_some(()));
+    pad.command(IDM_REDO);
+    assert!(pad.text().starts_with("0000001 Ã©") && !pad.modified(), "{:?}", &pad.text()[..20]);
+    pad.type_text("é");
+    pad.command(IDM_SAVE);
+    b.insert(0, 0xE9);
+    l.is(&b, "in ANSI");
+    close(pad);
+}
+
 /// lines.dll makes room for the whole file's line numbers.
 #[test]
 fn line_numbers_have_room_for_the_whole_files() {
@@ -910,6 +936,134 @@ fn a_file_with_unsaved_edits_is_locked() {
     close(pad);
 }
 
+/// A key or a command that finds nothing to change leaves the file free.
+#[test]
+fn what_changes_nothing_leaves_the_file_free() {
+    let l = Large::new("nothing");
+    let i = install("nothing_i", &["regex"]);
+    let mut b = b"\r\n\r\n\r\n".to_vec();
+    b.extend_from_slice(&bytes(1..=LINES));
+    std::fs::write(&l.file, &b).unwrap();
+    let pad = l.open_in(&i);
+    let check = |what: &str| {
+        assert!(!pad.modified() && !pad.can_undo(), "{what}");
+        assert!(free(&l.file), "{what}");
+    };
+    pad.type_text("\u{7F}");
+    check("Ctrl+Backspace at the start of the file");
+    pad.set_sel(0, 4);
+    pad.type_text("\t");
+    check("Tab on empty lines");
+    send(pad.edit(), WM_CHAR, 0xD83D, 1);
+    check("half a character");
+    go_to(&pad, 30_000);
+    pad.command(IDM_OUTDENT);
+    check("Shift+Tab on a line that isn't indented");
+    for regex in [false, true] {
+        pad.command_async(IDM_REPLACE);
+        let dlg = pad.dialog("Replace");
+        set_text(dlg_item(dlg, FIND_EDIT), "zzz");
+        if regex {
+            send(dlg_item(dlg, 0x7E00), 0x00F1 /* BM_SETCHECK */, 1, 0);
+            send(dlg, WM_COMMAND, 0x7E00, 0);
+        }
+        pad.press(dlg, 0x400);
+        assert!(answer(&pad, IDCANCEL).contains("Cannot find"));
+        pad.press(dlg, IDCANCEL);
+        wait_for("closed", || pad.find_dialog("Replace").is_none().then_some(()));
+        check(if regex { "Replace with no match, Regex mode" } else { "Replace with no match" });
+    }
+    pad.type_text("x");
+    assert!(!free(&l.file));
+    pad.command(IDM_UNDO);
+    close(pad);
+    l.is(&b, "as it was");
+}
+
+/// Give `p` another time, which a lock doesn't keep others from.
+fn touch(p: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new().access_mode(0x0100 /* FILE_WRITE_ATTRIBUTES */).open(p).unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+}
+
+/// A drive that is taken out, or a share that drops, ends the lock without a
+/// word. What another program has then made of the file isn't taken for the
+/// text that was locked: a save would mix the two.
+#[test]
+fn a_lock_that_has_ended_vouches_for_nothing() {
+    let l = Large::new("unplugged");
+    let pad = l.open();
+    go_to(&pad, 30_000);
+    pad.type_text("mine ");
+    let mut want = bytes(1..=LINES);
+    splice(&mut want, at(30_000), 0, "mine ");
+    let check = |b: &[u8]| {
+        l.is(b, "saved");
+        assert!(!pad.modified() && free(&l.file));
+    };
+    // Still locked: only its time is another, so there is nothing to ask,
+    // whether coming back finds it or saving does.
+    for back in [true, false] {
+        pad.deactivate();
+        touch(&l.file);
+        if back {
+            pad.activate();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            assert!(!pad.has_message_box() && !free(&l.file));
+        }
+        pad.command_async(IDM_SAVE);
+        wait_for("saved", || { assert!(!pad.has_message_box()); (!pad.modified()).then_some(()) });
+        check(&want);
+        pad.type_text("again ");
+        splice(&mut want, at(30_000) + 5, 0, "again ");
+    }
+
+    // Out and in again, with nothing changed: it goes on.
+    pad.type_text("and ");
+    splice(&mut want, at(30_000) + 17, 0, "and ");
+    pad.unplug(&l.file);
+    assert!(free(&l.file));
+    pad.type_text("more ");
+    splice(&mut want, at(30_000) + 21, 0, "more ");
+    assert!(!free(&l.file), "locked again");
+    pad.unplug(&l.file);
+    pad.command(IDM_SAVE);
+    check(&want);
+
+    // Changed meanwhile, to the same size.
+    pad.type_text("unsaved ");
+    pad.deactivate();
+    pad.unplug(&l.file);
+    want[..7].copy_from_slice(b"changed");
+    std::thread::sleep(std::time::Duration::from_millis(20)); // a new write time
+    std::fs::write(&l.file, &want).unwrap();
+    pad.activate();
+    let msg = answer(&pad, IDNO);
+    assert!(msg.contains("lose your changes") && msg.contains("can't be saved any more, not even as another file"), "{msg}");
+    assert!(pad.modified() && pad.text().contains("more unsaved 0030000"));
+    pad.command_async(IDM_SAVE);
+    let msg = answer(&pad, IDCANCEL);
+    assert!(msg.contains("another program has changed the file") && msg.contains("still here, unsaved"), "{msg}");
+    let to = l.dir.0.join("other.txt");
+    save_as(&pad, &to, None);
+    assert!(answer(&pad, IDCANCEL).contains("another program has changed the file"));
+    assert!(!to.exists());
+    l.is(&want, "theirs");
+    assert!(l.temps().is_empty());
+
+    // Once more, found by saving: it asks before anything else, and Yes gives theirs.
+    want[..7].copy_from_slice(b"another");
+    std::fs::write(&l.file, &want).unwrap();
+    pad.command_async(IDM_SAVE);
+    let msg = answer(&pad, IDYES);
+    assert!(msg.contains("lose your changes") && msg.contains("can't be saved any more"), "{msg}");
+    wait_for("reloaded", || (!pad.modified()).then_some(()));
+    assert!(!pad.text().contains("unsaved "));
+    l.is(&want, "theirs");
+    close(pad);
+}
+
 /// A file that can't be locked, or isn't what is shown any more, takes no
 /// edits, and says why.
 #[test]
@@ -934,7 +1088,9 @@ fn a_file_in_use_or_changed_takes_no_edits() {
     refused("Delete", in_use, &|| key(&pad, 0x2E));
     refused("EM_REPLACESEL", in_use, &|| { send(pad.edit(), EM_REPLACESEL, 1, w.as_ptr() as isize); });
     refused("Time/Date", in_use, &|| pad.command(IDM_TIMEDATE));
-    refused("Shift+Tab", in_use, &|| pad.command(IDM_OUTDENT));
+    let at_ = pad.caret();
+    refused("Tab on a line", in_use, &|| { pad.set_sel(at_, at_ as isize + 7); pad.type_text("\t"); });
+    pad.set_sel(at_, at_ as isize);
     drop(writer);
     assert_eq!(caret(&pad), 30_000);
     pad.type_text("x");
@@ -1347,6 +1503,62 @@ fn word_wrap_loads_a_long_text_in_parts() {
     pad.command(IDM_WRAP);
     same(&whole(&pad), &want, "Replace All undone");
     pad.close_discarding();
+}
+
+/// A line longer than what is loaded: where that starts isn't where the line
+/// does, and where it ends isn't where the line does.
+#[test]
+fn a_line_that_isnt_loaded_whole_isnt_changed_as_one() {
+    let l = Large::new("long_line");
+    config_set(&l.key, "word_wrap", "true");
+    let i = install("long_line_i", &["vim"]);
+    // In memory, and on disk.
+    for (words, vim) in [(45_000, false), (160_000, false), (160_000, true)] {
+        // No line break. Of 7 characters, so that a part, which starts 32,768
+        // before a row does, starts with a space: Shift+Tab would take that out.
+        let text = "ab     ".repeat(words);
+        std::fs::write(&l.file, &text).unwrap();
+        let pad = if vim { l.open_in(&i) } else { l.open() };
+        assert!(is_large(&pad));
+        // To a part in the middle that starts with a space.
+        for _ in 0..200 {
+            if pad.text().starts_with(' ') { break; }
+            for _ in 0..5 { key(&pad, VK_NEXT); }
+        }
+        let part = pad.text();
+        assert!(part.starts_with(' ') && !text.ends_with(&part), "in the middle: {:?}", &part[..20]);
+        let caret = pad.caret();
+        let refused = |what: &str| {
+            assert_eq!(status(&pad), PART, "{what}");
+            assert!(pad.text() == part && !pad.modified() && !pad.can_undo(), "{what}");
+            assert!(free(&l.file), "{what}");
+            pad.set_sel(caret, caret as isize);
+            key(&pad, 0x10); // Shift alone: takes the message away
+        };
+        if vim {
+            for keys in [">>", "<<", "O", "o", "dd"] {
+                pad.type_text(keys);
+                refused(keys);
+                pad.type_text("\u{1b}");
+            }
+        } else {
+            let word = caret + part[caret..].find("ab").unwrap();
+            pad.set_sel(word, word as isize + 2);
+            pad.type_text("\t");
+            refused("Tab");
+            pad.set_sel(word, word as isize + 2);
+            pad.command(IDM_OUTDENT);
+            refused("Shift+Tab");
+            // Where the line does start, it is as ever.
+            ctrl_key(&pad, 0x24, false);
+            pad.set_sel(0, 2);
+            pad.type_text("\t");
+            assert!(pad.text().starts_with("    ab ") && pad.modified());
+            pad.command(IDM_UNDO);
+        }
+        close(pad);
+        l.is(text.as_bytes(), "as it was");
+    }
 }
 
 /// Word Wrap switched while the document is hidden, and a new Untitled long text.

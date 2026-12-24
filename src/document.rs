@@ -18,7 +18,9 @@
 //!
 //! **Changes by other programs:** what isn't edited is read from the file
 //! again when it is wanted. So `hold` must come before the first edit: it
-//! locks the file, and refuses one that has changed since it was opened.
+//! locks the file, and refuses one that has changed since it was opened. A
+//! lock can end without a word (a drive taken out, a share that drops). From
+//! then on the file's stamp must be just the one it had while it was locked.
 
 use crate::pieces::Pieces;
 use crate::sections::{char_start, width, Index, Shape};
@@ -184,7 +186,8 @@ pub struct Document {
     parts: Vec<Part>,
     /// The file, or the text held in memory.
     file: Arc<Source>,
-    /// The file when it was opened or last saved.
+    /// The file when it was opened, last saved, or last known to be locked.
+    /// None if a save of ours stopped partway and it couldn't be reached then: see `accept`.
     stamp: Option<Stamp>,
     /// Held while there are unsaved edits.
     lock: Option<text::File>,
@@ -276,10 +279,9 @@ impl Document {
         self.lock = None;
         let Some(path) = self.path() else { return Ok(()) };
         let lock = text::File::lock(path).map_err(|e| if e == LoadError::InUse { Refused::InUse } else { Refused::Unreachable })?;
-        let now = text::stamp(path);
-        // None: it couldn't be reached after a save of ours had stopped partway.
-        if self.stamp.is_some() && now != self.stamp { return Err(Refused::Changed); }
-        (self.stamp, self.lock) = (now, Some(lock));
+        let Some(now) = text::stamp(path) else { return Err(Refused::Unreachable) };
+        if self.stamp != Some(now) { return Err(Refused::Changed); }
+        self.lock = Some(lock);
         Ok(())
     }
 
@@ -289,9 +291,26 @@ impl Document {
     /// Let go of the file if there is nothing to save.
     pub fn release(&mut self) { if self.unedited() { self.lock = None; } }
 
-    /// The file's time has changed while it was locked: that can't have
-    /// been its text.
-    pub fn restamp(&mut self, stamp: Option<Stamp>) { if self.locked() { self.stamp = stamp; } }
+    /// The file has another stamp, `now`. True if only its time can have
+    /// changed, as it is locked still: the lock works, and is on that file.
+    pub fn restamp(&mut self, now: Option<Stamp>) -> bool {
+        let same = self.lock.as_ref().is_some_and(|l| l.read(0, 1).is_ok() && l.stamp() == now)
+            && now.zip(self.stamp).is_some_and(|(now, was)| now.1 == was.1);
+        if same { self.stamp = now; }
+        same
+    }
+
+    /// Our save stopped partway, and the file couldn't be reached then, so
+    /// nobody can tell whether another program has changed it since. The user
+    /// has been asked, and goes on with it as it is `now`.
+    pub fn accept(&mut self, now: Option<Stamp>) { if self.stamp.is_none() { self.stamp = now; } }
+
+    /// As when the file's drive is taken out, or (`saving`) was during a save that stopped partway.
+    #[cfg(test)]
+    pub fn unplug(&mut self, saving: bool) {
+        self.lock = Some(text::File::unplugged());
+        if saving { (self.lock, self.stamp) = (None, None); }
+    }
 
     // ------------------------------------------------------------ saving
 
@@ -353,7 +372,7 @@ impl Document {
             temp.delete();
             e.into()
         };
-        // Our own write has changed its time. None if it can't be reached now: see `hold`.
+        // Our own write has changed its time. None if it can't be reached now: see `accept`.
         self.lock = self.path().and_then(|p| text::File::lock(p).ok());
         self.stamp = self.path().and_then(text::stamp);
         Err(failed)
@@ -378,10 +397,18 @@ impl Document {
         let new = open.clone().create_new(true).open(&to);
         let is_new = new.is_ok();
         let mut moved = places.to_vec();
+        // An old file loses its text here, so first see how much room the new one needs.
+        let size = if enc == self.s.enc { Ok(self.s.len) } else {
+            let mut n = 0;
+            let counted = if is_new { Ok(false) } else { self.recode(enc, false, &mut [], &mut |b, _| { n += b.len() as u64; Ok(()) }) };
+            counted.map(|_| n)
+        };
         let written = new.or_else(|e| if e.kind() == io::ErrorKind::AlreadyExists { open.open(&to) } else { Err(e) }).and_then(|mut f| {
-            // Room for all of it first, so that a full disk stops this before it costs an old file its text.
-            if enc == self.s.enc && self.s.len > f.metadata()?.len() { f.set_len(self.s.len)?; }
-            let n = self.write(enc, 0, self.s.len, &mut f, &mut moved, told)?;
+            let (size, was) = (size?, f.metadata()?.len());
+            reserve(&f, size)?;
+            let n = self.write(enc, 0, self.s.len, &mut f, &mut moved, told)
+                .inspect_err(|_| if (&f).stream_position().is_ok_and(|at| at == 0) { let _ = f.set_len(was); })?;
+            debug_assert!(is_new || n == size);
             f.set_len(n)?;
             flush(&f).map(|_| n)
         });
@@ -489,15 +516,29 @@ impl Document {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What a test has left of the disk: no file can be made longer than this.
+    pub static ROOM: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// Have room for `len` bytes in `f` before any of it is written over, so that
+/// a full disk stops that while the file is still as it was. True if it is
+/// longer now.
+fn reserve(f: &fs::File, len: u64) -> io::Result<bool> {
+    let was = f.metadata()?.len();
+    if len <= was { return Ok(false); }
+    #[cfg(test)]
+    if len > ROOM.get() { return Err(io::ErrorKind::StorageFull.into()); }
+    f.set_len(len).inspect_err(|_| { let _ = f.set_len(was); })?;
+    Ok(true)
+}
+
 /// Copy the `n` bytes of `temp` over `f` from `first` on, and make it `len`
 /// long. `wrote` once it may have changed anything.
 fn copy_back(f: &mut fs::File, temp: &mut fs::File, first: u64, n: u64, len: u64, wrote: &mut bool, told: &mut dyn FnMut(u64)) -> io::Result<()> {
     let was = f.metadata()?.len();
-    // Room for all of it first, so that a full disk stops this before anything is lost.
-    if len > was {
-        f.set_len(len).inspect_err(|_| { let _ = f.set_len(was); })?;
-        *wrote = true;
-    }
+    *wrote = reserve(f, len)?;
     temp.seek(SeekFrom::Start(0))?;
     f.seek(SeekFrom::Start(first))?;
     let (mut buf, mut at) = (vec![0; CHUNK], 0);

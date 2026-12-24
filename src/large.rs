@@ -222,6 +222,8 @@ fn now_ansi() -> bool {
     let Some((anchor, caret, top)) = place(a.cur) else { return false };
     let Some(l) = &mut a.large else { return false };
     let edited = !l.doc.unedited();
+    // What was undone is in UTF-8 in the history too.
+    let undone = a.undo.can_undo() || a.undo.can_redo();
     if l.doc.is_ansi().is_none() { return false; }
     l.check = false;
     a.encoding = Encoding::Ansi;
@@ -229,8 +231,8 @@ fn now_ansi() -> bool {
         // The edits are of another length now, so the section is elsewhere (and the caret a little off).
         (l.from, l.bytes) = (l.doc.s.body, Vec::new());
         load(top);
-        restart_undo();
     }
+    if edited || undone { restart_undo(); }
     put(top, (anchor, caret));
     update_status(true);
     true
@@ -474,8 +476,13 @@ pub fn recentre() {
 pub fn reaches_out(s: usize, e: usize) -> bool {
     let Some(l) = cur() else { return false };
     let n = unsafe { GetWindowTextLengthW(app().edit) }.max(0) as usize;
-    s != e && (s == 0 && l.from > l.doc.s.body || e >= n && l.to() < l.doc.s.len)
+    // A new line above or below one goes where that starts or ends.
+    if s == e { return s == 0 && l.is_cut(false) || e >= n && l.is_cut(true); }
+    s == 0 && l.from > l.doc.s.body || e >= n && l.to() < l.doc.s.len
 }
+
+/// Whether the control's text starts inside a line, one too long to load whole.
+pub fn starts_mid_line() -> bool { cur().is_some_and(|l| l.is_cut(false)) }
 
 /// A character is typed (`WM_CHAR`): Some, with both its halves, if this is
 /// the second of them; Some(None) if it is the first, which waits here.
@@ -533,6 +540,13 @@ pub fn edited(e: undo::Edit, before: (usize, usize), after: (usize, usize)) -> O
 }
 
 impl Large {
+    /// Whether the line at the section's start, or (`end`) the one at its end, goes on outside it.
+    fn is_cut(&self, end: bool) -> bool {
+        let (s, w) = (self.doc.s, width(self.doc.s.enc));
+        let at = if end { self.to() } else { self.from };
+        at > s.body && at < s.len && !self.doc.read()(at - w as u64, w).is_some_and(|b| matches!(sections::unit(&b, 0, s.enc), Some(10 | 13)))
+    }
+
     /// The control's text isn't what the section would be loaded as. Taking
     /// out what was between them can make one character of bytes that weren't
     /// text, or one line break of a CR and an LF, one of them not loaded.
@@ -565,7 +579,7 @@ pub fn resync() {
     });
     let Some(e) = e else { return };
     let sel = get_sel();
-    if may_change() { edited(e, sel, sel); } else { reload(); }
+    if may_change() { edited(e, sel, sel); settle(); } else { reload(); }
 }
 
 /// A selection in the control as the undo history has it.
@@ -598,6 +612,7 @@ pub fn undo_redo(redo: bool, i: usize) -> bool {
     if done < n {
         if done == 0 && there { a.undo.cancel(!redo); } else { restart_undo(); }
         if done > 0 { reload(); }
+        settle();
         refuse(FAILED);
         return false;
     }
