@@ -162,8 +162,12 @@ pub fn decode_part(b: &[u8], enc: Encoding) -> Vec<u16> {
 /// The ANSI code page is UTF-8 (a Windows setting).
 pub fn acp_is_utf8() -> bool { unsafe { GetACP() == CP_UTF8 } }
 
-/// `c` starts a two-byte character of the ANSI code page.
-pub fn is_lead_byte(c: u8) -> bool { unsafe { IsDBCSLeadByte(c) != 0 } }
+/// `c` starts a two-byte character of the ANSI code page. Windows is asked
+/// once: whoever calls this does so for each byte of a megabyte.
+pub fn is_lead_byte(c: u8) -> bool {
+    static LEAD: std::sync::OnceLock<[bool; 256]> = std::sync::OnceLock::new();
+    LEAD.get_or_init(|| core::array::from_fn(|c| unsafe { IsDBCSLeadByte(c as u8) != 0 }))[c as usize]
+}
 
 /// Without the terminating NUL.
 fn mb_to_wide(cp: u32, s: &[u8]) -> Vec<u16> {
