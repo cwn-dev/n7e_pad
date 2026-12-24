@@ -23,6 +23,9 @@
 //! saving by renaming a new file over this one, and a USB drive from being
 //! ejected. With unsaved edits it is locked against both (`may_change`).
 
+mod whole;
+pub use whole::*;
+
 use super::*;
 use crate::document::{read_parts, Document, Failed, Part, Refused};
 use crate::sections::{self, width, Hunt, Index, Shape, Step, LINE};
@@ -43,7 +46,6 @@ const HEAD: usize = 64 * 1024;
 /// A search works this long before it lets the window handle its messages.
 const TURN: Duration = Duration::from_millis(40);
 
-const CUT: &str = "The selection was cut to the part of the file that is loaded";
 const UNREADABLE: &str = "Cannot read the file: it has changed or can't be reached";
 const FAILED: &str = "This can't be done: there isn't enough memory, or the file can't be read";
 /// Refusing what needs all of the text in the control.
@@ -70,6 +72,16 @@ pub struct Large {
     pub discard: bool,
     /// The first half of a character being typed, until the second comes: the file can't have half of one.
     half: u16,
+    /// The selection, if it isn't all loaded.
+    wide: Option<Wide>,
+    /// A caret that isn't loaded, its line and column (`far_caret`).
+    far: Option<(u64, isize, isize)>,
+    /// What a plugin has in place of the section (`reach`), until its callback returns.
+    part: Option<Text>,
+    /// The plugin being called minds that the document goes on past its text.
+    minds: bool,
+    /// It has said in the status bar how far it is (`go_on`).
+    told: bool,
 }
 
 struct Scan { index: Mutex<Index>, stop: AtomicBool }
@@ -82,7 +94,7 @@ impl Drop for Large {
 impl Large {
     fn new(doc: Document, (from, bytes): (u64, Vec<u8>), check: bool) -> Large {
         let scan = start_scan(&doc, check, Index::new(STEP));
-        Large { doc, from, bytes, line: None, check, scan, seen: (-1, -1), busy: false, dragging: false, discard: false, half: 0 }
+        Large { doc, from, bytes, line: None, check, scan, seen: (-1, -1), busy: false, dragging: false, discard: false, half: 0, wide: None, far: None, part: None, minds: false, told: false }
     }
 
     /// `text`, held in memory, and its first section.
@@ -100,8 +112,6 @@ impl Large {
     }
 
     pub fn encoding(&self) -> Encoding { self.doc.s.enc }
-    /// The section is all there is.
-    pub fn is_all_loaded(&self) -> bool { self.from == self.doc.s.body && self.to() == self.doc.s.len }
     /// Its text is in memory, and `Document::text` gives it.
     pub fn is_held(&self) -> bool { !self.doc.is_on_disk() }
     /// The encoding may still turn out to be another.
@@ -112,6 +122,7 @@ impl Large {
     /// Have `follow` look again: the view shows more or fewer rows than before.
     pub fn look_again(&mut self) { self.seen = (-1, -1); }
     fn to(&self) -> u64 { self.from + self.bytes.len() as u64 }
+    fn has(&self, at: u64) -> bool { at >= self.from && at <= self.to() }
     /// Where byte `at` of the document, or the nearest one loaded, is in the control's text.
     fn unit(&self, at: u64) -> usize {
         sections::units(&self.bytes[..(at.clamp(self.from, self.to()) - self.from) as usize], self.doc.s.enc)
@@ -126,7 +137,7 @@ impl Large {
         b.try_reserve_exact(new.len() * width(self.doc.s.enc)).ok()?;
         self.doc.pieces.bytes(new, &mut b);
         self.bytes.try_reserve(b.len()).ok()?;
-        self.doc.replace(at, cut, new)?;
+        self.doc.replace(&self.scan.index.lock().unwrap(), at, cut, new)?;
         let (from, to, end) = (self.from, self.to(), at + cut);
         if at >= from && end <= to {
             self.bytes.splice((at - from) as usize..(end - from) as usize, b);
@@ -266,9 +277,9 @@ pub fn lines() -> Option<(u64, bool)> {
 /// selection's anchor and caret and the first row in view are at.
 pub fn place(i: usize) -> Option<(u64, u64, u64)> {
     let l = doc_large(i)?;
-    let (anchor, caret, top) = selection_top(doc_edit(i));
-    let top = unsafe { ask(doc_edit(i), EM_LINEINDEX, top, 0) }.max(0) as usize;
-    Some((l.byte(anchor), l.byte(caret), l.byte(top)))
+    let (anchor, caret) = l.selection(doc_edit(i));
+    let top = unsafe { ask(doc_edit(i), EM_LINEINDEX, selection_top(doc_edit(i)).2, 0) }.max(0) as usize;
+    Some((anchor, caret, l.byte(top)))
 }
 
 /// Go back to a `place`.
@@ -304,15 +315,11 @@ fn load(at: u64) -> bool {
 }
 
 /// Put the section in the control, with byte `top`'s row first in view and
-/// the selection (anchor, caret) `sel`, cut to the section. If none of it is
-/// loaded, the caret comes along to that row.
+/// the selection (anchor, caret) `sel`, as much of it as is loaded (`Large::show`).
 fn put(top: u64, sel: (u64, u64)) {
     let a = app();
     let Some(l) = &mut a.large else { return };
-    let (from, to) = (l.from, l.to());
-    let gone = sel.0.max(sel.1) < from || sel.0.min(sel.1) > to;
-    let cut = (sel.0.clamp(from, to), sel.1.clamp(from, to));
-    let (anchor, caret, first) = (l.unit(cut.0), l.unit(cut.1), l.unit(top));
+    let first = l.unit(top);
     let t = l.text();
     l.busy = true;
     a.undo_busy = true;
@@ -325,8 +332,7 @@ fn put(top: u64, sel: (u64, u64)) {
         if edit_query(WM_SETTEXT, 0, t.as_ptr() as LPARAM) == 0 { note("Not enough memory to show this part of the file"); }
         edit_query(EM_SETMODIFY, modified as usize, 0);
         let row = edit_query(EM_LINEFROMCHAR, first, 0);
-        let start = edit_query(EM_LINEINDEX, row as usize, 0);
-        edit_query(EM_SETSEL, if gone { start as usize } else { anchor }, if gone { start } else { caret as LPARAM });
+        l.show(sel);
         edit_query(EM_LINESCROLL, 0, row - edit_query(EM_GETFIRSTVISIBLELINE, 0, 0));
         if x.nPos > 0 { edit_query(WM_HSCROLL, SB_THUMBPOSITION | (x.nPos.min(0xFFFF) as usize) << 16, 0); }
         edit_query(WM_SETREDRAW, 1, 0);
@@ -337,7 +343,6 @@ fn put(top: u64, sel: (u64, u64)) {
     a.changed = false;
     a.hbar_stuck = false;
     if let Some(l) = &mut a.large { l.busy = false; l.seen = view(); }
-    if sel.0 != sel.1 && cut != sel { note(CUT); }
     if scroll_needed() != a.bars { layout(); }
     bar();
     nudge();
@@ -359,10 +364,8 @@ fn rows(height: i32) -> isize { (height / cell_size().1).max(1) as isize }
 pub fn follow() {
     let a = app();
     let Some(l) = &mut a.large else { return };
-    // Not before `edited` has a change, nor while a plugin holds positions in
-    // the text, nor while the mouse is selecting. shortcut: a drag stops at the
-    // section's end; load on from the drag's own scrolling if that is ever missed.
-    if l.busy || a.undo_busy || a.in_plugin || a.edit_depth > 0 || unsafe { GetCapture() } == a.edit { return; }
+    // Not before `edited` has a change, nor while a plugin holds positions in the text.
+    if l.busy || a.undo_busy || a.in_plugin || a.edit_depth > 0 { return; }
     let v = view();
     if v == l.seen { return; }
     l.seen = v;
@@ -385,6 +388,13 @@ pub unsafe fn message(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> 
         WM_KEYDOWN => match w {
             // The control then moves the caret there.
             VK_HOME | VK_END if GetKeyState(VK_CONTROL) < 0 => { edge(w == VK_END); return None; }
+            // To the selection's end, as the control would.
+            VK_LEFT | VK_RIGHT if GetKeyState(VK_SHIFT) >= 0 && GetKeyState(VK_CONTROL) >= 0 && wide_sel().is_some() => {
+                let (anchor, caret) = wide_sel()?;
+                let to = if w == VK_LEFT { anchor.min(caret) } else { anchor.max(caret) };
+                select(to, to);
+                return Some(0);
+            }
             VK_DOWN | VK_NEXT | VK_RIGHT => true,
             VK_UP | VK_PRIOR | VK_LEFT => false,
             _ => return None,
@@ -417,15 +427,9 @@ fn push(down: bool, caret: bool) {
 fn edge(end: bool) {
     let Some(l) = cur() else { return };
     let at = if end { l.doc.s.len } else { l.doc.s.body };
-    if at >= l.from && at <= l.to() { return; }
+    if l.has(at) { return; }
     let Some((anchor, ..)) = place(app().cur) else { return };
-    if !load(at) { return; }
-    // With Shift the selection runs from its anchor, as far as that is loaded.
-    let Some(l) = cur() else { return };
-    let from = if unsafe { GetKeyState(VK_SHIFT) } < 0 { anchor.clamp(l.from, l.to()) } else { at };
-    let cut = from != at && from != anchor;
-    put(at, (from, from));
-    if cut { note(CUT); }
+    if load(at) { put(at, (if unsafe { GetKeyState(VK_SHIFT) } < 0 { anchor } else { at }, at)); }
 }
 
 // ---------------------------------------------------------------- edits
@@ -434,6 +438,8 @@ fn edge(end: bool) {
 /// edits. False, having said why, if it can't be: another program has it open
 /// for writing, or has changed it since (then it may be reloaded instead).
 pub fn may_change() -> bool {
+    // Before the lock is had: it lets go of it.
+    stop_search();
     let a = app();
     let Some(l) = &mut a.large else { return true };
     let Err(why) = l.doc.hold() else { return true };
@@ -455,19 +461,24 @@ pub fn refuse(why: &str) {
     if a.in_plugin || a.status != 0 && a.s.status_bar { note(why); } else { msgbox(a.hwnd, why, MB_OK | MB_ICONWARNING); }
 }
 
-/// Before a key: if the caret is near an end of the section, load on around
-/// it. Else Backspace, say, or a plugin's command for whole lines, would stop
-/// there. A selection stays as it is.
-pub fn recentre() {
+/// Before a key: if the caret isn't loaded or is near an end of the section,
+/// load on around it. Else Backspace, say, or a plugin's command for whole
+/// lines, would stop there. Where it isn't loaded, only a key that uses it
+/// brings it back: not Ctrl+C, say.
+pub fn recentre(m: u32, w: WPARAM) {
     let a = app();
     let Some(l) = &a.large else { return };
     if l.busy || a.undo_busy || a.in_plugin { return; }
+    let Some((anchor, caret, top)) = place(a.cur) else { return };
+    if !l.has(caret) {
+        if if m == WM_CHAR { w != 3 } else { (VK_PRIOR..=VK_DELETE).contains(&w) && !(w == VK_INSERT && unsafe { GetKeyState(VK_CONTROL) } < 0) } { bring(); }
+        return;
+    }
     let n = unsafe { GetWindowTextLengthW(a.edit) }.max(0) as usize;
-    let (s, e) = get_sel();
+    let at = l.unit(caret);
     // Of a section's 64K characters, 16K are the least after the place it is loaded for.
     let near = n / 8;
-    if s != e || !(l.from > l.doc.s.body && s < near || l.to() < l.doc.s.len && n - s < near) { return; }
-    let Some((anchor, caret, top)) = place(a.cur) else { return };
+    if !(l.from > l.doc.s.body && at < near || l.to() < l.doc.s.len && n - at < near) { return; }
     if load(caret) { put(top, (anchor, caret)); }
 }
 
@@ -496,16 +507,13 @@ pub fn half(c: u16) -> Option<Option<[u16; 3]>> {
     }
 }
 
-/// The control's text has changed: `e`, in its positions, as are the
-/// selections `before` and `after` it. Change the document the same way. Gives
-/// all three as the undo history has them; None if it can't be done, and the
-/// control has been given its old text again.
-pub fn edited(e: undo::Edit, before: (usize, usize), after: (usize, usize)) -> Option<(undo::Edit, (usize, usize), (usize, usize))> {
-    stop_search();
+/// The control's text has changed: `e`, in its positions, as is the selection
+/// `after` it (`before` is the document's). Change the document the same way.
+/// Gives the change and the selection after as the undo history has them; None
+/// if it can't be done, and the control has been given its old text again.
+pub fn edited(e: undo::Edit, before: (usize, usize), after: (usize, usize)) -> Option<(undo::Edit, (usize, usize))> {
     let a = app();
     let l = a.large.as_mut()?;
-    let both = |l: &Large, s: (usize, usize)| (l.global(s.0), l.global(s.1));
-    let before = both(l, before);
     let undo::Edit { mut pos, mut removed, mut inserted } = e;
     // Not half a character: UTF-8 has one code for both.
     let (prev, next) = with_text(|t| (pos.checked_sub(1).map(|i| t[i]), t.get(pos + inserted.len()).copied()));
@@ -533,10 +541,10 @@ pub fn edited(e: undo::Edit, before: (usize, usize), after: (usize, usize)) -> O
         refuse(FAILED);
         return None;
     };
-    let after = both(l, after);
+    let after = (l.global(after.0), l.global(after.1));
     l.look_again();
     if l.is_apart() { reload(); }
-    Some((e, before, after))
+    Some((e, after))
 }
 
 impl Large {
@@ -579,7 +587,7 @@ pub fn resync() {
     });
     let Some(e) = e else { return };
     let sel = get_sel();
-    if may_change() { edited(e, sel, sel); settle(); } else { reload(); }
+    if may_change() { edited(e, global(sel), sel); settle(); } else { reload(); }
 }
 
 /// A selection in the control as the undo history has it.
@@ -591,15 +599,19 @@ pub fn settle() { if let Some(l) = cur() { l.doc.release(); } }
 /// Undo, or `redo`, step `i` of the history, and show where that was. False
 /// if it can't be: with nothing changed, or the history forgotten.
 pub fn undo_redo(redo: bool, i: usize) -> bool {
-    stop_search();
     let a = app();
     let Some((_, _, mut top)) = place(a.cur) else { return false };
     let Some(l) = &mut a.large else { return false };
-    let step = a.undo.step(i);
-    let (n, w) = (step.edits.len(), width(l.doc.s.enc) as u64);
+    let (n, w) = (a.undo.step(i).edits.len(), width(l.doc.s.enc) as u64);
     let (mut done, mut there) = (0, true);
     while done < n && there {
-        let e = &step.edits[if redo { done } else { n - 1 - done }];
+        let k = if redo { done } else { n - 1 - done };
+        let undo::Change::Text(e) = &a.undo.step(i).edits[k] else {
+            there = a.undo.exchange(i, k, |s| l.doc.take(s));
+            // Where the section is now, nobody knows: it is loaded afresh below.
+            if there { (l.from, l.bytes) = (l.doc.s.body, Vec::new()); done += 1; }
+            continue;
+        };
         let (cut, new) = if redo { (&e.removed, &e.inserted) } else { (&e.inserted, &e.removed) };
         let (at, len) = (e.pos as u64 * w, cut.len() as u64 * w);
         let was = l.doc.elements(at, len);
@@ -608,7 +620,9 @@ pub fn undo_redo(redo: bool, i: usize) -> bool {
         if top > at { top = at.max(top.saturating_sub(len) + new.len() as u64 * w); }
         done += 1;
     }
+    let step = a.undo.step(i);
     let sel = if redo { step.sel_after } else { step.sel_before };
+    let sel = (sel.0 as u64 * w, sel.1 as u64 * w);
     if done < n {
         if done == 0 && there { a.undo.cancel(!redo); } else { restart_undo(); }
         if done > 0 { reload(); }
@@ -616,21 +630,12 @@ pub fn undo_redo(redo: bool, i: usize) -> bool {
         refuse(FAILED);
         return false;
     }
-    let sel = (sel.0 as u64 * w, sel.1 as u64 * w);
-    // Where the view is, if the change is about there too.
-    let near = section_size(l.doc.s.enc) as u64 / 4;
-    let at = if sel.1.abs_diff(top) < near && sel.0.abs_diff(top) < near { top } else { sel.1 };
-    unsafe { edit_query(EM_SETMODIFY, !a.undo.at_saved() as usize, 0) };
-    load(at);
-    put(at, sel);
-    unsafe { edit_query(EM_SCROLLCARET, 0, 0) };
-    settle();
-    follow();
+    after_change(top, sel);
     true
 }
 
 /// Put `new` in place of `old`, all of a text held in memory (Replace All), as one undo step.
-pub fn replace_all(old: &[u16], new: &[u16]) {
+pub fn replace_held(old: &[u16], new: &[u16]) {
     let sel = global(get_sel());
     let Some(l) = cur() else { return };
     let (p, oe, ne) = undo::diff(old, new, old.len(), false);
@@ -665,10 +670,12 @@ pub fn confirm(enc: Encoding) -> Option<Encoding> {
 /// Write a file on disk to `path`, or if None over itself, in `enc`. `loses`:
 /// some characters become `?`.
 pub fn save(path: Option<&[u16]>, enc: Encoding, loses: bool) -> Result<(), Failed> {
+    stop_search();
     let a = app();
     let Some((anchor, caret, top)) = place(a.cur) else { return Ok(()) };
     let mut places = [anchor, caret, top];
     let Some(l) = &mut a.large else { return Ok(()) };
+    let (kept, base) = (a.undo.carry(|s| l.doc.carry(s, most() as usize)), l.doc.pieces.id());
     let (recoded, unedited, began) = (enc != l.doc.s.enc || loses, l.doc.unedited(), Instant::now());
     // It isn't hung: don't have Windows say so over a file that is half written.
     unsafe { DisableProcessWindowsGhosting() };
@@ -680,6 +687,7 @@ pub fn save(path: Option<&[u16]>, enc: Encoding, loses: bool) -> Result<(), Fail
     };
     let r = match path { None => l.doc.save(enc, &mut places, told), Some(p) => l.doc.save_as(p, enc, &mut places, told) };
     if a.status != 0 { set_part(0, &format!(" {}", a.plugin_status)); }
+    if l.doc.pieces.id() != base && a.undo.rebase(kept) && !recoded { note("What was replaced or deleted before the save is too much to keep: undo stops there"); }
     let first = match &r { Ok(first) => *first, Err(Failed::Partway { from, .. }) => *from, Err(_) => return r.map(|_| ()) };
     if !unedited || recoded {
         // Count the lines again, from where the file has changed.
@@ -749,7 +757,7 @@ pub fn on_scroll(code: usize) {
 /// Scroll byte `at`'s row to the top of the view, or the file's end to its bottom.
 fn look_at(at: u64) {
     let Some(l) = cur() else { return };
-    if at < l.from || at > l.to() || at == l.to() && at < l.doc.s.len {
+    if !l.has(at) || at == l.to() && at < l.doc.s.len {
         let Some((anchor, caret, _)) = place(app().cur) else { return };
         if load(at) { put(at, (anchor, caret)); }
     }
@@ -775,7 +783,7 @@ pub fn go_to(n: u64) {
 
 /// Have line `n` (from 0; past the last, the last) loaded, for a plugin: where
 /// it starts in the control's text. If the section had to change, the caret is
-/// there, and with `extend` the selection runs from its anchor, as far as that is loaded.
+/// there, and with `extend` the selection runs from its anchor.
 pub fn load_line(n: u64, extend: bool) -> Option<usize> {
     let l = cur()?;
     let i = l.scan.index.lock().unwrap();
@@ -789,7 +797,7 @@ pub fn load_line(n: u64, extend: bool) -> Option<usize> {
         note(&if all { UNREADABLE.into() } else { counting(counted) });
         return None;
     };
-    if at < l.from || at > l.to() || at == l.to() && at < l.doc.s.len {
+    if !l.has(at) || at == l.to() && at < l.doc.s.len {
         let (anchor, ..) = place(app().cur)?;
         if !load(at) { return None; }
         put(at, (if extend { anchor } else { at }, at));
@@ -800,16 +808,24 @@ pub fn load_line(n: u64, extend: bool) -> Option<usize> {
 /// Why a line can't be gone to yet.
 pub fn counting(lines: u64) -> String { format!("The lines are still being counted, up to line {lines} so far. Try again in a moment.") }
 
-/// Select these bytes and scroll to them.
-fn select(from: u64, to: u64) {
+/// Select from `anchor` to `caret` and scroll there, with both loaded unless
+/// they are far apart.
+pub fn select(anchor: u64, caret: u64) {
     let Some(l) = cur() else { return };
-    if (from < l.from || to > l.to()) && load(from) { put(from, (from, to)); }
-    let Some(l) = cur() else { return };
-    set_sel(l.unit(from), l.unit(to));
+    let near = anchor.abs_diff(caret) < section_size(l.doc.s.enc) as u64 / 4;
+    if !l.has(caret) || near && !l.has(anchor) {
+        if load(caret) { put(if near { anchor.min(caret) } else { caret }, (anchor, caret)); }
+    } else { l.show((anchor, caret)); }
+    app().undo.seal();
+    unsafe { edit_call(app().edit, EM_SCROLLCARET, 0, 0) };
+    update_status(false);
 }
 
 /// A search under way (`App.search`): plain, or in plugin `mode`'s search mode.
-pub struct Search { hunt: Hunt, p: Vec<u16>, case: bool, mode: Option<usize> }
+/// Or a Replace All.
+pub struct Search { what: What, p: Vec<u16>, case: bool, mode: Option<usize> }
+
+enum What { Find(Hunt), Replace(Replacing) }
 
 /// Find Next or Find Previous over the whole file. What isn't found within
 /// `TURN` goes on from a timer.
@@ -818,8 +834,9 @@ pub fn search(p: Vec<u16>, down: bool, mode: Option<usize>) {
     let Some((anchor, caret, _)) = place(a.cur) else { return };
     let from = if down { anchor.max(caret) } else { anchor.min(caret) };
     // Find Next pressed again meanwhile: go on with the search there is.
-    if a.search.as_ref().is_some_and(|q| q.p == p && q.hunt.down == down && q.hunt.origin == from && q.case == a.s.match_case && q.mode == mode) { return; }
-    a.search = Some(Search { hunt: Hunt::new(down, a.s.wrap_around, from), p, case: a.s.match_case, mode });
+    if a.search.as_ref().is_some_and(|q| q.p == p && matches!(&q.what, What::Find(h) if h.down == down && h.origin == from) && q.case == a.s.match_case && q.mode == mode) { return; }
+    stop_search();
+    a.search = Some(Search { what: What::Find(Hunt::new(down, a.s.wrap_around, from)), p, case: a.s.match_case, mode });
     unsafe { SetTimer(a.hwnd, TIMER_SEARCH, 10, null()) };
     search_on();
 }
@@ -830,7 +847,8 @@ pub fn search_on() {
     use n7e_plugin_api::{FIND_DOWN, FIND_MATCH_CASE, FIND_NOT_EMPTY};
     // The search mode's plugin can't be asked during a callback: next time.
     if app().in_plugin { return; }
-    let Some(Search { mut hunt, p, case, mode }) = app().search.take() else { return };
+    let Some(Search { what, p, case, mode }) = app().search.take() else { return };
+    let mut hunt = match what { What::Find(h) => h, What::Replace(r) => return replace_on(r, p, case, mode) };
     let Some(l) = cur() else { return end_search() };
     let (s, down, began) = (l.doc.s, hunt.down, Instant::now());
     let flags = if down { FIND_DOWN } else { 0 } | if case { FIND_MATCH_CASE } else { 0 };
@@ -844,13 +862,13 @@ pub fn search_on() {
             Some(m) => match plugins::find(m, t, &p, &[], from, flags | if down && fresh { FIND_NOT_EMPTY } else { 0 }) {
                 Found::At(i, j, _) => Some((i, j)),
                 Found::Bad(why) => { bad = Some(why); None }
-                Found::No => None,
+                _ => None,
             },
         });
         if bad.is_some() || step != Step::More { break step; }
         if began.elapsed() > TURN {
             find_status(&format!(" Searching, {}% (Esc stops)", hunt.percent(s)));
-            app().search = Some(Search { hunt, p, case, mode });
+            app().search = Some(Search { what: What::Find(hunt), p, case, mode });
             return;
         }
     };
@@ -864,7 +882,11 @@ pub fn search_on() {
 }
 
 /// Drop the search under way, if there is one.
-pub fn stop_search() { if app().search.take().is_some() { end_search(); } }
+pub fn stop_search() {
+    let Some(s) = app().search.take() else { return };
+    end_search();
+    if matches!(s.what, What::Replace(_)) { settle(); note("Replace All was stopped: nothing was replaced"); }
+}
 
 fn end_search() {
     unsafe { KillTimer(app().hwnd, TIMER_SEARCH) };

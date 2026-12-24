@@ -40,7 +40,7 @@ static PLUGIN: PluginApi = PluginApi {
 #[no_mangle]
 pub unsafe extern "C" fn n7e_plugin_init(host: *const HostApi, api_version: u32) -> *const PluginApi {
     if host.is_null() || api_version != API_VERSION { return core::ptr::null(); }
-    // Uses only the fields every host has, the ones before edit_window.
+    // Needs only the fields every host has, the ones before edit_window.
     if (*host).version != API_VERSION || ((*host).size as usize) < core::mem::offset_of!(HostApi, edit_window) {
         return core::ptr::null();
     }
@@ -54,11 +54,31 @@ extern "C" fn on_message(m: u32, w: usize, l: isize, result: *mut isize) -> bool
     let down = match w as i32 { VK_UP => false, VK_DOWN => true, _ => return false };
     if unsafe { GetKeyState(VK_SHIFT) < 0 || GetKeyState(VK_CONTROL) < 0 } { return false; }
     let h = unsafe { &*HOST };
-    let (mut s, mut e) = (0, 0);
-    (h.selection)(h.ctx, &mut s, &mut e);
-    let backward = s != e && (h.caret)(h.ctx) == s;
-    let t = unsafe { (h.text)(h.ctx).as_slice() };
-    if let Some(mv) = move_lines(t, s, e, down) {
+    let mut p = Places { size: core::mem::size_of::<Places>() as u32, ..Default::default() };
+    let part = h.size as usize >= core::mem::offset_of!(HostApi, line_at) && (h.places)(h.ctx, &mut p);
+    unsafe { *result = 0 };
+    let mut mv = moved(h, down);
+    // The loaded part of a large file may end inside these lines, or the one
+    // they change places with: then take them from the file.
+    let whole = |m: &Move, n: usize, p: &Places| (m.start > 0 || p.from == p.start) && (m.end < n || p.to == p.end);
+    let n = unsafe { (h.text)(h.ctx).as_slice() }.len();
+    let loaded = |at: u64| p.from <= at && at <= p.to;
+    if part && !(loaded(p.anchor) && loaded(p.caret) && mv.as_ref().is_some_and(|m| whole(m, n, &p))) {
+        if !(h.reach)(h.ctx, p.anchor, p.caret) { return true; }
+        // Now with a line more at either end, and another, to see that it is all of one.
+        for _ in 0..2 {
+            (h.places)(h.ctx, &mut p);
+            if !(h.reach)(h.ctx, p.from.saturating_sub(1), p.to) { return true; }
+        }
+        (h.places)(h.ctx, &mut p);
+        // A line too long for that stays.
+        let n = unsafe { (h.text)(h.ctx).as_slice() }.len();
+        mv = moved(h, down).filter(|m| whole(m, n, &p));
+    }
+    if let Some(mv) = mv {
+        let (mut s, mut e) = (0, 0);
+        (h.selection)(h.ctx, &mut s, &mut e);
+        let backward = s != e && (h.caret)(h.ctx) == s;
         (h.replace)(h.ctx, mv.start, mv.end, Utf16::new(&mv.text));
         let (anchor, caret) = if backward { (mv.sel_end, mv.sel_start) } else { (mv.sel_start, mv.sel_end) };
         // Refused (a large file, or no memory), the selection stays as well.
@@ -66,8 +86,15 @@ extern "C" fn on_message(m: u32, w: usize, l: isize, result: *mut isize) -> bool
         if now.get(mv.start..mv.end) == Some(&mv.text[..]) { (h.set_selection)(h.ctx, anchor, caret) }
     }
     // At the first or last line nothing moves, and the key does nothing else.
-    unsafe { *result = 0 };
     true
+}
+
+/// The move of the selection's lines in the text the host gives.
+fn moved(h: &HostApi, down: bool) -> Option<Move> {
+    let (mut s, mut e) = (0, 0);
+    (h.selection)(h.ctx, &mut s, &mut e);
+    let t = unsafe { (h.text)(h.ctx).as_slice() };
+    move_lines(t, s, e, down)
 }
 
 extern "C" fn on_document_loaded() {}

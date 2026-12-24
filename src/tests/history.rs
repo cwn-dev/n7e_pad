@@ -14,7 +14,8 @@ fn apply(doc: &mut Vec<u16>, h: &History, i: usize, undo: bool) {
         assert_eq!(doc.get(e.pos..e.pos + cut.len()), Some(&cut[..]), "edit doesn't match the text");
         doc.splice(e.pos..e.pos + cut.len(), put.iter().copied());
     };
-    if undo { s.edits.iter().rev().for_each(&mut each) } else { s.edits.iter().for_each(&mut each) }
+    let edits = s.edits.iter().map(|c| c.text().unwrap());
+    if undo { edits.rev().for_each(&mut each) } else { edits.for_each(&mut each) }
 }
 
 /// A buffer that changes like the edit control, recorded like `main.rs` does.
@@ -247,7 +248,8 @@ fn groups_fold_touching_changes() {
     p.typ("Q");
     p.change((1, 2), 1, 2, &w("RS"), Kind::Other);
     assert_eq!(p.text(), "aRS xyz");
-    assert_eq!(p.h.step(0).edits, vec![Edit { pos: 1, removed: w("bc"), inserted: w("RS") }]);
+    assert_eq!(p.h.step(0).edits.len(), 1);
+    assert_eq!(p.h.step(0).edits[0].text(), Some(&Edit { pos: 1, removed: w("bc"), inserted: w("RS") }));
     p.select(6, 6);
     p.typ("!");
     assert_eq!(p.h.step(0).edits.len(), 2);

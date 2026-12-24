@@ -72,7 +72,13 @@ extern "C" fn find(q: *const FindQuery, r: *mut FindResult) -> u32 {
     };
     let replace = q.flags & FIND_REPLACE != 0;
     let n = if replace { re.slots() } else { 2 };
-    let m = if q.flags & FIND_DOWN != 0 { re.find(t, q.from, q.flags & FIND_NOT_EMPTY != 0, n) } else { re.find_back(t, q.from, n) };
+    let not_empty = q.flags & FIND_NOT_EMPTY != 0;
+    let m = if q.flags & FIND_DOWN == 0 { re.find_back(t, q.from, n) } else if q.flags & FIND_PARTIAL == 0 { re.find(t, q.from, not_empty, n) } else {
+        match re.find_part(t, q.from, not_empty, n) {
+            Ok(m) if !t.is_empty() => Some(m),
+            m => { r.start = m.err().unwrap_or(0); return FIND_MORE; }
+        }
+    };
     let Some(m) = m else { return FIND_NONE };
     if replace { engine::expand(repl, t, &m, out); }
     r.start = m[0];

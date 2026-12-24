@@ -56,6 +56,15 @@ static HOST: HostApi = HostApi {
     tabs_to_spaces: h_tabs_to_spaces,
     first_line: h_first_line,
     load_line: h_load_line,
+    places: h_places,
+    reach: h_reach,
+    place_at: h_place_at,
+    index_at: h_index_at,
+    select_places: h_select_places,
+    line_at: h_line_at,
+    line_place: h_line_place,
+    searching: h_searching,
+    replace_all: h_replace_all,
 };
 
 /// The first command id of plugin menus; the k-th menu added gets 256 from
@@ -163,6 +172,7 @@ fn guarded<R>(f: impl FnOnce() -> R) -> R {
     app().in_plugin = false;
     app().sel_follows = false;
     unlock_text();
+    large::called();
     let said = app().note_later.take();
     if core::mem::take(&mut app().loaded_in_plugin) { document_loaded(); }
     large::follow();
@@ -244,6 +254,8 @@ pub enum Found {
     No,
     /// The match `start..end`, and its replacement if one was asked for.
     At(usize, usize, Vec<u16>),
+    /// With `FIND_PARTIAL`: none before this place, and there it takes more text to say.
+    More(usize),
     /// The pattern is wrong: the plugin's message.
     Bad(String),
 }
@@ -254,22 +266,27 @@ pub enum Found {
 /// `from` with `FIND_NOT_EMPTY`) counts as none, so a faulty plugin can't make
 /// Replace All slice out of range or loop for ever.
 pub fn find(i: usize, text: &[u16], pattern: &[u16], replacement: &[u16], from: usize, flags: u32) -> Found {
+    // Copied inside the callback: the plugin's text is valid only until its next call.
+    one(i, |p| p.find.map_or(Found::No, |f| ask(f, text, pattern, replacement, from, flags))).unwrap_or(Found::No)
+}
+
+fn ask(find: FindFn, text: &[u16], pattern: &[u16], replacement: &[u16], from: usize, flags: u32) -> Found {
     let q = FindQuery {
         size: core::mem::size_of::<FindQuery>() as u32, flags, text: Utf16::new(text), pattern: Utf16::new(pattern),
         replacement: Utf16::new(replacement), from,
     };
     let mut r = FindResult { start: 0, end: 0, text: Utf16::EMPTY };
-    // Copied inside the callback: the plugin's text is valid only until its next call.
-    one(i, |p| match p.find.map_or(FIND_NONE, |f| f(&q, &mut r)) {
+    match find(&q, &mut r) {
         FIND_FOUND => {
             let down = flags & FIND_DOWN != 0;
             let ok = r.start <= r.end && r.end <= text.len() && if down { r.start >= from } else { r.start < from }
                 && !(flags & FIND_NOT_EMPTY != 0 && r.start == from && r.end == from);
             if ok { Found::At(r.start, r.end, unsafe { r.text.as_slice() }.to_vec()) } else { Found::No }
         }
+        FIND_MORE if flags & FIND_PARTIAL != 0 => Found::More(r.start.max(from).min(text.len())),
         FIND_BAD_PATTERN => Found::Bad(String::from_utf16_lossy(unsafe { r.text.as_slice() })),
         _ => Found::No,
-    }).unwrap_or(Found::No)
+    }
 }
 
 /// Tell the plugins the editor is closing (`WM_DESTROY`, or `WM_ENDSESSION`
@@ -294,6 +311,7 @@ pub fn unlock_text() {
 }
 
 extern "C" fn h_text(_: *mut c_void) -> Utf16 {
+    if let Some(p) = large::reached() { return Utf16::new(&p.text); }
     let a = app();
     unsafe {
         if a.text_lock == 0 {
@@ -308,10 +326,13 @@ extern "C" fn h_text(_: *mut c_void) -> Utf16 {
     }
 }
 
-extern "C" fn h_caret(_: *mut c_void) -> usize { unsafe { send(app().edit, EM_GETCARETINDEX, 0, 0) as usize } }
+extern "C" fn h_caret(_: *mut c_void) -> usize {
+    if let Some((_, caret)) = large::reached_sel() { return caret; }
+    unsafe { send(app().edit, EM_GETCARETINDEX, 0, 0) as usize }
+}
 
 extern "C" fn h_selection(_: *mut c_void, s: *mut usize, e: *mut usize) {
-    let (a, b) = get_sel();
+    let (a, b) = large::reached_sel().map_or_else(get_sel, |(a, b)| (a.min(b), a.max(b)));
     unsafe {
         if !s.is_null() { *s = a; }
         if !e.is_null() { *e = b; }
@@ -334,7 +355,46 @@ extern "C" fn h_first_line(_: *mut c_void, lines: *mut usize) -> usize {
 
 extern "C" fn h_load_line(_: *mut c_void, line: usize, extend: bool) -> usize {
     unlock_text();
+    large::unreach();
     large::load_line(line as u64, extend).unwrap_or(usize::MAX)
+}
+
+extern "C" fn h_places(_: *mut c_void, out: *mut Places) -> bool {
+    if out.is_null() || unsafe { (*out).size as usize } < core::mem::size_of::<Places>() { return false; }
+    let Some(p) = large::places() else { return false };
+    unsafe { *out = p };
+    true
+}
+
+extern "C" fn h_reach(_: *mut c_void, from: u64, to: u64) -> bool {
+    unlock_text();
+    large::reach(from, to)
+}
+
+extern "C" fn h_place_at(_: *mut c_void, i: usize) -> u64 { large::reached().map_or_else(|| large::spot(i), |p| p.byte(i)) }
+
+extern "C" fn h_index_at(_: *mut c_void, place: u64) -> usize { large::index_at(place) }
+
+extern "C" fn h_select_places(_: *mut c_void, anchor: u64, caret: u64) {
+    unlock_text();
+    large::select_places(anchor, caret)
+}
+
+extern "C" fn h_line_at(_: *mut c_void, place: u64) -> usize { large::line_at(place).map_or(usize::MAX, |n| n as usize) }
+
+extern "C" fn h_line_place(_: *mut c_void, line: usize) -> u64 { large::line_place(line as u64).unwrap_or(u64::MAX) }
+
+extern "C" fn h_searching(_: *mut c_void, percent: u32) -> bool { large::go_on("Searching", percent as u64) }
+
+extern "C" fn h_replace_all(_: *mut c_void, from: u64, to: u64, find: FindFn, last: *mut u64, refused: *mut bool) -> u64 {
+    unlock_text();
+    let done = large::replace_between(from, to, |t, i, f| ask(find, t, &[], &[], i, f));
+    unsafe {
+        if !refused.is_null() { *refused = done.is_none(); }
+        let (count, at) = done.unwrap_or_default();
+        if !last.is_null() { *last = at; }
+        count
+    }
 }
 
 extern "C" fn h_visible_lines(_: *mut c_void) -> usize {
@@ -345,7 +405,7 @@ extern "C" fn h_visible_lines(_: *mut c_void) -> usize {
 }
 
 extern "C" fn h_replace(_: *mut c_void, s: usize, e: usize, t: Utf16) {
-    if large::reaches_out(s, e) { return note(large::PART); }
+    if !large::minded() && (large::reaches_out(s, e) || large::wide_sel().is_some()) { return note(large::PART); }
     // Copy first, as the new text may point into the buffer being replaced,
     // with room for replace_sel's NUL, and without aborting if memory is short.
     let src = unsafe { t.as_slice() };
@@ -353,17 +413,17 @@ extern "C" fn h_replace(_: *mut c_void, s: usize, e: usize, t: Utf16) {
     if v.try_reserve_exact(src.len() + 1).is_err() { return out_of_memory(); }
     v.extend_from_slice(src);
     unlock_text();
+    if large::reached().is_some() { return large::replace_reached(s, e, &v); }
     if !large::may_change() { return; }
     // Undo gives back the user's selection, not the range selected here.
-    let (ss, se) = get_sel();
-    let caret = unsafe { send(app().edit, EM_GETCARETINDEX, 0, 0) } as usize;
-    app().sel_before = Some(if caret == ss { (se, ss) } else { (ss, se) });
+    app().sel_before = Some(large::user_sel());
     unsafe { send(app().edit, EM_SETSEL, s, e as isize) };
     replace_sel(v);
     app().sel_before = None;
 }
 
 extern "C" fn h_set_selection(_: *mut c_void, anchor: usize, caret: usize) {
+    if let Some(p) = large::reached() { return large::select_places(p.byte(anchor), p.byte(caret)); }
     // Right after the plugin's own edit: redo gives this selection back.
     if app().sel_follows { app().undo.set_sel_after(large::global((anchor, caret))); }
     set_sel(anchor, caret)
@@ -371,11 +431,13 @@ extern "C" fn h_set_selection(_: *mut c_void, anchor: usize, caret: usize) {
 
 extern "C" fn h_undo(_: *mut c_void) {
     unlock_text();
+    large::unreach();
     undo_redo(false);
 }
 
 extern "C" fn h_redo(_: *mut c_void) {
     unlock_text();
+    large::unreach();
     undo_redo(true);
 }
 
@@ -386,6 +448,7 @@ extern "C" fn h_undo_group(_: *mut c_void, open: bool) {
 
 extern "C" fn h_save(_: *mut c_void) -> bool {
     unlock_text();
+    large::unreach();
     save(false)
 }
 
@@ -418,6 +481,7 @@ extern "C" fn h_scroll(_: *mut c_void, kind: u32, lines: isize) {
 
 extern "C" fn h_set_wrap(_: *mut c_void, on: bool) {
     unlock_text();
+    large::unreach();
     if app().s.wrap != on { toggle_wrap(); }
 }
 
@@ -444,6 +508,7 @@ extern "C" fn h_set_caret(_: *mut c_void, shape: u32) {
 
 extern "C" fn h_call_edit(_: *mut c_void, m: u32, w: usize, l: isize) -> isize {
     unlock_text();
+    large::unreach();
     // Through edit_subclass, which skips the plugins (one is running) but keeps
     // n7e pad's own handling: a replayed Ctrl+Backspace deletes a word.
     unsafe { send(app().edit, m, w, l) }
@@ -465,6 +530,7 @@ extern "C" fn h_doc_modified(_: *mut c_void, i: usize) -> bool {
 
 extern "C" fn h_switch_doc(_: *mut c_void, i: usize) {
     unlock_text();
+    large::unreach();
     switch_doc(i);
 }
 
@@ -543,6 +609,7 @@ extern "C" fn h_open_doc(_: *mut c_void, d: *const OpenDoc) -> usize {
         Some(v)
     };
     unlock_text();
+    large::unreach();
     let disk = d.has_stamp.then_some((d.stamp.time, d.stamp.size));
     open_doc(path, text, filedlg::from_picker_id(d.encoding), disk, d.modified, (d.anchor, d.caret), d.top)
         .unwrap_or(usize::MAX)

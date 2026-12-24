@@ -84,6 +84,8 @@ pub fn units(b: &[u8], enc: Encoding) -> usize {
 pub fn byte_at(b: &[u8], u: usize, enc: Encoding) -> usize {
     if width(enc) == 2 { return (u * 2).min(b.len()); }
     if b[..u.min(b.len())].is_ascii() { return u.min(b.len()); }
+    // A unit is 3 bytes at most. Without this the loop below checks all of `b`, whatever `u` is.
+    let b = &b[..b.len().min(u * 3 + 4)];
     let (mut i, mut n) = (0, 0);
     if enc == Encoding::Ansi && !text::acp_is_utf8() {
         while n < u && i < b.len() {

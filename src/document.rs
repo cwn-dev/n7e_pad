@@ -22,9 +22,11 @@
 //! lock can end without a word (a drive taken out, a share that drops). From
 //! then on the file's stamp must be just the one it had while it was locked.
 
-use crate::pieces::Pieces;
+use crate::pieces::{Pieces, State};
+use crate::replace::All;
 use crate::sections::{char_start, width, Index, Shape};
 use crate::text::{self, Encoding, LoadError, Stamp};
+use crate::undo::{Change, Edit};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -239,12 +241,52 @@ impl Document {
 
     /// Put `new` (elements) in place of the `cut` bytes at `at`. None, with
     /// nothing changed, if that can't be read or there isn't the memory.
-    pub fn replace(&mut self, at: u64, cut: u64, new: &[u16]) -> Option<()> {
+    pub fn replace(&mut self, i: &Index, at: u64, cut: u64, new: &[u16]) -> Option<()> {
         let (open, parts) = (self.lock.as_ref().map(|l| (&self.file, l)), &self.parts);
-        self.pieces.replace(&|at, n| read_with(open, parts, at, n), at, cut, new)?;
+        self.pieces.replace(&|at, n| read_with(open, parts, at, n), i, at, cut, new)?;
         self.s.len = self.pieces.len();
         Some(())
     }
+
+    /// The same, for the undo history, which gets the text that was there if
+    /// it is up to `most` elements long. A text in memory always is: with Word
+    /// Wrap off again, the history goes on without this.
+    pub fn change(&mut self, i: &Index, at: u64, cut: u64, new: Vec<u16>, most: usize) -> Option<Change> {
+        let w = width(self.s.enc) as u64;
+        if self.is_on_disk() && cut / w > most as u64 {
+            let was = self.pieces.state()?;
+            self.replace(i, at, cut, &new)?;
+            return Some(Change::Whole(was));
+        }
+        let removed = self.elements(at, cut)?;
+        self.replace(i, at, cut, &new)?;
+        Some(Change::Text(Edit { pos: (at / w) as usize, removed, inserted: new }))
+    }
+
+    /// Replace All is done: have its result as the document. As `change`,
+    /// with both the texts up to `most`.
+    pub fn finish(&mut self, all: All, most: usize) -> Option<Change> {
+        let (w, was, (at, end)) = (width(self.s.enc) as u64, self.s.len, all.span);
+        let mut s = all.draft.finish(&self.pieces)?;
+        // What the last replacement ends at, in the new text.
+        let new_end = end + s.len() - was;
+        let whole = self.is_on_disk() && (end - at + new_end - at) / w > most as u64;
+        let removed = if whole { Vec::new() } else { self.elements(at, end - at)? };
+        self.take(&mut s);
+        if whole { return Some(Change::Whole(s)); }
+        let Some(inserted) = self.elements(at, new_end - at) else { self.take(&mut s); return None };
+        Some(Change::Text(Edit { pos: (at / w) as usize, removed, inserted }))
+    }
+
+    /// Exchange the document with `s` (undo, redo). False if that can't be: see `Pieces::swap`.
+    pub fn take(&mut self, s: &mut State) -> bool {
+        let done = self.pieces.swap(s);
+        self.s.len = self.pieces.len();
+        done
+    }
+
+    /// `Pieces::carry`, before a save.
+    pub fn carry(&self, s: &State, most: usize) -> Option<State> { self.pieces.carry(&|at, n| self.read_base(at, n), s, most) }
 
     /// The base turned out not to be UTF-8.
     pub fn is_ansi(&mut self) -> Option<()> {

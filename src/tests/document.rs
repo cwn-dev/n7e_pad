@@ -7,7 +7,9 @@ use super::{w, Rng};
 use crate::document::{Document, Failed, Refused, ROOM};
 use crate::sections::{breaks, scan, width, Index, Shape};
 use crate::text::{self, Encoding};
-use crate::undo::{Edit, History, Kind};
+use crate::pieces::State;
+use crate::replace::{plain, All, Hit, Went};
+use crate::undo::{Change, History, Kind};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
@@ -18,6 +20,9 @@ use std::sync::Mutex;
 extern "system" {
     fn LockFileEx(file: isize, flags: u32, reserved: u32, len: u32, len_hi: u32, overlapped: *mut u64) -> i32;
 }
+
+/// How much text the undo history keeps of one change here; after a save, three times that.
+const KEPT: usize = 50;
 
 const ENCODINGS: [Encoding; 5] = [Encoding::Ansi, Encoding::Utf16Le, Encoding::Utf16Be, Encoding::Utf8, Encoding::Utf8Bom];
 
@@ -63,7 +68,7 @@ fn all(d: &Document) -> Vec<u8> { d.read()(0, d.s.len as usize + 10).unwrap() }
 fn edit(d: &mut Document, at: u64, cut: u64, t: &str) {
     d.hold().unwrap();
     let e = d.pieces.encode(&w(t)).unwrap();
-    d.replace(at, cut, &e).unwrap();
+    d.replace(&Index::new(2), at, cut, &e).unwrap();
 }
 
 /// Save with the file locked from byte `at` on: what is left.
@@ -355,6 +360,9 @@ struct Model {
     /// Counted for what the document is based on, not always to the end.
     index: Index,
     temp: Option<PathBuf>,
+    /// Before the save under way: what the history will hold after it, and the document's base.
+    kept: Vec<Option<State>>,
+    id: u32,
 }
 
 impl Model {
@@ -375,13 +383,16 @@ impl Model {
         let Some(i) = (if undo { self.h.undo() } else { self.h.redo() }) else { return };
         self.doc.hold().unwrap();
         let w = width(self.doc.s.enc) as u64;
-        let step = self.h.step(i);
-        let n = step.edits.len();
+        let n = self.h.step(i).edits.len();
         for k in 0..n {
-            let e = &step.edits[if undo { n - 1 - k } else { k }];
+            let k = if undo { n - 1 - k } else { k };
+            let Change::Text(e) = &self.h.step(i).edits[k] else {
+                assert!(self.h.exchange(i, k, |s| self.doc.take(s)));
+                continue;
+            };
             let (from, to) = if undo { (&e.inserted, &e.removed) } else { (&e.removed, &e.inserted) };
             assert_eq!(&self.doc.elements(e.pos as u64 * w, from.len() as u64 * w).unwrap(), from);
-            self.doc.replace(e.pos as u64 * w, from.len() as u64 * w, to).unwrap();
+            self.doc.replace(&self.index, e.pos as u64 * w, from.len() as u64 * w, to).unwrap();
         }
         self.t = self.states[self.h.done()].clone();
         if self.h.at_saved() && self.temp.is_none() { assert!(self.doc.unedited(), "undone back to the file"); }
@@ -391,24 +402,91 @@ impl Model {
     fn edit(&mut self, r: &mut Rng) {
         let n = self.t.len();
         let a = if r.chance(3) { r.pick(&[0, n]) } else { r.below(n + 1) };
-        let b = (a + r.pick(&[0, 0, 1, 3, 30])).min(n);
+        let b = (a + r.pick(&[0, 0, 1, 3, 30, 200])).min(n);
         let new = if r.chance(8) { self.t[a..b].iter().map(|c| String::from_utf16_lossy(&c.text)).collect() } else { let m = r.pick(&[0, 1, 1, 5, 40]); random(r, m) };
         self.doc.hold().unwrap();
         let (at, cut) = (self.at(a), self.at(b) - self.at(a));
-        let removed = self.doc.elements(at, cut).unwrap();
         let inserted = self.doc.pieces.encode(&w(&new)).unwrap();
-        self.doc.replace(at, cut, &inserted).unwrap();
+        let c = self.doc.change(&self.index, at, cut, inserted, KEPT).unwrap();
+        assert_eq!(matches!(c, Change::Whole(_)), cut as usize / width(self.doc.s.enc) > KEPT);
         self.t.splice(a..b, chars(&new, self.doc.s.enc));
-        let e = Edit { pos: at as usize / width(self.doc.s.enc), removed, inserted };
-        let done = self.h.done();
         let kind = r.pick(&[Kind::Other, Kind::Typing, Kind::Backspace, Kind::Delete]);
-        if e.removed.is_empty() && e.inserted.is_empty() { return; }
+        self.record(c, kind);
+    }
+
+    fn record(&mut self, c: Change, kind: Kind) {
+        let done = self.h.done();
+        if c.text().is_some_and(|e| e.removed.is_empty() && e.inserted.is_empty()) { return; }
         self.states.truncate(done + 1);
-        if self.h.record(e, kind, (0, 0), (0, 0)) { self.states.push(self.t.clone()) } else { *self.states.last_mut().unwrap() = self.t.clone() }
+        if self.h.record_change(c, kind, (0, 0), (0, 0)) { self.states.push(self.t.clone()) } else { *self.states.last_mut().unwrap() = self.t.clone() }
+        assert_eq!(self.h.units(), self.h.counted_units());
+    }
+
+    /// Replace All, a few elements at a time, against the whole text at once.
+    fn replace_all(&mut self, r: &mut Rng) {
+        let p = w(r.pick(&["a", "b", "é", "ab", "
+
+", "
+", "
+", " ", "aa", "Ł", "😀", "中a"]));
+        let new = w(r.pick(&["", "x", "a", "
+", "
+", "aba", "Ł中", "😀
+
+", "a long text put in many times"]));
+        let empty = r.chance(4);
+        // Of all of it, or from one character to another.
+        let (a, b) = if r.chance(2) { (0, self.t.len()) } else { let (a, b) = (r.below(self.t.len() + 1), r.below(self.t.len() + 1)); (a.min(b), a.max(b)) };
+        let (from, to) = (self.at(a), self.at(b));
+        self.doc.hold().unwrap();
+        let mut all = All::new(&self.doc, from, to, 1 + r.below(60)).unwrap();
+        // `runs`: as a search mode may, any number of `p` or the end of the text.
+        let runs = empty && p.len() == 1;
+        let mut find_run = |t: &[u16], from: usize, not_empty: bool, end: bool| {
+            let i = (from..t.len()).find(|&i| t[i] == p[0]).unwrap_or(t.len());
+            let j = (i..t.len()).find(|&j| t[j] != p[0]).unwrap_or(t.len());
+            if j == t.len() && !end { Hit::More(i) } else if i == j && i == from && not_empty { Hit::No } else { Hit::At(i, j, new.clone()) }
+        };
+        let went = loop {
+            let went = if runs { all.step(&mut self.doc, &mut find_run) } else { all.step(&mut self.doc, &mut plain(&p, &new, None)) };
+            if went != Went::On { break went; }
+        };
+        assert_eq!(went, Went::Done);
+        // One character at a time: a CR LF is two here, and so is it there.
+        let part: Vec<u16> = shown(&self.t[a..b]);
+        let mut want: Vec<Char> = self.t[..a].to_vec();
+        let (mut i, mut n) = (0, 0u64);
+        let put = chars(&String::from_utf16(&new).unwrap(), self.doc.s.enc);
+        let mut at = a;
+        while at < b {
+            let hit = part[i..].starts_with(&p);
+            if hit {
+                let mut k = p.len();
+                if runs { while part.get(i + k) == Some(&p[0]) { k += 1; } }
+                want.extend(put.iter().cloned());
+                n += 1;
+                let end = i + k;
+                while i < end { i += self.t[at].text.len(); at += 1; }
+            } else { want.push(self.t[at].clone()); i += self.t[at].text.len(); at += 1; }
+        }
+        if runs && !part.ends_with(&p) { want.extend(put.iter().cloned()); n += 1; }
+        want.extend_from_slice(&self.t[b..]);
+        assert_eq!(all.count, n, "{p:?} in {part:?}");
+        if n == 0 { self.doc.release(); return; }
+        let c = self.doc.finish(all, KEPT).unwrap();
+        self.t = want;
+        self.record(c, Kind::Other);
     }
 
     /// The document is now in `enc`: what that did to its characters.
     fn is_now(&mut self, enc: Encoding, was: Encoding) {
+        if self.doc.pieces.id() != self.id {
+            let done = self.h.done();
+            self.h.rebase(core::mem::take(&mut self.kept));
+            self.states.drain(..done - self.h.done());
+            self.states.truncate(self.h.len() + 1);
+            assert_eq!(self.h.units(), self.h.counted_units());
+        }
         if enc == was {
             let lost = |c: &Char| enc == Encoding::Ansi && c.text != text::decode_part(&c.bytes, enc);
             if !self.t.iter().any(lost) { return self.h.mark_saved(); }
@@ -425,6 +503,8 @@ impl Model {
     fn moved(&self, i: usize, to: u64) { if self.doc.s.enc != Encoding::Ansi { assert_eq!(to, self.at(i), "character {i}"); } }
 
     fn save(&mut self, r: &mut Rng, dir: &Path) {
+        self.kept = self.h.carry(|s| self.doc.carry(s, 3 * KEPT));
+        self.id = self.doc.pieces.id();
         let i = r.below(self.t.len() + 1);
         let mut places = [self.at(i), self.at(0), self.at(self.t.len())];
         let was = self.doc.s.enc;
@@ -528,14 +608,15 @@ fn fuzz_edits_and_saves() {
         let on_disk = [text::bom(enc), &bytes(&t)].concat();
         let mut m = Model {
             doc: open(&p, &on_disk, enc), p, on_disk, h: History::default(), states: vec![t.clone()], t,
-            index: Index::new(2), temp: None,
+            index: Index::new(2), temp: None, kept: Vec::new(), id: 0,
         };
         m.count(&mut r, 0);
         for _ in 0..r.below(30) {
-            match r.below(10) {
+            match r.below(11) {
                 0..=4 => m.edit(&mut r),
                 5 | 6 => m.undo(true),
                 7 => m.undo(false),
+                8 => m.replace_all(&mut r),
                 _ => m.save(&mut r, &dir.0),
             }
             m.check(&mut r);
@@ -546,6 +627,52 @@ fn fuzz_edits_and_saves() {
     }
     let left = |e: &std::fs::DirEntry| ["one", "two"].iter().any(|f| e.file_name().to_string_lossy().starts_with(&format!("{}.from-", own(f))));
     assert!(!std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().any(|e| left(&e)), "temporary files left");
+}
+
+/// A change too big to keep as text, undone and redone after a save: what it
+/// took out was read before that, and the rest is where the file has it now.
+#[test]
+fn a_big_change_is_undone_after_a_save() {
+    let dir = Dir::new("big_change");
+    let was: Vec<u8> = (0..=255).map(|i| b'a' + i % 26).collect();
+    for front in ["", "x", "in front"] {
+        let mut d = open(&dir.0.join(own("big")), &was, Encoding::Utf8);
+        d.hold().unwrap();
+        edit(&mut d, 0, 0, front);
+        let before = all(&d);
+        let Some(Change::Whole(s)) = d.change(&Index::new(2), 100, KEPT as u64 + 1, w("y"), KEPT) else { panic!("not so big") };
+        let after = all(&d);
+        assert!(d.carry(&s, KEPT).is_none(), "more than may be read");
+        let mut s = d.carry(&s, KEPT + 1).unwrap();
+        d.save(Encoding::Utf8, &mut [], &mut |_| ()).unwrap();
+        for want in [&before, &after, &before] {
+            assert!(d.take(&mut s));
+            assert_eq!(&all(&d), want, "{front:?}");
+        }
+    }
+}
+
+/// Replace All gives up on more matches than there may be memory for (64K units here), with nothing changed.
+#[test]
+fn too_many_matches_are_refused() {
+    let dir = Dir::new("too_many");
+    let line = format!("a{}\n", "-".repeat(50));
+    for (lines, went) in [(500, Went::Done), (4000, Went::TooMany)] {
+        let was = line.repeat(lines).into_bytes();
+        let mut d = open(&dir.0.join(own("many")), &was, Encoding::Utf8);
+        let mut all_ = All::new(&d, 0, d.s.len, 1000).unwrap();
+        let (a, b) = (w("a"), w("b"));
+        let end = loop {
+            let end = all_.step(&mut d, &mut plain(&a, &b, None));
+            if end != Went::On { break end; }
+        };
+        assert_eq!(end, went);
+        assert!(all(&d) == was && d.unedited());
+        if went == Went::Done {
+            assert!(matches!(d.finish(all_, KEPT), Some(Change::Whole(_))));
+            assert!(all(&d) == line.replace('a', "b").repeat(lines).into_bytes());
+        }
+    }
 }
 
 /// A text held in memory: the same, with nothing to lock.

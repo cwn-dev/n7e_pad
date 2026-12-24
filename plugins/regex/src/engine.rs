@@ -696,12 +696,15 @@ pub struct Vm {
     next: Threads,
     stack: Vec<Frame>,
     caps: Vec<usize>,
+    /// The earliest start of a match that the last search saw the end of the
+    /// text decide: with more text it might match, or match more. Else `NONE`.
+    open: usize,
 }
 
 impl Vm {
     pub fn new(prog: &Prog) -> Vm {
         let n = prog.insts.len();
-        Vm { cur: Threads::new(n, prog.slots), next: Threads::new(n, prog.slots), stack: Vec::new(), caps: vec![NONE; prog.slots] }
+        Vm { cur: Threads::new(n, prog.slots), next: Threads::new(n, prog.slots), stack: Vec::new(), caps: vec![NONE; prog.slots], open: NONE }
     }
 
     /// The match a backtracking engine would find first among those starting
@@ -713,6 +716,7 @@ impl Vm {
         let mut pos = from.min(t.len());
         let mut found = None;
         self.cur.dense.clear();
+        self.open = NONE;
         loop {
             // A new thread at each position, after (so below) those already running.
             if found.is_none() && pos <= last_start {
@@ -724,7 +728,7 @@ impl Vm {
                     }
                 }
                 self.caps[..n].fill(NONE);
-                add(&mut self.cur, &mut self.stack, &mut self.caps[..n], prog, t, 0, pos);
+                add(&mut self.cur, &mut self.stack, &mut self.caps[..n], prog, t, 0, pos, &mut self.open);
             }
             if self.cur.dense.is_empty() { break; }
             let (c, w) = if pos < t.len() { decode(t, pos) } else { (0, 0) };
@@ -739,8 +743,9 @@ impl Vm {
                 }
                 if w > 0 && prog.consumes(pc, c) {
                     self.caps[..n].copy_from_slice(&self.cur.slots[at..at + n]);
-                    add(&mut self.next, &mut self.stack, &mut self.caps[..n], prog, t, pc + 1, pos + w);
+                    add(&mut self.next, &mut self.stack, &mut self.caps[..n], prog, t, pc + 1, pos + w, &mut self.open);
                 }
+                if w == 0 && matches!(prog.insts[pc], Inst::Char(_) | Inst::Any | Inst::Class(_)) { self.open = self.open.min(self.cur.slots[at]); }
             }
             core::mem::swap(&mut self.cur, &mut self.next);
             if w == 0 { break; }
@@ -754,7 +759,9 @@ impl Vm {
 /// instruction that consumes nothing, in priority order. Each instruction is
 /// taken once per position: a later thread reaching it would have the same
 /// future as the earlier, higher-priority one (and an empty loop ends).
-fn add(list: &mut Threads, stack: &mut Vec<Frame>, caps: &mut [usize], prog: &Prog, t: &[u16], pc: usize, pos: usize) {
+/// `open` as `Vm::open`: an assertion at the end of the text depends on it.
+#[allow(clippy::too_many_arguments)]
+fn add(list: &mut Threads, stack: &mut Vec<Frame>, caps: &mut [usize], prog: &Prog, t: &[u16], pc: usize, pos: usize, open: &mut usize) {
     stack.push(Frame::Explore(pc));
     while let Some(f) = stack.pop() {
         let pc = match f {
@@ -776,7 +783,10 @@ fn add(list: &mut Threads, stack: &mut Vec<Frame>, caps: &mut [usize], prog: &Pr
                 }
                 stack.push(Frame::Explore(pc + 1));
             }
-            Inst::Look(l) => if holds(l, t, pos) { stack.push(Frame::Explore(pc + 1)) },
+            Inst::Look(l) => {
+                if pos == t.len() { *open = caps[0].min(*open); }
+                if holds(l, t, pos) { stack.push(Frame::Explore(pc + 1)) }
+            }
             _ => {
                 let at = pc * list.width;
                 list.slots[at..at + caps.len()].copy_from_slice(caps);
@@ -826,7 +836,19 @@ impl Regex {
         let m = self.vm.search(&self.prog, t, from, t.len(), n)?;
         if !(not_empty && m[0] == from && m[1] == from) { return Some(m); }
         if from == t.len() { return None; }
-        self.vm.search(&self.prog, t, from + decode(t, from).1, t.len(), n)
+        let open = self.vm.open;
+        let m = self.vm.search(&self.prog, t, from + decode(t, from).1, t.len(), n);
+        self.vm.open = self.vm.open.min(open);
+        m
+    }
+
+    /// `find` in a text that goes on after `t`: the match, if it is the same
+    /// whatever comes next, else (Err) a place that no match starts before.
+    pub fn find_part(&mut self, t: &[u16], from: usize, not_empty: bool, n: usize) -> Result<Vec<usize>, usize> {
+        let m = self.find(t, from, not_empty, n);
+        // One that starts later than the match comes second to it.
+        if self.vm.open != NONE && m.as_ref().is_none_or(|m| self.vm.open <= m[0]) { return Err(self.vm.open); }
+        m.ok_or(t.len())
     }
 
     /// The last match starting before `from`, matches being taken one after

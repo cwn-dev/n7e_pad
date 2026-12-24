@@ -19,6 +19,7 @@ mod sections;
 mod settings;
 mod text;
 mod plugins;
+mod replace;
 mod undo;
 mod watch;
 #[cfg(test)]
@@ -176,7 +177,7 @@ pub struct App {
     /// change being recorded, an undo or redo, Word Wrap's copy), so a change
     /// notification is expected.
     undo_busy: bool,
-    /// The selection (anchor, caret) to give back when the next change
+    /// The document's selection (`large::user_sel`) to give back when the next change
     /// recorded is undone, if not the one the change replaced: a plugin's
     /// edit (`h_replace`) and Tab on lines select their range first.
     sel_before: Option<(usize, usize)>,
@@ -200,7 +201,7 @@ pub struct App {
     dbl: (u32, i32, i32, usize),
     /// While the button is held after a double or triple click: the word or
     /// line it selected (true: a line), which dragging extends by words or lines.
-    drag: Option<(usize, usize, bool)>,
+    drag: Option<(u64, u64, bool)>,
     /// The document is too large for the control (large.rs), which holds only
     /// a section of it.
     large: Option<large::Large>,
@@ -404,6 +405,7 @@ unsafe fn edit_call(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         // WM_SETTEXT lays the text out afresh, range included.
         if m == WM_SETTEXT { a.hbar_stuck = false; }
         if core::mem::take(&mut a.changed) && a.bars.1 && !a.hbar_stuck && m != WM_SETTEXT { fit_hbar(); }
+        large::selected(m, w);
         large::follow();
         if scroll_needed() != app().bars { layout(); }
     }
@@ -490,7 +492,7 @@ unsafe fn is_triple_click(l: LPARAM) -> bool {
 unsafe fn click_select(h: HWND, p: usize, line: bool) -> LRESULT {
     let (s, e) = with_text(|t| if line { logic::line_at(t, p) } else { logic::word_at(t, p) });
     SetCapture(h);
-    app().drag = Some((s, e, line));
+    app().drag = Some((large::spot(s), large::spot(e), line));
     send(h, EM_SETSEL, s, e as isize);
     0
 }
@@ -508,8 +510,10 @@ unsafe fn drag_select(h: HWND, l: LPARAM) {
     let (x, y) = (x.clamp(0, (r.right - 1).max(0)), y.clamp(0, (r.bottom - 1).max(0)));
     let q = char_from_pos(x, y);
     let (s, e) = with_text(|t| if line { logic::line_at(t, q) } else { logic::word_at(t, q) });
+    let (s, e) = (large::spot(s), large::spot(e));
     let (anchor, caret) = if s < s0 { (e0, s) } else { (s0, e.max(e0)) };
-    send(h, EM_SETSEL, anchor, caret as isize);
+    if app().large.is_some() { return large::select(anchor, caret); }
+    send(h, EM_SETSEL, anchor as usize, caret as isize);
     send(h, EM_SCROLLCARET, 0, 0);
 }
 
@@ -550,7 +554,7 @@ unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -
         if core::mem::take(&mut a.noted) { find_status(&format!(" {}", a.plugin_status)); }
         if m == WM_KEYDOWN && w == VK_ESCAPE { large::stop_search(); }
     }
-    if a.edit_depth == 0 && matches!(m, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR) { large::recentre(); }
+    if a.edit_depth == 0 && matches!(m, WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR) { large::recentre(m, w); }
     // The control sends itself messages (WM_PASTE for Ctrl+V, say), so only
     // messages from outside the control go to plugins.
     if a.edit_depth == 0 && !a.plugins.is_empty() {
@@ -562,19 +566,30 @@ unsafe extern "system" fn edit_subclass(h: HWND, m: u32, w: WPARAM, l: LPARAM) -
             return r;
         }
     }
+    edit_message(h, m, w, l)
+}
+
+/// A message for the shown document's control, past the plugins.
+unsafe fn edit_message(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let a = app();
     if a.large.is_some() {
         if matches!(m, WM_SETTEXT | EM_SETHANDLE) { large::refuse(large::PART); return 0; }
+        // Select All, from a menu of ours or the control's own, or its own Ctrl+A.
+        if m == EM_SETSEL && w == 0 && l as i32 == -1 || m == WM_CHAR && w == 1 { large::select_all(); return 0; }
         // Whoever asks, and however deep in the control's own doing (its context menu's Paste).
         if !a.undo_busy && (change_kind(m, w).is_some() || m == WM_CHAR && w == 0x7F) && !large::may_change() { return 0; }
         if a.edit_depth == 0 {
             match if m == WM_CHAR { large::half(w as u16) } else { None } {
                 Some(None) => { large::settle(); return 0; }
-                Some(Some(c)) => return recorded(h, EM_REPLACESEL, 0, c.as_ptr() as LPARAM, undo::Kind::Typing),
+                Some(Some(c)) => {
+                    let mut typed = || recorded(h, EM_REPLACESEL, 0, c.as_ptr() as LPARAM, undo::Kind::Typing);
+                    return large::over(m, w, &mut typed).unwrap_or_else(typed);
+                }
                 None => {}
             }
-            if let Some(r) = large::message(h, m, w, l) { return r; }
         }
+        if !a.undo_busy { if let Some(r) = large::over(m, w, || edit_message(h, m, w, l)) { return r; } }
+        if a.edit_depth == 0 { if let Some(r) = large::message(h, m, w, l) { return r; } }
     }
     match m {
         // Ctrl+Backspace arrives as WM_CHAR 0x7F; delete the previous word instead of inserting a box.
@@ -730,11 +745,11 @@ unsafe fn recorded(h: HWND, m: u32, w: WPARAM, l: LPARAM, kind: undo::Kind) -> L
         Ok(None) => {}
         Ok(Some(edit)) => {
             let after = get_sel();
-            let before = app().sel_before.take().unwrap_or((s, e));
+            let before = app().sel_before.take().unwrap_or_else(|| large::global((s, e)));
             // The control keeps a copy of what it deleted for its own undo; drop it.
             edit_query(EM_EMPTYUNDOBUFFER, 0, 0);
-            let change = if app().large.is_some() { large::edited(edit, before, after) } else { Some((edit, before, after)) };
-            if let Some((edit, before, after)) = change {
+            let change = if app().large.is_some() { large::edited(edit, before, after) } else { Some((edit, after)) };
+            if let Some((edit, after)) = change {
                 app().undo.record(edit, kind, before, after);
                 app().sel_follows = true;
             }
@@ -781,10 +796,11 @@ fn undo_redo(redo: bool) -> bool {
         update_title();
         return done;
     }
-    let edits = &a.undo.step(i).edits;
+    // A text that the control has all of keeps no other kind.
+    let edits: Vec<&undo::Edit> = a.undo.step(i).edits.iter().filter_map(undo::Change::text).collect();
     // Undo goes through the edits last to first. Each swaps the text it left
     // (`cut`) for what it replaced (`put`); redo the other way round.
-    let order = |k: usize| { let e = &edits[if redo { k } else { edits.len() - 1 - k }]; if redo { (e.pos, &e.removed, &e.inserted) } else { (e.pos, &e.inserted, &e.removed) } };
+    let order = |k: usize| { let e = edits[if redo { k } else { edits.len() - 1 - k }]; if redo { (e.pos, &e.removed, &e.inserted) } else { (e.pos, &e.inserted, &e.removed) } };
     // NUL-terminated copies of every `put`, made before anything changes, so
     // running out of memory can't leave half a step done.
     let mut puts: Vec<Vec<u16>> = Vec::new();
@@ -907,6 +923,7 @@ fn delete_prev_word() {
 /// Tab (`indent`) or Shift+Tab on the selected lines, as one undo step,
 /// keeping the caret at its end of the selection.
 fn shift_lines(indent: bool) {
+    if large::is_wide() || large::starts_mid_line() { return large::indent_lines(indent); }
     let (s, e) = get_sel();
     let caret = unsafe { send(app().edit, EM_GETCARETINDEX, 0, 0) } as usize;
     let (anchor, caret) = if caret == s && s != e { (e, s) } else { (s, e) };
@@ -916,10 +933,9 @@ fn shift_lines(indent: bool) {
     let mut new = Vec::new();
     if new.try_reserve_exact(o.len + 1).is_err() { out_of_memory(); return; }
     with_text(|t| logic::shift_text(t, &o, indent, spaces, &mut new));
-    if o.from == 0 && large::starts_mid_line() { return large::refuse(large::PART); }
     if !large::may_change() { return; }
     // Undo gives back the user's selection, redo the one Tab leaves.
-    app().sel_before = Some((anchor, caret));
+    app().sel_before = Some(large::user_sel());
     app().sel_follows = false;
     unsafe { send(app().edit, EM_SETSEL, o.from, o.to as isize) };
     replace_sel(new);
@@ -1072,18 +1088,20 @@ fn update_status(force: bool) {
     let a = app();
     if a.status == 0 || !a.s.status_bar { return; }
     unsafe {
-        let caret = send(a.edit, EM_GETCARETINDEX, 0, 0);
-        let line = send(a.edit, EM_FILELINEFROMCHAR, caret as usize, 0);
-        // shortcut: in a line so long that the section starts inside it, columns count from there.
-        let col = caret - send(a.edit, EM_FILELINEINDEX, line as usize, 0) + 1;
-        // In a large file, -1 until the lines before the section have been counted.
-        let line = if a.large.is_none() { line } else { large::first_line().map_or(-1, |n| n as isize + line) };
+        let (line, col) = large::far_caret().unwrap_or_else(|| {
+            let caret = send(a.edit, EM_GETCARETINDEX, 0, 0);
+            let line = send(a.edit, EM_FILELINEFROMCHAR, caret as usize, 0);
+            // shortcut: in a line so long that the section starts inside it, columns count from there.
+            let col = caret - send(a.edit, EM_FILELINEINDEX, line as usize, 0) + 1;
+            // In a large file, -1 until the lines before the section have been counted.
+            (if app().large.is_none() { line } else { large::first_line().map_or(-1, |n| n as isize + line) }, col)
+        });
         let zoom = zoom_percent();
         let cur = (line, col, zoom);
         if !force && cur == a.last_status { return; }
         if force || (cur.0, cur.1) != (a.last_status.0, a.last_status.1) {
-            if line < 0 { set_part(1, &format!(" Ln \u{2026}, Col {}", col)); }
-            else { set_part(1, &format!(" Ln {}, Col {}", line + 1, col)); }
+            let known = |n: isize| if n > 0 { n.to_string() } else { "\u{2026}".into() };
+            set_part(1, &format!(" Ln {}, Col {}", known(line + 1), known(col)));
         }
         if force || zoom != a.last_status.2 { set_part(2, &format!(" {}%", zoom)); }
         if force {
@@ -1813,7 +1831,7 @@ fn mode_find_next(m: usize, t: &[u16], p: &[u16], s: usize, e: usize, down: bool
         match plugins::find(m, t, p, &[], from, f) {
             plugins::Found::At(i, j, _) => return Ok(Some((i, j, n == 1))),
             plugins::Found::Bad(why) => return Err(why),
-            plugins::Found::No => {}
+            _ => {}
         }
     }
     Ok(None)
@@ -1894,7 +1912,7 @@ fn open_find(replace: bool) {
         // Seed with a short single-line selection, like the original.
         // shortcut: in Regex mode the seed isn't escaped, so `a.b` selected finds `a.b` and `axb`; escape it if users trip on it.
         let (s, e) = get_sel();
-        if e > s {
+        if e > s && large::wide_sel().is_none() {
             let sel = with_text(|t| logic::find_seed(&t[s.min(t.len())..e.min(t.len())]).map(|x| x.to_vec()));
             if let Some(sel) = sel {
                 a.find_buf = [0; 256];
@@ -1933,14 +1951,13 @@ fn on_find_msg() {
     a.s.reverse = !down;
     a.s.match_case = case;
     a.s.wrap_around = f & FR_WRAPAROUND != 0;
-    if f & FR_DIALOGTERM != 0 { a.find_dlg = 0; large::stop_search(); find_status(""); return; }
+    if f & FR_DIALOGTERM != 0 { a.find_dlg = 0; find_status(""); large::stop_search(); return; }
     if f & FR_FINDNEXT != 0 { search(down); return; }
-    if f & FR_REPLACEALL != 0 && a.large.as_ref().is_some_and(|l| !l.is_held()) {
-        msgbox(a.find_dlg, &format!("Replace All isn't possible in a file over {} MB, of which only a part is loaded.", a.s.large_file_mb), MB_OK | MB_ICONINFORMATION);
-        return;
-    }
     let p = pattern();
     let r = logic::until_nul(&a.repl_buf).to_vec();
+    if f & FR_REPLACEALL != 0 && a.large.as_ref().is_some_and(|l| !l.is_held()) { return large::replace_all(p, r, search_mode()); }
+    // A selection that isn't all loaded is no match: on to the next one.
+    if f & FR_REPLACE != 0 && large::wide_sel().is_some() { search(true); return; }
     if let Some(m) = search_mode().filter(|_| f & (FR_REPLACE | FR_REPLACEALL) != 0) {
         return mode_replace(m, &p, &r, f & FR_REPLACEALL != 0, case);
     }
@@ -1965,7 +1982,7 @@ fn on_find_msg() {
 /// Replace All's new text: one change, so a single undo step, and no O(n^2) edits.
 fn replace_whole(new: Vec<u16>) {
     if app().large.is_some() {
-        match app().large.as_ref().and_then(|l| l.doc.text()) { Some(old) => large::replace_all(&old, &new), None => out_of_memory() }
+        match app().large.as_ref().and_then(|l| l.doc.text()) { Some(old) => large::replace_held(&old, &new), None => out_of_memory() }
         return;
     }
     unsafe { send(app().edit, EM_SETSEL, 0, -1) };
@@ -1999,7 +2016,7 @@ fn mode_replace(m: usize, p: &[u16], r: &[u16], all: bool, case: bool) {
         match plugins::find(m, t, p, r, from, flags | if not_empty { FIND_NOT_EMPTY } else { 0 }) {
             Found::At(i, j, new) => Some((i, j, new)),
             Found::Bad(why) => { bad = Some(why); None }
-            Found::No => None,
+            _ => None,
         }
     }));
     match (out, bad) {
@@ -2188,8 +2205,7 @@ fn init_menu() {
     let a = app();
     let m = a.menu;
     unsafe {
-        let (s, e) = get_sel();
-        let has_sel = s != e;
+        let has_sel = app_has_selection();
         let has_text = GetWindowTextLengthW(a.edit) > 0;
         let en = |id: u16, on: bool| { EnableMenuItem(m, id as u32, if on { MF_ENABLED } else { MF_GRAYED }); };
         en(IDM_UNDO, a.undo.can_undo());
@@ -2237,7 +2253,6 @@ fn command(id: u16) {
         IDM_GOTO => goto_line(),
         IDM_SELECTALL => {
             unsafe { send(a.edit, EM_SETSEL, 0, -1) };
-            if a.large.as_ref().is_some_and(|l| !l.is_all_loaded()) { note("Selected the part of the file that is loaded, not all of it"); }
         }
         IDM_TIMEDATE => insert_time_date(),
         IDM_PREFERENCES => open_preferences(),
@@ -2704,4 +2719,4 @@ fn main() {
     }
 }
 
-fn app_has_selection() -> bool { let (s, e) = get_sel(); s != e }
+fn app_has_selection() -> bool { let (s, e) = get_sel(); s != e || large::wide_sel().is_some() }

@@ -568,6 +568,16 @@ fn fuzz_against_a_backtracking_matcher() {
         for from in 0..=t.len() {
             assert_eq!(re.find(&t, from, false, slots), rf.search(&node, slots, from), "{}, from {from}", show());
         }
+        // A part of the text: what is found in it holds for all of it.
+        for end in (0..=t.len()).filter(|&i| i == t.len() || t[i] & 0xFC00 != 0xDC00) {
+            for (from, not_empty) in [(0, false), (end / 2, true), (end, true)] {
+                let whole = re.find(&t, from, not_empty, slots);
+                match re.find_part(&t[..end], from, not_empty, slots) {
+                    Ok(m) => assert_eq!(Some(m), whole, "{}, {from}..{end}", show()),
+                    Err(i) => assert!(i >= from && i <= end && whole.is_none_or(|m| m[0] >= i), "{}, {from}..{end}: {i}", show()),
+                }
+            }
+        }
         if t.iter().all(|&c| c != 10 && c != 13) {
             // Ref's matches in order from the start, as Replace All takes them.
             let mut ms: Vec<Vec<usize>> = Vec::new();

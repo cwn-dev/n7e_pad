@@ -24,6 +24,8 @@ pub type HWND = isize;
 extern "system" {
     fn EnumWindows(cb: unsafe extern "system" fn(HWND, isize) -> i32, l: isize) -> i32;
     fn GetWindowThreadProcessId(h: HWND, pid: *mut u32) -> u32;
+    fn AttachThreadInput(a: u32, b: u32, attach: i32) -> i32;
+    fn SetKeyboardState(keys: *const [u8; 256]) -> i32;
     fn GetClassNameW(h: HWND, buf: *mut u16, n: i32) -> i32;
     fn IsWindowVisible(h: HWND) -> i32;
     fn IsWindow(h: HWND) -> i32;
@@ -842,4 +844,49 @@ impl Install {
     pub fn launch_env(&self, args: &str, key: Option<&str>, env: &[(&str, &str)]) -> Pad {
         Pad::launch_exe(&self.exe, args, key, None, env)
     }
+}
+
+// ---------------------------------------------------------------- keys held down, and Replace All
+
+pub const VK_SHIFT: usize = 0x10;
+pub const VK_CONTROL: usize = 0x11;
+pub const VK_END: usize = 0x23;
+pub const VK_HOME: usize = 0x24;
+pub const VK_LEFT: usize = 0x25;
+pub const VK_UP: usize = 0x26;
+pub const VK_RIGHT: usize = 0x27;
+pub const VK_DOWN: usize = 0x28;
+pub const VK_DELETE: usize = 0x2E;
+
+/// `f` with these keys held down, as far as the app can tell.
+pub fn holding(pad: &Pad, held: &[usize], f: impl FnOnce()) {
+    let mut keys = [0u8; 256];
+    for &k in held { keys[k] = 0x80; }
+    unsafe {
+        let (us, app) = (GetCurrentThreadId(), GetWindowThreadProcessId(pad.hwnd, std::ptr::null_mut()));
+        assert!(AttachThreadInput(us, app, 1) != 0);
+        assert!(SetKeyboardState(&keys) != 0);
+        f();
+        SetKeyboardState(&[0; 256]);
+        AttachThreadInput(us, app, 0);
+    }
+}
+
+pub fn ctrl_key(pad: &Pad, vk: usize, shift: bool) {
+    holding(pad, if shift { &[VK_CONTROL, VK_SHIFT] } else { &[VK_CONTROL] }, || { send(pad.edit(), WM_KEYDOWN, vk, 1 | 1 << 24); });
+}
+pub fn shift_key(pad: &Pad, vk: usize) { holding(pad, &[VK_SHIFT], || { send(pad.edit(), WM_KEYDOWN, vk, 1 | 1 << 24); }); }
+
+/// Open the Replace dialog, if it isn't, and press Replace All.
+pub fn press_replace_all(pad: &Pad, find: &str, with: &str) -> isize {
+    let dlg = pad.find_dialog("Replace").unwrap_or_else(|| { pad.command_async(IDM_REPLACE); pad.dialog("Replace") });
+    set_text(dlg_item(dlg, 0x480), find);
+    set_text(dlg_item(dlg, 0x481), with);
+    pad.press(dlg, 0x401);
+    dlg
+}
+
+pub fn close_dialog(pad: &Pad) {
+    pad.press(pad.dialog("Replace"), IDCANCEL);
+    wait_for("closed", || pad.find_dialog("Replace").is_none().then_some(()));
 }

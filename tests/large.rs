@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 
 const LINES: usize = 48_000;
 const WM_VSCROLL: u32 = 0x0115;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
 const WM_CLEAR: u32 = 0x0303;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const EM_LINEINDEX: u32 = 0x00BB;
@@ -352,33 +355,10 @@ fn vim_keys_go_to_any_line() {
     l.untouched();
 }
 
-extern "system" {
-    fn GetWindowThreadProcessId(h: isize, pid: *mut u32) -> u32;
-    fn GetCurrentThreadId() -> u32;
-    fn AttachThreadInput(a: u32, b: u32, attach: i32) -> i32;
-    fn SetKeyboardState(keys: *const [u8; 256]) -> i32;
-}
-
-/// A key with Ctrl, and perhaps Shift, held down as far as the app can tell.
-fn ctrl_key(pad: &Pad, vk: usize, shift: bool) {
-    let mut keys = [0u8; 256];
-    keys[0x11] = 0x80;
-    if shift { keys[0x10] = 0x80; }
-    unsafe {
-        let (us, app) = (GetCurrentThreadId(), GetWindowThreadProcessId(pad.hwnd as isize, std::ptr::null_mut()));
-        assert!(AttachThreadInput(us, app, 1) != 0);
-        assert!(SetKeyboardState(&keys) != 0);
-        send(pad.edit(), WM_KEYDOWN, vk, 1 | 1 << 24);
-        SetKeyboardState(&[0; 256]);
-        AttachThreadInput(us, app, 0);
-    }
-}
 
 /// Ctrl+Home and Ctrl+End go to the file's ends, also with Vim keys on.
 #[test]
 fn ctrl_home_and_end_reach_the_files_ends() {
-    const VK_END: usize = 0x23;
-    const VK_HOME: usize = 0x24;
     let l = Large::new("ends");
     let i = Install::with_vim("ends_i");
     for vim in [false, true] {
@@ -399,8 +379,9 @@ fn ctrl_home_and_end_reach_the_files_ends() {
             go_to(&pad, 30_000);
             ctrl_key(&pad, VK_END, true);
             at_the_end(&pad, &format!("Shift, {what}"));
-            assert!(status(&pad).starts_with("The selection was cut"), "{what}: {}", status(&pad));
-            // Near enough, all of the selection is kept.
+            // From line 30,000, which isn't loaded: all that is, is selected.
+            let start = send(pad.edit(), EM_GETSEL, 0, 0) & 0xFFFF;
+            assert_eq!(start, 0, "{what}");
             go_to(&pad, 5);
             ctrl_key(&pad, VK_HOME, true);
             assert_eq!(send(pad.edit(), 0xB0 /* EM_GETSEL */, 0, 0), (59 * 4) << 16, "{what}: lines 1 to 4");
@@ -820,15 +801,6 @@ fn what_needs_the_whole_file_says_so() {
     let text = pad.text();
     set_text(pad.edit(), "x");
     assert_eq!(status(&pad), PART);
-    pad.command(IDM_SELECTALL);
-    assert_eq!(status(&pad), "Selected the part of the file that is loaded, not all of it");
-    pad.command_async(IDM_REPLACE);
-    let dlg = pad.dialog("Replace");
-    set_text(dlg_item(dlg, FIND_EDIT), "0");
-    set_text(dlg_item(dlg, 0x481), "x");
-    pad.press(dlg, 0x401);
-    assert_eq!(answer(&pad, IDCANCEL), "Replace All isn't possible in a file over 1 MB, of which only a part is loaded.");
-    pad.press(dlg, IDCANCEL);
     assert!(pad.text() == text && !pad.modified() && !pad.can_undo());
     close(pad);
     l.untouched();
@@ -882,6 +854,579 @@ fn vim_keys_edit() {
     let mut pad = pad;
     assert_eq!(pad.wait_exit(), 0);
     l.untouched();
+}
+
+// ---------------------------------------------------------------- more than is loaded
+
+/// Put `s` in place of the selection, as a program can.
+fn replace_sel(pad: &Pad, s: &str) {
+    let s: Vec<u16> = s.encode_utf16().chain([0]).collect();
+    send(pad.edit(), EM_REPLACESEL, 1, s.as_ptr() as isize);
+}
+
+/// Whether all that is loaded is selected, or none of it (some characters mustn't be).
+fn all_selected(pad: &Pad) -> bool {
+    // EM_GETSEL's answer has 16 bits for each end, and -1 if one doesn't fit.
+    let r = send(pad.edit(), EM_GETSEL, 0, 0);
+    let n = pad.text().encode_utf16().count();
+    r & 0xFFFF == 0 && (n > 0xFFFF || r >> 16 & 0xFFFF == n)
+}
+
+/// Select All takes in all of the file, without loading it or moving the view,
+/// and what is done to the selection is done to all of it, as one undo step.
+#[test]
+fn select_all_is_all_of_the_file() {
+    let l = Large::new("all");
+    let whole = bytes(1..=LINES);
+    let pad = l.open();
+    for wrap in [false, true] {
+        if wrap { pad.command(IDM_WRAP); }
+        go_to(&pad, 20_000);
+        let first = top(&pad);
+        for (what, f, left) in [
+            ("a letter", &(|p: &Pad| p.type_text("x")) as &dyn Fn(&Pad), "x"),
+            ("Backspace", &|p| p.type_text("\u{8}"), ""),
+            ("Ctrl+Backspace", &|p| p.type_text("\u{7F}"), ""),
+            ("Delete", &|p| key(p, VK_DELETE), ""),
+            ("the menu's Delete", &|p| p.command(IDM_DELETE), ""),
+            ("Enter", &|p| p.type_text("\r"), "\r\n"),
+            ("a pair", &|p| p.type_text("😀"), "😀"),
+            ("text put in", &|p| replace_sel(p, "é😀b"), "é😀b"),
+        ] {
+            pad.command(IDM_SELECTALL);
+            assert_eq!(top(&pad), first, "the view stays");
+            assert!(all_selected(&pad) && !pad.modified(), "{what}");
+            // Through other parts, which are selected as well, and back.
+            for code in [7, 6] { scroll_bar(&pad, code); assert!(all_selected(&pad), "{what}"); }
+            f(&pad);
+            assert_eq!(pad.text(), left, "{what}");
+            assert!(pad.modified() && !free(&l.file), "{what}");
+            pad.command(IDM_UNDO);
+            assert!(!pad.modified() && !pad.can_undo() && free(&l.file), "{what}: one step");
+            // As before it: all is selected.
+            assert!(all_selected(&pad), "{what}, undone");
+            pad.command(IDM_REDO);
+            assert_eq!(pad.text(), left, "{what}, redone");
+            pad.command(IDM_SAVE);
+            l.is(left.as_bytes(), what);
+            pad.command(IDM_UNDO);
+            pad.command(IDM_SAVE);
+            l.is(&whole, what);
+            assert!(l.temps().is_empty());
+            go_to(&pad, 20_000);
+            scroll_bar(&pad, 0);
+            scroll_bar(&pad, 1);
+        }
+        // What is typed next joins the step, as after a selection in a small file.
+        pad.command(IDM_SELECTALL);
+        pad.type_text("abc");
+        assert_eq!((pad.text().as_str(), undo_all(&pad)), ("abc", 1));
+        // An arrow key ends it at the end it points to.
+        for (vk, n) in [(VK_LEFT, 1), (VK_RIGHT, LINES + 1)] {
+            pad.command(IDM_SELECTALL);
+            key(&pad, vk);
+            pad.type_text("|");
+            let t = pad.text();
+            assert!(if n == 1 { t.starts_with("|0000001 ") } else { t.ends_with("..\r\n|") }, "{vk}");
+            pad.command(IDM_UNDO);
+        }
+    }
+    close(pad);
+    l.untouched();
+}
+
+/// A selection from one part of the file to another, however it is made: it
+/// stays while the view is elsewhere, its caret stays at its end, and it is
+/// what a command takes.
+#[test]
+fn a_selection_goes_on_past_what_is_loaded() {
+    let l = Large::new("wide");
+    let whole = bytes(1..=LINES);
+    let pad = l.open();
+    let without = |from: usize, to: usize| { let mut b = whole.clone(); b.drain(from..to); b };
+    let deleted = |want: &[u8], what: &str| {
+        pad.type_text("\u{8}");
+        pad.command(IDM_SAVE);
+        l.is(want, what);
+        pad.command(IDM_UNDO);
+        pad.command(IDM_SAVE);
+        l.is(&whole, "undone");
+    };
+    let click = |i: usize, shift: bool| if shift { shift_click(&pad, i) } else { click(&pad, i, 0) };
+    let top_at = || send(pad.edit(), EM_LINEINDEX, send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0), 0);
+    for wrap in [false, true] {
+        if wrap { pad.command(IDM_WRAP); }
+        // Shift+Ctrl+End, then a line back; and the other way.
+        go_to(&pad, 100);
+        ctrl_key(&pad, VK_END, true);
+        shift_key(&pad, VK_UP);
+        deleted(&without(at(100), at(LINES)), "Shift+Ctrl+End, Shift+Up");
+        go_to(&pad, 40_000);
+        ctrl_key(&pad, VK_HOME, true);
+        for _ in 0..3 { shift_key(&pad, VK_DOWN); }
+        shift_key(&pad, VK_RIGHT);
+        assert_eq!(pad.caret(), 59 * 3 + 1);
+        deleted(&without(at(4) + 1, at(40_000)), "Shift+Ctrl+Home, 3 down, 1 right");
+        // Over the place it started from.
+        go_to(&pad, 40_000);
+        ctrl_key(&pad, VK_HOME, true);
+        ctrl_key(&pad, VK_END, true);
+        deleted(&without(at(40_000), whole.len()), "there and to the end");
+
+        // Scrolled a long way and back, and then on from there.
+        go_to(&pad, 100);
+        shift_key(&pad, VK_DOWN);
+        for code in [7, 6] { scroll_bar(&pad, code); }
+        // (Down would start from the view, as in a small file.)
+        shift_key(&pad, VK_RIGHT);
+        deleted(&without(at(100), at(101) + 1), "scrolled away and back");
+
+        // Shift and a click in another part; again elsewhere, and then back past the start.
+        go_to(&pad, 20_000);
+        scroll_bar(&pad, 7);
+        let n = top(&pad);
+        click(top_at() + 3, true);
+        deleted(&without(at(20_000), at(n) + 3), "Shift+click");
+        go_to(&pad, 20_000);
+        scroll_bar(&pad, 7);
+        click(top_at(), true);
+        scroll_bar(&pad, 6);
+        click(59 * 2, true);
+        deleted(&without(at(3), at(20_000)), "and back");
+        // A plain click starts afresh, wherever it is.
+        go_to(&pad, 20_000);
+        scroll_bar(&pad, 6);
+        click(59, false);
+        shift_key(&pad, VK_RIGHT);
+        deleted(&without(at(2), at(2) + 1), "a click");
+
+        // Page after page with Shift, down and some back up.
+        go_to(&pad, 16_000);
+        let pages = if wrap { 60 } else { 200 };
+        for _ in 0..pages { shift_key(&pad, VK_NEXT); }
+        for _ in 0..pages / 4 { shift_key(&pad, VK_PRIOR); }
+        let n = caret(&pad);
+        assert!(n > 16_000 + 500, "{n}");
+        deleted(&without(at(16_000), at(n)), "Shift+Page Down");
+        assert_eq!(number_at(&pad, pad.caret()), n, "undo gives the selection back, its caret at the same end");
+
+        // Typing goes where the selection was, also with neither end in view.
+        go_to(&pad, 1000);
+        ctrl_key(&pad, VK_END, true);
+        scroll_bar(&pad, 6);
+        pad.type_text("é😀");
+        assert!(pad.text().ends_with("..\r\né😀") && pad.caret() == pad.text().encode_utf16().count());
+        let mut want = whole[..at(1000)].to_vec();
+        want.extend("é😀".bytes());
+        pad.command(IDM_SAVE);
+        l.is(&want, "typed over");
+        pad.command(IDM_UNDO);
+        pad.command(IDM_SAVE);
+        l.is(&whole, "undone");
+
+        // Nothing selected and the caret far away: that is where a key or a command goes.
+        go_to(&pad, 30_000);
+        scroll_bar(&pad, 6);
+        assert_eq!(top(&pad), 1);
+        pad.type_text("x");
+        assert!((29_900..=30_001).contains(&about(&pad)), "{}", about(&pad));
+        scroll_bar(&pad, 6);
+        replace_sel(&pad, "y");
+        scroll_bar(&pad, 6);
+        pad.command(IDM_OUTDENT);
+        scroll_bar(&pad, 6);
+        key(&pad, VK_DELETE);
+        let mut want = whole.clone();
+        splice(&mut want, at(30_000), 1, "xy");
+        pad.command(IDM_SAVE);
+        l.is(&want, "at the caret");
+        undo_all(&pad);
+        pad.command(IDM_SAVE);
+        l.is(&whole, "undone");
+    }
+    close(pad);
+    l.untouched();
+}
+
+/// Tab and Shift+Tab on lines that aren't all loaded.
+#[test]
+fn tab_indents_lines_in_other_parts() {
+    let l = Large::new("tabs");
+    let whole = bytes(1..=LINES);
+    let pad = l.open();
+    let indented = |b: &[u8], from: usize, to: usize| {
+        let mut v = whole[..at(from)].to_vec();
+        for n in from..to { v.extend(b); v.extend(line(n).bytes()); }
+        v.extend(&whole[at(to)..]);
+        v
+    };
+    for wrap in [false, true] {
+        if wrap { pad.command(IDM_WRAP); }
+        for backward in [false, true] {
+            let what = format!("wrap {wrap}, backward {backward}");
+            let from = if wrap { 24_000 } else { 13_000 };
+            go_to(&pad, if backward { 27_000 } else { from });
+            shift_key(&pad, VK_RIGHT);
+            scroll_bar(&pad, 7);
+            go_to_view(&pad, if backward { from } else { 27_000 });
+            let n = top(&pad);
+            shift_click(&pad, send(pad.edit(), EM_LINEINDEX, send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0), 0) + 3);
+            let (first, last) = if backward { (n, 27_000) } else { (from, n + 1) };
+            for k in 1..3 {
+                pad.type_text("\t");
+                pad.command(IDM_SAVE);
+                l.is(&indented(" ".repeat(4 * k).as_bytes(), first, last), &format!("Tab, {what}"));
+            }
+            pad.command(IDM_OUTDENT);
+            pad.command(IDM_SAVE);
+            l.is(&indented(b"    ", first, last), &format!("Shift+Tab, {what}"));
+            assert_eq!(undo_all(&pad), 3);
+            pad.command(IDM_SAVE);
+            l.is(&whole, "undone");
+            // Undo gave the selection back.
+            pad.type_text("x");
+            pad.command(IDM_SAVE);
+            let (a, b) = if backward { (at(n) + 3, at(27_000)) } else { (at(from), at(n) + 3) };
+            let mut want = whole.clone();
+            splice(&mut want, a, b - a, "x");
+            l.is(&want, &format!("the selection, {what}"));
+            undo_all(&pad);
+            pad.command(IDM_SAVE);
+            l.is(&whole, "undone");
+        }
+    }
+    close(pad);
+}
+
+/// A plugin that takes what it is given for all of the text can't put
+/// something else in its place; what goes through the control does as typed.
+#[test]
+fn an_older_plugin_does_no_harm() {
+    let l = Large::new("older");
+    let i = install("older_i", &["testplug"]);
+    let whole = bytes(1..=LINES);
+    let pad = l.open_in(&i);
+    for wrap in [false, true] {
+        if wrap { pad.command(IDM_WRAP); }
+        go_to(&pad, 20_000);
+        pad.type_text("^");
+        assert!(status(&pad) == PART && !pad.modified() && !pad.can_undo(), "{}", status(&pad));
+        ctrl_key(&pad, VK_END, true);
+        pad.type_text("^");
+        assert!(status(&pad) == PART && !pad.modified() && !pad.can_undo(), "{}", status(&pad));
+        pad.type_text("!");
+        pad.command(IDM_SAVE);
+        let mut want = whole[..at(20_000)].to_vec();
+        want.push(b'?');
+        l.is(&want, "typed over the selection");
+        assert_eq!(undo_all(&pad), 1);
+        pad.command(IDM_SAVE);
+        l.is(&whole, "undone");
+    }
+    close(pad);
+}
+
+/// Alt+Up and Alt+Down (move_lines.dll) move lines that go on past what is loaded.
+#[test]
+fn alt_arrows_move_lines_in_other_parts() {
+    let l = Large::new("moves");
+    let i = install("moves_i", &["move_lines"]);
+    let whole = bytes(1..=LINES);
+    let pad = l.open_in(&i);
+    let alt = |vk: usize| { send(pad.edit(), 0x0104 /* WM_SYSKEYDOWN */, vk, 1 | 1 << 24 | 1 << 29); };
+    for wrap in [false, true] {
+        if wrap { pad.command(IDM_WRAP); }
+        for backward in [false, true] {
+            let what = format!("wrap {wrap}, backward {backward}");
+            let from = if wrap { 24_000 } else { 13_000 };
+            go_to(&pad, if backward { 27_000 } else { from });
+            shift_key(&pad, VK_RIGHT);
+            go_to_view(&pad, if backward { from } else { 27_000 });
+            let n = top(&pad);
+            shift_click(&pad, send(pad.edit(), EM_LINEINDEX, send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0), 0) + 3);
+            let (first, last) = if backward { (n, 27_000 - 1) } else { (from, n) };
+            // The lines `first` to `last`, `by` lines from where they were.
+            let moved = |by: isize| {
+                let mut v: Vec<Vec<u8>> = whole.chunks(64).map(|l| l.to_vec()).collect();
+                if by < 0 { v[first - 2..last].rotate_left(1); } else { v[first - 1..last + by as usize].rotate_right(by as usize); }
+                v.concat()
+            };
+            let mut at_ = 0;
+            for (vk, by) in [(VK_DOWN, 1), (VK_DOWN, 2), (VK_UP, 1), (VK_UP, 0), (VK_UP, -1)] {
+                alt(vk);
+                pad.command(IDM_SAVE);
+                l.is(&moved(by), &format!("{by} lines, {what}"));
+                at_ += 1;
+            }
+            // The selection has moved with them.
+            pad.type_text("x");
+            pad.command(IDM_SAVE);
+            let mut want = moved(-1);
+            let (a, b) = if backward { (at(first - 1) + 3, at(last)) } else { (at(first - 1), at(last - 1) + 3) };
+            splice(&mut want, a, b - a, "x");
+            l.is(&want, &format!("the selection, {what}"));
+            assert_eq!(undo_all(&pad), at_ + 1);
+            pad.command(IDM_SAVE);
+            l.is(&whole, "undone");
+        }
+        // At the file's ends nothing moves; the caret's line does everywhere else.
+        ctrl_key(&pad, VK_HOME, false);
+        alt(VK_UP);
+        ctrl_key(&pad, VK_END, false);
+        alt(VK_DOWN);
+        assert!(!pad.can_undo());
+        go_to(&pad, 40_000);
+        for _ in 0..3 { alt(VK_UP); }
+        pad.command(IDM_SAVE);
+        let mut want = whole.clone();
+        want[at(39_997)..at(40_001)].rotate_right(64);
+        l.is(&want, "one line");
+        undo_all(&pad);
+        pad.command(IDM_SAVE);
+    }
+    close(pad);
+}
+
+/// Have line `n` or one close before it at the top of the view, with the caret where it is.
+fn go_to_view(pad: &Pad, n: usize) {
+    for _ in 0..20_000 {
+        let now = top(pad);
+        if now.abs_diff(n) < 40 { return; }
+        let by = if now < n { (n - now) / 2 + 1 } else { (now - n) / 2 + 1 } as isize;
+        send(pad.edit(), EM_LINESCROLL, 0, if now < n { by } else { -by });
+    }
+    panic!("never at {n}");
+}
+
+fn shift_click(pad: &Pad, i: usize) { holding(pad, &[VK_SHIFT], || click(pad, i, 4)); }
+
+/// Press and let go of the mouse button at character `i`.
+fn click(pad: &Pad, i: usize, keys: usize) {
+    let v = send(pad.edit(), EM_POSFROMCHAR, i, 0);
+    let at = ((v >> 16 & 0xFFFF) + 2) << 16 | v & 0xFFFF;
+    send(pad.edit(), WM_LBUTTONDOWN, 1 | keys, at as isize);
+    send(pad.edit(), WM_LBUTTONUP, keys, at as isize);
+}
+
+/// What would need more text in memory than a file loaded whole may have is
+/// refused before anything changes, or the clipboard does.
+#[test]
+fn too_much_text_is_refused() {
+    let l = Large::new("toomuch");
+    let whole = bytes(1..=80_000);
+    std::fs::write(&l.file, &whole).unwrap();
+    let i = install("toomuch_i", &["move_lines"]);
+    let pad = l.open_in(&i);
+    go_to(&pad, 5);
+    ctrl_key(&pad, VK_END, true);
+    let copied = "The selection is too long to copy: more than 4 MB. Nothing was copied.";
+    let shifted = "This is too much text to do that with at once. Nothing was changed.";
+    let e = pad.edit();
+    let ctrl = |vk: usize| ctrl_key(&pad, vk, false);
+    for (what, act, why) in [
+        ("Copy", &(|| { send(e, 0x0301 /* WM_COPY */, 0, 0); }) as &dyn Fn(), copied),
+        ("Ctrl+C", &|| pad.type_text("\u{3}"), copied),
+        ("Ctrl+Insert", &|| ctrl(0x2D), copied),
+        ("Cut", &|| { send(e, 0x0300 /* WM_CUT */, 0, 0); }, copied),
+        ("Ctrl+X", &|| pad.type_text("\u{18}"), copied),
+        ("Shift+Delete", &|| shift_key(&pad, VK_DELETE), copied),
+        ("Tab", &|| pad.type_text("\t"), shifted),
+        ("Shift+Tab", &|| pad.command(IDM_OUTDENT), shifted),
+        ("Alt+Up", &|| { send(e, 0x0104 /* WM_SYSKEYDOWN */, VK_UP, 1 | 1 << 24 | 1 << 29); }, "This takes more than 4 MB of the text at once. Nothing was done."),
+    ] {
+        key(&pad, 0x10); // Shift alone: takes the last message away
+        act();
+        assert_eq!(status(&pad), why, "{what}");
+        assert!(!pad.modified() && !pad.can_undo() && all_selected(&pad), "{what}");
+        assert!(free(&l.file), "{what}");
+    }
+    // What doesn't need it there is done all the same. After a save there is
+    // nowhere left to have it from, so that step goes, and it says so.
+    pad.type_text("x");
+    let mut want = whole[..at(5)].to_vec();
+    want.push(b'x');
+    pad.command(IDM_UNDO);
+    assert!(!pad.modified());
+    pad.command(IDM_REDO);
+    pad.command(IDM_SAVE);
+    l.is(&want, "typed over");
+    assert!(!pad.can_undo());
+    assert_eq!(status(&pad), "What was replaced or deleted before the save is too much to keep: undo stops there");
+    close(pad);
+}
+
+/// Replace All goes through all of the file, wherever a match is, as one undo step.
+#[test]
+fn replace_all_replaces_throughout() {
+    let l = Large::new("replall");
+    let whole = String::from_utf8(bytes(1..=LINES)).unwrap();
+    let i = install("replall_i", &["regex", "lines"]);
+    let pad = l.open_in(&i);
+    for wrap in [false, true] {
+        if wrap { pad.command(IDM_WRAP); }
+        go_to(&pad, 20_000);
+        for (regex, case, find, with, want) in [
+            (false, false, "NOTHING TO", "x", whole.replace("nothing to", "x")),
+            (false, true, "é", "中😀é", whole.replace('é', "中😀é")),
+            (false, false, "......", "", whole.replace("......", "")),
+            (false, true, "0", "00", whole.replace('0', "00")),
+            (true, true, r"(\d{7}) (.*)\r\n(\d+)", "$3 $1", {
+                // Two lines at a time, so half of them cross what would be a part's edge.
+                let mut v = String::new();
+                for n in (1..LINES).step_by(2) { v += &format!("{:07} {n:07}{}", n + 1, &line(n + 1)[7..]); }
+                v
+            }),
+            (true, false, "^", "> ", (1..=LINES).map(|n| format!("> {}", line(n))).collect::<String>() + "> "),
+        ] {
+            let what = format!("{find}, wrap {wrap}");
+            let dlg = pad.find_dialog("Replace").unwrap_or_else(|| { pad.command_async(IDM_REPLACE); pad.dialog("Replace") });
+            for (id, on) in [(0x7E00, regex), (0x411, case)] {
+                send(dlg_item(dlg, id), BM_SETCHECK, on as usize, 0);
+                pad.press(dlg, id);
+            }
+            press_replace_all(&pad, find, with);
+            wait_for(&what, || { assert!(!pad.has_message_box(), "{what}: {}", pad.message_box().1); pad.modified().then_some(()) });
+            assert_eq!((pad.caret(), top_row(&pad), status(&pad).as_str()), (0, 0, ""), "{what}: at the start");
+            pad.command(IDM_SAVE);
+            l.is(want.as_bytes(), &what);
+            pad.command(IDM_UNDO);
+            assert!(!pad.can_undo(), "{what}: one step");
+            pad.command(IDM_SAVE);
+            l.is(whole.as_bytes(), &what);
+            pad.command(IDM_REDO);
+            pad.command(IDM_SAVE);
+            l.is(want.as_bytes(), &what);
+            pad.command(IDM_UNDO);
+            pad.command(IDM_SAVE);
+            l.untouched();
+            assert!(l.temps().is_empty());
+        }
+        // With edits of its own before it, and one after.
+        go_to(&pad, 30_000);
+        pad.type_text("nothing at all");
+        let dlg = pad.dialog("Replace");
+        send(dlg_item(dlg, 0x7E00), BM_SETCHECK, 0, 0);
+        pad.press(dlg, 0x7E00);
+        press_replace_all(&pad, "nothing", "$1");
+        wait_for("replaced", || pad.text().contains("$1").then_some(()));
+        go_to(&pad, 2);
+        pad.type_text("nothing");
+        pad.command(IDM_SAVE);
+        let mut want: Vec<String> = whole.split_inclusive('\n').map(str::to_string).collect();
+        want[29_999].insert_str(0, "nothing at all");
+        for s in &mut want { *s = s.replace("nothing", "$1"); }
+        want[1].insert_str(0, "nothing");
+        l.is(want.concat().as_bytes(), "with other edits");
+        assert_eq!(undo_all(&pad), 3 + 2, "two words more");
+        pad.command(IDM_SAVE);
+        l.untouched();
+    }
+    // Nothing is found, or the pattern is wrong.
+    for (find, says) in [("NEVER", "Cannot find \"NEVER\""), ("(", "")] {
+        send(dlg_item(pad.dialog("Replace"), 0x7E00), BM_SETCHECK, says.is_empty() as usize, 0);
+        pad.press(pad.dialog("Replace"), 0x7E00);
+        press_replace_all(&pad, find, "x");
+        let msg = answer(&pad, IDCANCEL);
+        assert!(msg == says || says.is_empty() && !msg.contains("Cannot find"), "{msg}");
+        assert!(!pad.modified() && !pad.can_undo() && free(&l.file));
+    }
+    close_dialog(&pad);
+    close(pad);
+    l.untouched();
+}
+
+fn top_row(pad: &Pad) -> usize { send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0) }
+
+
+/// Replace All shows how far it is, and Esc, an edit or anything else that
+/// ends it leaves the file as it was: never half of it replaced.
+#[test]
+fn replace_all_stops_with_nothing_done() {
+    let l = Large::new("replstop");
+    // Enough for it to take a while, and other messages to get in between.
+    let whole = bytes(1..=LINES).repeat(if cfg!(debug_assertions) { 2 } else { 10 });
+    std::fs::write(&l.file, &whole).unwrap();
+    config_set(&l.key, "find_mode", "true");
+    let i = install("replstop_i", &["regex"]);
+    let pad = l.open_in(&i);
+    let replacing = || {
+        let dlg = press_replace_all(&pad, r"\w+ nothing", "all");
+        wait_for("replacing", || (status(&pad).starts_with("Replacing, ") && status(&pad).ends_with("% (Esc stops)")).then_some(()));
+        assert!(!free(&l.file), "locked meanwhile");
+        dlg
+    };
+    let stopped = |what: &str| {
+        assert_eq!(status(&pad), "Replace All was stopped: nothing was replaced", "{what}");
+        assert!(!pad.modified() && !pad.can_undo() && free(&l.file), "{what}");
+        l.is(&whole, what);
+    };
+    replacing();
+    // It can be looked through meanwhile.
+    scroll_bar(&pad, 7);
+    assert!(pad.text().ends_with(&line(LINES)) && status(&pad).starts_with("Replacing"));
+    key(&pad, 0x1B);
+    stopped("Esc in the text");
+    replacing();
+    close_dialog(&pad);
+    stopped("Esc in the dialog");
+    replacing();
+    close_dialog(&pad);
+    // An edit wins, and is all there is.
+    replacing();
+    pad.type_text("x");
+    assert!(pad.modified());
+    assert_eq!(undo_all(&pad), 1);
+    assert!(free(&l.file) && !pad.modified());
+    // Saving, another document, closing.
+    replacing();
+    pad.command(IDM_SAVE);
+    assert_eq!(status(&pad), "", "Save");
+    assert!(!pad.modified() && !pad.can_undo() && free(&l.file));
+    l.is(&whole, "Save");
+    replacing();
+    pad.command(IDM_NEW);
+    assert!(pad.text().is_empty() && !status(&pad).starts_with("Replacing"));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(free(&l.file));
+    pad.command(IDM_LASTDOC);
+    assert!(!pad.modified() && !pad.can_undo());
+    replacing();
+    close(pad);
+    l.is(&whole, "closed");
+}
+
+/// Dragging with the mouse past the window's edge selects on and on.
+#[test]
+fn a_mouse_drag_selects_through_the_file() {
+    let l = Large::new("drag");
+    let whole = bytes(1..=LINES);
+    let pad = l.open();
+    for wrap in [false, true] {
+        if wrap { pad.command(IDM_WRAP); }
+        go_to(&pad, 16_300);
+        let from = top(&pad);
+        let height = client_size(pad.edit()).1 as isize;
+        send(pad.edit(), WM_LBUTTONDOWN, 1, 2 << 16);
+        for i in 0..3000 {
+            send(pad.edit(), WM_MOUSEMOVE, 1, (height + 60) << 16 | i & 1);
+            if top(&pad) > 16_600 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        send(pad.edit(), WM_MOUSEMOVE, 1, 30 << 16);
+        let i = pad.caret();
+        send(pad.edit(), WM_LBUTTONUP, 0, 30 << 16);
+        let n = number_at(&pad, i);
+        assert!(n > 16_600, "{n}");
+        pad.type_text("x");
+        let mut want = whole.clone();
+        splice(&mut want, at(from), at(n) - at(from), "x");
+        pad.command(IDM_SAVE);
+        l.is(&want, "dragged");
+        pad.command(IDM_UNDO);
+        pad.command(IDM_SAVE);
+        l.is(&whole, "undone");
+    }
+    close(pad);
 }
 
 // ---------------------------------------------------------------- the lock
@@ -1506,14 +2051,15 @@ fn word_wrap_loads_a_long_text_in_parts() {
 }
 
 /// A line longer than what is loaded: where that starts isn't where the line
-/// does, and where it ends isn't where the line does.
+/// does, and where it ends isn't where the line does. It is changed as one, or,
+/// if it is too long to read (4 MB here), not at all.
 #[test]
-fn a_line_that_isnt_loaded_whole_isnt_changed_as_one() {
+fn a_line_longer_than_what_is_loaded() {
     let l = Large::new("long_line");
     config_set(&l.key, "word_wrap", "true");
     let i = install("long_line_i", &["vim"]);
     // In memory, and on disk.
-    for (words, vim) in [(45_000, false), (160_000, false), (160_000, true)] {
+    for (words, vim) in [(45_000, false), (160_000, false), (700_000, false)] {
         // No line break. Of 7 characters, so that a part, which starts 32,768
         // before a row does, starts with a space: Shift+Tab would take that out.
         let text = "ab     ".repeat(words);
@@ -1525,36 +2071,53 @@ fn a_line_that_isnt_loaded_whole_isnt_changed_as_one() {
             if pad.text().starts_with(' ') { break; }
             for _ in 0..5 { key(&pad, VK_NEXT); }
         }
+        assert!(pad.text().starts_with(' ') && !text.ends_with(&pad.text()), "in the middle");
+        // Tab needs what is before it in the line, so for that to be too much: its end.
+        if words == 700_000 && !vim { ctrl_key(&pad, VK_END, false); }
         let part = pad.text();
-        assert!(part.starts_with(' ') && !text.ends_with(&part), "in the middle: {:?}", &part[..20]);
         let caret = pad.caret();
-        let refused = |what: &str| {
-            assert_eq!(status(&pad), PART, "{what}");
+        let unchanged = |what: &str| {
             assert!(pad.text() == part && !pad.modified() && !pad.can_undo(), "{what}");
             assert!(free(&l.file), "{what}");
             pad.set_sel(caret, caret as isize);
-            key(&pad, 0x10); // Shift alone: takes the message away
         };
         if vim {
-            for keys in [">>", "<<", "O", "o", "dd"] {
+            for (keys, want) in [(">>", format!("    {text}")), ("<<", text.clone()), ("o", format!("{text}\r\n")), ("dd", String::new()), ("O", format!("\r\n{text}"))] {
                 pad.type_text(keys);
-                refused(keys);
                 pad.type_text("\u{1b}");
+                // `O` needs only the line's start, which isn't far.
+                if words == 700_000 && keys != "O" {
+                    assert_eq!(status(&pad), "This takes more than 4 MB of the text at once. Nothing was done.", "{keys}");
+                    unchanged(keys);
+                    key(&pad, 0x10); // Shift alone: takes the message away
+                    continue;
+                }
+                assert_eq!(pad.modified(), want != text, "{keys}");
+                pad.command(IDM_SAVE);
+                l.is(want.as_bytes(), keys);
+                assert_eq!(undo_all(&pad), (want != text) as usize, "{keys}");
+                pad.command(IDM_SAVE);
+                l.is(text.as_bytes(), keys);
             }
         } else {
-            let word = caret + part[caret..].find("ab").unwrap();
+            let word = if words == 700_000 { part.rfind("ab").unwrap() } else { caret + part[caret..].find("ab").unwrap() };
+            // The line's start is where it changes, though that isn't loaded.
             pad.set_sel(word, word as isize + 2);
-            pad.type_text("\t");
-            refused("Tab");
-            pad.set_sel(word, word as isize + 2);
-            pad.command(IDM_OUTDENT);
-            refused("Shift+Tab");
-            // Where the line does start, it is as ever.
-            ctrl_key(&pad, 0x24, false);
-            pad.set_sel(0, 2);
-            pad.type_text("\t");
-            assert!(pad.text().starts_with("    ab ") && pad.modified());
-            pad.command(IDM_UNDO);
+            if words == 700_000 {
+                pad.type_text("\t");
+                assert_eq!(status(&pad), "This is too much text to do that with at once. Nothing was changed.");
+                unchanged("Tab");
+            } else {
+                pad.type_text("\t");
+                assert!(pad.modified());
+                pad.command(IDM_SAVE);
+                l.is(format!("    {text}").as_bytes(), "Tab");
+                pad.command(IDM_OUTDENT);
+                pad.command(IDM_SAVE);
+                l.is(text.as_bytes(), "Shift+Tab");
+                pad.command(IDM_OUTDENT);
+                assert!(!pad.modified(), "nothing to take out");
+            }
         }
         close(pad);
         l.is(text.as_bytes(), "as it was");
