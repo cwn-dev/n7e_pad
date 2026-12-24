@@ -364,7 +364,9 @@ pub fn process_windows(pid: u32) -> Vec<(HWND, String, bool)> {
 
 pub fn send(h: HWND, m: u32, w: usize, l: isize) -> usize {
     let mut r = 0usize;
-    let ok = unsafe { SendMessageTimeoutW(h, m, w, l, SMTO_ABORTIFHUNG, TIMEOUT.as_millis() as u32, &mut r) };
+    // Not SMTO_ABORTIFHUNG: after 5 s of work on a busy machine it came back as
+    // if answered, with the window still at it.
+    let ok = unsafe { SendMessageTimeoutW(h, m, w, l, 0 /* SMTO_NORMAL */, TIMEOUT.as_millis() as u32, &mut r) };
     assert!(ok != 0, "window {h:#x} did not answer message {m:#x}: hung or gone");
     r
 }
