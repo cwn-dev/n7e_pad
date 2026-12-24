@@ -583,12 +583,12 @@ unsafe fn edit_message(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 Some(None) => { large::settle(); return 0; }
                 Some(Some(c)) => {
                     let mut typed = || recorded(h, EM_REPLACESEL, 0, c.as_ptr() as LPARAM, undo::Kind::Typing);
-                    return large::over(m, w, &mut typed).unwrap_or_else(typed);
+                    return large::over(m, w, l, &mut typed).unwrap_or_else(typed);
                 }
                 None => {}
             }
         }
-        if !a.undo_busy { if let Some(r) = large::over(m, w, || edit_message(h, m, w, l)) { return r; } }
+        if !a.undo_busy { if let Some(r) = large::over(m, w, l, || edit_message(h, m, w, l)) { return r; } }
         if a.edit_depth == 0 { if let Some(r) = large::message(h, m, w, l) { return r; } }
     }
     match m {

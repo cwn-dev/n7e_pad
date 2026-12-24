@@ -407,6 +407,7 @@ pub const VK_MENU: usize = 0x12;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
 pub const WM_IME_COMPOSITION: u32 = 0x010F;
+pub const GCS_RESULTSTR: isize = 0x0800;
 pub const WM_IME_CHAR: u32 = 0x0286;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_DROPFILES: u32 = 0x0233;

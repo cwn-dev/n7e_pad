@@ -14,6 +14,9 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_CLEAR: u32 = 0x0303;
+const WM_IME_COMPOSITION: u32 = 0x010F;
+const GCS_COMPSTR: isize = 0x0008;
+const GCS_RESULTSTR: isize = 0x0800;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const EM_LINEINDEX: u32 = 0x00BB;
 const EM_REPLACESEL: u32 = 0x00C2;
@@ -1027,6 +1030,16 @@ fn select_all_is_all_of_the_file() {
             scroll_bar(&pad, 0);
             scroll_bar(&pad, 1);
         }
+        // An IME's text takes the selection's place once there is some (here none),
+        // not while it is being put together: Esc may end that.
+        pad.command(IDM_SELECTALL);
+        for flags in [GCS_COMPSTR, 0] {
+            send(pad.edit(), WM_IME_COMPOSITION, 0, flags);
+            assert!(all_selected(&pad) && !pad.modified() && free(&l.file), "{flags}");
+        }
+        send(pad.edit(), WM_IME_COMPOSITION, 0, GCS_RESULTSTR);
+        assert!(pad.text().is_empty());
+        assert_eq!(undo_all(&pad), 1);
         // What is typed next joins the step, as after a selection in a small file.
         pad.command(IDM_SELECTALL);
         pad.type_text("abc");

@@ -186,7 +186,7 @@ unsafe fn does(m: u32, w: WPARAM) -> Option<Does> {
 /// A message for the control that does something with the selection, or at the
 /// caret, while that isn't loaded: Some if it has been done. What writes over
 /// a selection finds it gone.
-pub unsafe fn over(m: u32, w: WPARAM, handle: impl FnOnce() -> LRESULT) -> Option<LRESULT> {
+pub unsafe fn over(m: u32, w: WPARAM, l: LPARAM, handle: impl FnOnce() -> LRESULT) -> Option<LRESULT> {
     if !is_wide() { return None; }
     let does = does(m, w)?;
     let Some((anchor, caret)) = wide_sel() else {
@@ -194,6 +194,12 @@ pub unsafe fn over(m: u32, w: WPARAM, handle: impl FnOnce() -> LRESULT) -> Optio
         refuse(UNREADABLE);
         return Some(0);
     };
+    if m == WM_IME_COMPOSITION && l & GCS_RESULTSTR == 0 {
+        // Nothing to write yet, and Esc may end it. The control may show it in
+        // place of what it has of the selection: have Windows show it.
+        settle();
+        return Some(DefWindowProcW(app().edit, m, w, l));
+    }
     let (at, end) = (anchor.min(caret), anchor.max(caret));
     let kind = if matches!(does, Does::Write) && m != EM_REPLACESEL { Kind::Typing } else { Kind::Other };
     match does {
@@ -203,6 +209,8 @@ pub unsafe fn over(m: u32, w: WPARAM, handle: impl FnOnce() -> LRESULT) -> Optio
         Does::Indent => indent_lines(true),
         // The control would leave it alone too.
         Does::Paste if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 => {}
+        // Or the selection would go and nothing come in its place.
+        Does::Paste if clipboard_busy() => refuse("Nothing was pasted: another program is using the clipboard"),
         Does::Paste | Does::Write => {
             // One step, and in typing's the next characters join.
             let grouped = app().undo.in_group();
@@ -331,6 +339,9 @@ fn copy(at: u64, end: u64) -> bool {
     if !done { refuse("The selection couldn't be copied: there isn't enough memory, the file can't be read, or another program is using the clipboard"); }
     done
 }
+
+/// Another program has the clipboard open.
+unsafe fn clipboard_busy() -> bool { OpenClipboard(app().hwnd) == 0 || { CloseClipboard(); false } }
 
 unsafe fn set_clipboard(t: &[u16]) -> bool {
     let h = GlobalAlloc(GMEM_MOVEABLE, (t.len() + 1) * 2);
