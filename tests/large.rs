@@ -1165,8 +1165,14 @@ fn save_as(pad: &Pad, to: &Path, encoding: Option<&str>) {
     if let Some(e) = encoding { choose_encoding(dlg, e); }
     // The box has the file's own name. Text that is only set doesn't count
     // over that, as typing does: so type the last character.
+    // Explorer's "Hide extensions for known file types", which is on by default,
+    // takes the extension off there.
     let own = pad.title().trim_start_matches('*').split(" - ").next().unwrap().to_string();
-    let name = wait_for("its own name", || descendants(dlg).into_iter().find(|&h| style(h) & 0x1000_0000 != 0 && try_get_text(h).as_deref() == Some(&own)));
+    let stem = Path::new(&own).file_stem().unwrap().to_str().unwrap();
+    let boxes = || descendants(dlg).into_iter().filter(|&h| style(h) & 0x1000_0000 != 0);
+    let name = wait_for_or(
+        || format!("{own:?} or {stem:?} in Save As, which shows {:?}", boxes().map(|h| (class_of(h), try_get_text(h))).collect::<Vec<_>>()),
+        || boxes().find(|&h| try_get_text(h).is_some_and(|t| t == own || t == stem)));
     let edit = descendants(name).pop().unwrap_or(name);
     let (start, last) = to.to_str().unwrap().split_at(to.to_str().unwrap().len() - 1);
     set_text(edit, start);
