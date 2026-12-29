@@ -187,6 +187,12 @@ unsafe fn does(m: u32, w: WPARAM) -> Option<Does> {
 /// caret, while that isn't loaded: Some if it has been done. What writes over
 /// a selection finds it gone.
 pub unsafe fn over(m: u32, w: WPARAM, l: LPARAM, handle: impl FnOnce() -> LRESULT) -> Option<LRESULT> {
+    if let Some(t) = long_paste(m, w) {
+        let (anchor, caret) = cur()?.selection(app().edit);
+        change(anchor.min(caret), anchor.max(caret), &t, Kind::Other);
+        settle();
+        return Some(0);
+    }
     if !is_wide() { return None; }
     let does = does(m, w)?;
     let Some((anchor, caret)) = wide_sel() else {
@@ -338,6 +344,26 @@ fn copy(at: u64, end: u64) -> bool {
     let done = Text::read(l, at, end).is_some_and(|p| unsafe { set_clipboard(&p.text) });
     if !done { refuse("The selection couldn't be copied: there isn't enough memory, the file can't be read, or another program is using the clipboard"); }
     done
+}
+
+/// What a message for the control would paste, if that is long: the control
+/// would lay out all of it, for a section of it to be kept. None also if it
+/// can't be had, or starts or ends with half a character: the control sees to those.
+unsafe fn long_paste(m: u32, w: WPARAM) -> Option<Vec<u16>> {
+    if cur().is_none() || does(m, w) != Some(Does::Paste) || OpenClipboard(app().hwnd) == 0 { return None; }
+    let h = GetClipboardData(CF_UNICODETEXT);
+    let n = if h.is_null() { 0 } else { GlobalSize(h) / 2 };
+    let p = if n > WRAPPED { GlobalLock(h) as *const u16 } else { null() };
+    let mut v = None;
+    if !p.is_null() {
+        let t = core::slice::from_raw_parts(p, n);
+        let t = &t[..t.iter().position(|&c| c == 0).unwrap_or(n)];
+        let half = |c: Option<&u16>, of: u16| c.is_some_and(|c| c & 0xFC00 == of);
+        if t.len() > WRAPPED && !half(t.first(), 0xDC00) && !half(t.last(), 0xD800) { v = logic::with_eol(t, eol_str()); }
+        GlobalUnlock(h);
+    }
+    CloseClipboard();
+    v
 }
 
 /// Another program has the clipboard open.

@@ -183,6 +183,7 @@ extern "system" {
     pub fn GlobalAlloc(flags: u32, n: usize) -> *mut c_void;
     pub fn GlobalFree(h: *mut c_void) -> *mut c_void;
     pub fn GlobalLock(h: *mut c_void) -> *mut c_void;
+    pub fn GlobalSize(h: *mut c_void) -> usize;
     pub fn GlobalUnlock(h: *mut c_void) -> BOOL;
     pub fn LocalLock(h: HANDLE) -> *mut u16;
     pub fn LocalUnlock(h: HANDLE) -> BOOL;
@@ -262,6 +263,7 @@ extern "system" {
     pub fn IsClipboardFormatAvailable(f: u32) -> BOOL;
     pub fn OpenClipboard(h: HWND) -> BOOL;
     pub fn EmptyClipboard() -> BOOL;
+    pub fn GetClipboardData(f: u32) -> *mut c_void;
     pub fn SetClipboardData(f: u32, h: *mut c_void) -> *mut c_void;
     pub fn CloseClipboard() -> BOOL;
     pub fn GetDlgItem(h: HWND, id: i32) -> HWND;

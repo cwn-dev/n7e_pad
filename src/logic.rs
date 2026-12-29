@@ -390,6 +390,24 @@ pub fn nul_to_space(t: &mut [u16]) {
     for c in t.iter_mut() { if *c == 0 { *c = SPACE; } }
 }
 
+/// `t` with each of its line breaks (CR LF, LF or CR) as `eol`, as the edit
+/// control pastes it. None if there isn't the memory.
+pub fn with_eol(t: &[u16], eol: &[u16]) -> Option<Vec<u16>> {
+    const CR: u16 = 13;
+    const LF: u16 = 10;
+    let breaks = t.iter().filter(|&&c| c == CR || c == LF).count();
+    let mut v = Vec::new();
+    v.try_reserve_exact(t.len() + breaks).ok()?;
+    let mut i = 0;
+    while i < t.len() {
+        match t[i] {
+            CR | LF => { v.extend_from_slice(eol); i += if t[i..].starts_with(&[CR, LF]) { 2 } else { 1 }; }
+            c => { v.push(c); i += 1; }
+        }
+    }
+    Some(v)
+}
+
 /// The plugin list in Help > About, from (file, name if loaded) pairs.
 pub fn plugin_list<'a>(files: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> String {
     let lines: Vec<String> = files.into_iter().map(|(file, name)| match name {
