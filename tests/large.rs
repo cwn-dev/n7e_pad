@@ -18,6 +18,7 @@ const WM_IME_COMPOSITION: u32 = 0x010F;
 const GCS_COMPSTR: isize = 0x0008;
 const GCS_RESULTSTR: isize = 0x0800;
 const WM_MOUSEWHEEL: u32 = 0x020A;
+const EM_GETLINECOUNT: u32 = 0x00BA;
 const EM_LINEINDEX: u32 = 0x00BB;
 const EM_REPLACESEL: u32 = 0x00C2;
 const VK_PRIOR: usize = 0x21;
@@ -125,6 +126,47 @@ fn key(pad: &Pad, vk: usize) { send(pad.edit(), WM_KEYDOWN, vk, 1); }
 
 fn scroll_bar(pad: &Pad, code: usize) {
     send(pad.hwnd, WM_VSCROLL, code, child_of_class(pad.hwnd, "ScrollBar").expect("the file's scroll bar"));
+}
+
+#[repr(C)]
+struct ScrollInfo { size: u32, mask: u32, min: i32, max: i32, page: u32, pos: i32, track: i32 }
+#[link(name = "user32")]
+extern "system" { fn SetScrollInfo(h: isize, bar: i32, si: *const ScrollInfo, redraw: i32) -> i32; }
+
+/// Dragging the scroll bar's thumb takes it to byte `to` of the file.
+fn drag_bar(pad: &Pad, to: usize) {
+    let bar = child_of_class(pad.hwnd, "ScrollBar").expect("the file's scroll bar");
+    unsafe { SetScrollInfo(bar as isize, 2, &ScrollInfo { size: 28, mask: 4, min: 0, max: 0, page: 0, pos: to as i32, track: 0 }, 0) };
+    scroll_bar(pad, 5);
+}
+
+/// Little is loaded at each step of a drag, to be quick, but never less than
+/// fills the window; and as much as ever once it ends.
+#[test]
+fn dragging_the_scroll_bar_goes_through_the_file() {
+    for wrap in ["false", "true"] {
+        let l = Large::new("dragbar");
+        config_set(&l.key, "word_wrap", wrap);
+        let pad = l.open();
+        let size = || pad.text().len();
+        for n in [2, 20_000, 20_010, 20_100, 47_000, 100, 33_333] {
+            drag_bar(&pad, at(n));
+            assert_eq!(top(&pad), n, "wrap {wrap}");
+            let below = send(pad.edit(), EM_GETLINECOUNT, 0, 0) - top_row(&pad);
+            assert!(below > 60, "wrap {wrap}, line {n}: only {below} rows from the top of the view on");
+        }
+        let small = size();
+        assert!(small < 40_000, "wrap {wrap}: {small}");
+        for code in [4, 8] { scroll_bar(&pad, code); }
+        assert!(top(&pad) == 33_333 && size() > 50_000, "wrap {wrap}: line {}, {}", top(&pad), size());
+        drag_bar(&pad, at(LINES + 1));
+        assert!(pad.text().ends_with(&line(LINES)), "wrap {wrap}: the end");
+        for code in [4, 8] { scroll_bar(&pad, code); }
+        assert!(pad.text().ends_with(&line(LINES)) && size() > 30_000, "wrap {wrap}: the end, let go");
+        assert!(!pad.modified());
+        close(pad);
+        l.untouched();
+    }
 }
 
 /// Go To line `n`; the line the box suggested, the caret's.

@@ -106,7 +106,7 @@ So in a file indented with tabs, indenting a line puts the 4 spaces in front of 
 
 ### Large files
 
-A file over 32 MB (`large_file_mb` in the [settings](#settings)) opens about as fast as an empty window, whatever its size, and n7e pad stays at about 20 MB of memory, plus what you type: it loads only the part of the file around what is in view, about 1 MB (64 KB with Word Wrap on), and the next part as you get near its end.
+A file over 32 MB (`large_file_mb` in the [settings](#settings)) opens about as fast as an empty window, whatever its size, and n7e pad stays at about 20 MB of memory, plus what you type: it loads only the part of the file around what is in view, about 256 KB (64 KB with Word Wrap on), and the next part as you get near its end.
 
 - Scrolling, the scroll bar, Page Up and Page Down, Ctrl+Home and Ctrl+End, Go To, Vim keys' `G`, `gg`, `500G` and `:500`, Find Next and Find Previous (also in Regex mode), Ln/Col and the line numbers of `lines.dll` work across the whole file, with your unsaved changes in it.
 - You can edit it as any other file. Undo and Redo go to where the change was, wherever you are by then.

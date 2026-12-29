@@ -33,7 +33,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const SECTION: usize = 1 << 20;
+/// Setting this much takes about 20 ms.
+const SECTION: usize = 256 * 1024;
 /// With Word Wrap the control takes well over a second per MB. For both, twice as many in UTF-16.
 const WRAPPED: usize = 64 * 1024;
 /// With Word Wrap, a text longer than this (in code units) is shown a section
@@ -159,11 +160,14 @@ fn cur() -> Option<&'static mut Large> { app().large.as_mut() }
 pub fn is_too_long(n: usize) -> bool { app().s.wrap && n > WRAP_LIMIT }
 
 fn section_size(enc: Encoding) -> usize {
-    if !app().s.wrap { return SECTION * width(enc); }
+    // Each step of a scroll bar being dragged loads one, and only some lines of it (`load`).
+    let dragging = cur().is_some_and(|l| l.dragging);
+    if !app().s.wrap { return (if dragging { WRAPPED } else { SECTION }) * width(enc); }
     // Some screens' worth, in a very large window with a small font.
     let ((cw, ch, _), mut r) = (cell_size(), RECT::default());
     unsafe { GetClientRect(app().edit, &mut r) };
-    WRAPPED.max((r.right / cw * (r.bottom / ch)) as usize * 4) * width(enc)
+    let screens = (r.right / cw * (r.bottom / ch)) as usize * 4;
+    screens.max(if dragging { LINE } else { WRAPPED }) * width(enc)
 }
 
 /// Open `f`, the file at `path` (NUL-terminated), stamped `stamp`, with its
@@ -306,6 +310,12 @@ fn load(at: u64) -> bool {
             let kept = |at: u64, n: usize| Some(l.bytes[(at - l.from) as usize..][..n].to_vec());
             got = sections::section(&kept, had, at.clamp(had.body, had.len), size, LINE);
         }
+    }
+    if l.dragging {
+        // The control takes some 14 us for each of the first thousand lines. No
+        // less than this, or `follow` loads again.
+        let rows = rows(view().1) as usize;
+        got = got.map(|g| sections::trim(g, at.clamp(s.body, s.len), 2 * rows, 3 * rows + 1, s.enc));
     }
     match got {
         None => false,
@@ -740,6 +750,7 @@ pub fn bar() {
 pub fn on_scroll(code: usize) {
     let a = app();
     let Some(l) = &mut a.large else { return };
+    let dragged = l.dragging;
     match code {
         SB_THUMBTRACK | SB_THUMBPOSITION => {
             let mut si = SCROLLINFO { cbSize: core::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_RANGE | SIF_PAGE | SIF_TRACKPOS, ..Default::default() };
@@ -747,6 +758,8 @@ pub fn on_scroll(code: usize) {
             l.dragging = code == SB_THUMBTRACK;
             let end = si.nTrackPos > si.nMax - si.nPage as i32;
             look_at(if end { l.doc.s.len } else { (si.nTrackPos.max(0) as u64) << scale(l.doc.s.len) });
+            // Or it waits until the mouse rests.
+            unsafe { UpdateWindow(a.edit) };
         }
         SB_TOP => look_at(l.doc.s.body),
         SB_BOTTOM => look_at(l.doc.s.len),
@@ -754,20 +767,24 @@ pub fn on_scroll(code: usize) {
         // A line or a page: the control's own, which `message` sees.
         _ => { unsafe { send(a.edit, EM_SCROLL, code, 0) }; }
     }
+    // As much as usual again (`section_size`).
+    if dragged && cur().is_some_and(|l| !l.dragging) { reload(); }
 }
 
 /// Scroll byte `at`'s row to the top of the view, or the file's end to its bottom.
 fn look_at(at: u64) {
     let Some(l) = cur() else { return };
-    if !l.has(at) || at == l.to() && at < l.doc.s.len {
+    let row = |l: &Large| unsafe { edit_query(EM_LINEFROMCHAR, l.unit(at), 0) };
+    // Less than a screen before the section's end the control can't scroll to it.
+    let short = |l: &Large| l.to() < l.doc.s.len && row(l) + rows(view().1) >= unsafe { edit_query(EM_GETLINECOUNT, 0, 0) };
+    if !l.has(at) || short(l) {
         let Some((anchor, caret, _)) = place(app().cur) else { return };
         if load(at) { put(at, (anchor, caret)); }
     }
     let Some(l) = cur() else { return };
     unsafe {
         if at == l.doc.s.len { edit_query(WM_VSCROLL, SB_BOTTOM, 0); } else {
-            let row = edit_query(EM_LINEFROMCHAR, l.unit(at), 0);
-            edit_query(EM_LINESCROLL, 0, row - edit_query(EM_GETFIRSTVISIBLELINE, 0, 0));
+            edit_query(EM_LINESCROLL, 0, row(l) - edit_query(EM_GETFIRSTVISIBLELINE, 0, 0));
         }
     }
     follow();

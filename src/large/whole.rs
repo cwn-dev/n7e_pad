@@ -111,8 +111,8 @@ pub fn far_caret() -> Option<(isize, isize)> {
     let Some(line) = l.doc.line_of(&i, caret) else { return Some((-1, -1)) };
     let from = l.doc.line_start(&i, line).unwrap_or(0);
     drop(i);
-    // shortcut: no column in a line longer than a section; read all of it if that is ever missed.
-    let text = if caret - from <= SECTION as u64 { l.doc.read()(from, (caret - from) as usize) } else { None };
+    // shortcut: no column in a line longer than 1 MB; read all of it if that is ever missed.
+    let text = if caret - from <= 1 << 20 { l.doc.read()(from, (caret - from) as usize) } else { None };
     let col = text.map_or(-1, |b| sections::units(&b, l.doc.s.enc) as isize + 1);
     l.far = Some((caret, line as isize, col));
     Some((line as isize, col))
@@ -247,7 +247,7 @@ impl Text {
 }
 
 /// The most text to take into memory for a command, in bytes: what a file that is loaded whole can have.
-pub fn most() -> u64 { (limit() as u64).max(4 * SECTION as u64) }
+pub fn most() -> u64 { (limit() as u64).max(4 << 20) }
 
 /// More than that, unless it is there already.
 fn too_long(l: &Large, bytes: u64) -> bool { !l.is_held() && bytes > most() }

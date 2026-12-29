@@ -176,6 +176,18 @@ pub fn section(read: Read, s: Shape, at: u64, size: usize, line: usize) -> Optio
     Some((base + from as u64, b[from..to].to_vec()))
 }
 
+/// Of a section, only the line that byte `at` is in, `before` lines above it
+/// and `after` below.
+pub fn trim((from, mut b): (u64, Vec<u8>), at: u64, before: usize, after: usize, enc: Encoding) -> (u64, Vec<u8>) {
+    let (w, at) = (width(enc), (at.saturating_sub(from) as usize).min(b.len()));
+    let start = |i: &usize| starts_line(&b, *i, enc);
+    let lo = (w..=at / w * w).rev().step_by(w).filter(start).nth(before).unwrap_or(0);
+    let hi = (at / w * w + w..b.len()).step_by(w).filter(start).nth(after).unwrap_or(b.len());
+    b.truncate(hi);
+    b.drain(..lo);
+    (from + lo as u64, b)
+}
+
 /// `lo..hi` with up to `more` bytes either side, and where that starts.
 fn around(read: Read, s: Shape, lo: u64, hi: u64, more: usize) -> Option<(u64, Vec<u8>)> {
     // Even for UTF-16, as `body` is: 0 or its byte order mark's 2.

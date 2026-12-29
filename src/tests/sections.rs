@@ -69,6 +69,27 @@ fn a_section_starts_and_ends_at_lines() {
     }
 }
 
+/// What a scroll bar being dragged loads: some lines around the place, from line start to line start.
+#[test]
+fn a_section_is_trimmed_to_whole_lines() {
+    for (enc, eol) in ENCODINGS.into_iter().flat_map(|e| [(e, "\r\n"), (e, "\n"), (e, "\r")]) {
+        let (b, s) = file(&(0..100).map(|i| format!("{i:02}{eol}")).collect::<String>(), enc);
+        let (all, size) = ((s.body, b[s.body as usize..].to_vec()), (b.len() - s.body as usize) / 100);
+        let lines = |a: usize, b: usize| (s.body + (a * size) as u64, all.1[a * size..b * size].to_vec());
+        for k in 0..size {
+            // Anywhere in line 50, but between its CR and LF as much as in it.
+            let k = (k / width(enc) * width(enc)) as u64;
+            assert_eq!(trim(all.clone(), s.body + 50 * size as u64 + k, 3, 4, enc), lines(47, 55), "{enc:?} {eol:?} {k}");
+        }
+        assert_eq!(trim(all.clone(), s.body, 3, 4, enc), lines(0, 5), "{enc:?} {eol:?}");
+        assert_eq!(trim(all.clone(), s.body + 98 * size as u64, 3, 4, enc), lines(95, 100), "{enc:?} {eol:?}");
+        assert_eq!(trim(all.clone(), s.body + 50 * size as u64, 100, 100, enc), all, "{enc:?} {eol:?}");
+        // One long line has no less to be cut to.
+        let one = (s.body, all.1[..2 * width(enc)].to_vec());
+        assert_eq!(trim(one.clone(), s.body + width(enc) as u64, 0, 0, enc), one);
+    }
+}
+
 /// One line much longer than a section is cut between two characters.
 #[test]
 fn a_long_line_is_cut_between_characters() {
