@@ -53,7 +53,7 @@ extern "system" {
     fn CloseDesktop(d: isize) -> i32;
 }
 
-fn class_of(h: HWND) -> String {
+pub fn class_of(h: HWND) -> String {
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(h, buf.as_mut_ptr(), 64) }.max(0) as usize;
     String::from_utf16_lossy(&buf[..n])
@@ -342,11 +342,14 @@ pub fn acp() -> u32 { unsafe { GetACP() } }
 fn wz(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
 
 /// Poll `f` until it returns `Some`, or panic after `TIMEOUT`.
-pub fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+pub fn wait_for<T>(what: &str, f: impl FnMut() -> Option<T>) -> T { wait_for_or(|| what.into(), f) }
+
+/// `wait_for`, with `what` asked for only on giving up, so it can say how things are then.
+pub fn wait_for_or<T>(what: impl Fn() -> String, mut f: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
     loop {
         if let Some(v) = f() { return v; }
-        if start.elapsed() > TIMEOUT { panic!("timed out waiting for {what}"); }
+        if start.elapsed() > TIMEOUT { panic!("timed out waiting for {}", what()); }
         std::thread::sleep(Duration::from_millis(15));
     }
 }
