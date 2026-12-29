@@ -1569,6 +1569,8 @@ fn a_file_with_unsaved_edits_is_locked() {
     let l = Large::new("lock");
     let pad = l.open();
     go_to(&pad, 30_000);
+    // The dialog closes first, and `free` renames the file: gone just then, it can't be read there.
+    wait_for("line 30,000", || (caret(&pad) == 30_000).then_some(()));
     assert!(free(&l.file), "only looked at");
     pad.type_text("x");
     assert!(!free(&l.file));
