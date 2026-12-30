@@ -2411,11 +2411,28 @@ fn the_session_comes_back_at_startup() {
     pad.close_discarding();
 }
 
+/// The length of status-bar part 0's text (SB_GETTEXTLENGTHW's low word). The
+/// host shows an empty plugin status as " ".
+fn report_len(pad: &Pad) -> usize { send(status_of(pad), 0x40C, 0, 0) & 0xFFFF }
+
+/// Go to document `i` of the session, whose file can't be loaded: say what the
+/// message must hold, and whether to take it off the list. The document shown stays.
+fn cant_load(pad: &Pad, i: u16, says: &[&str], off: bool) {
+    let was = (pad.edit(), pad.title(), pad.text());
+    pad.command_async(SESSIONS_FIRST + i);
+    let (h, msg) = pad.message_box();
+    for s in says { assert!(msg.contains(s), "{s:?} in {msg}"); }
+    assert!(msg.contains("take it off the list"), "{msg}");
+    assert_eq!(send(h, DM_GETDEFID, 0, 0) & 0xFFFF, IDNO as usize, "No is the default");
+    pad.press(h, if off { IDYES } else { IDNO });
+    wait_for("answered", || (!pad.has_message_box()).then_some(()));
+    assert_eq!((pad.edit(), pad.title(), pad.text()), was, "still shown, as it was");
+}
+
 /// A restored document whose file another program changed meanwhile is
-/// asked about, through the stamp the session kept. One whose file has gone,
-/// with no unsaved text, is left out; one whose file is there but can't be
-/// read stays in the session. The status bar says which, until the user
-/// starts work (a file opened from the command line meanwhile doesn't count).
+/// asked about, through the stamp the session kept. Nothing is said at startup
+/// about one not shown whose file has gone or can't be read, as it isn't looked
+/// at: going to it says so, and it stays in the list unless the user takes it off.
 #[test]
 fn the_session_notices_changed_missing_and_unreadable_files() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -2439,11 +2456,11 @@ fn the_session_notices_changed_missing_and_unreadable_files() {
 
     let pad = inst.launch(&format!("\"{}\"", cmd.display()), None);
     pad.wait_visible();
-    assert_eq!(pad.menu_items(SESSIONS_MENU), [("&1 a.txt *".to_string(), false), ("&2 d.txt".to_string(), true)]);
-    // SB_GETTEXTLENGTHW: low word is the length of part 0.
-    assert_eq!(send(status_of(&pad), 0x40C, 0, 0) & 0xFFFF,
-               " Not found, so not opened: b.txt; Couldn't be read, kept in the session: c.txt".len());
-    pad.command(SESSIONS_FIRST);
+    assert_eq!(pad.menu_items(SESSIONS_MENU), [
+        ("&1 b.txt".to_string(), false), ("&2 c.txt".to_string(), false), ("&3 a.txt *".to_string(), false), ("&4 d.txt".to_string(), true),
+    ]);
+    assert!(report_len(&pad) <= 1, "nothing to report");
+    pad.command(SESSIONS_FIRST + 2);
     pad.activate();
     let (h, msg) = pad.message_box();
     assert!(msg.contains("a.txt") && msg.contains("changed by another program") && msg.contains("lose your changes"), "{msg}");
@@ -2453,8 +2470,13 @@ fn the_session_notices_changed_missing_and_unreadable_files() {
     assert!(pad.modified());
     pad.caret_to_end();
     pad.type_text("y");
-    // The host shows an empty plugin status as " ".
-    wait_for("the report cleared", || (send(status_of(&pad), 0x40C, 0, 0) & 0xFFFF <= 1).then_some(()));
+    cant_load(&pad, 0, &["Cannot find the", "b.txt"], false);
+    cant_load(&pad, 1, &["Cannot open the", "c.txt"], false);
+    assert_eq!(pad.menu_items(SESSIONS_MENU).len(), 4, "both still listed");
+    cant_load(&pad, 0, &["Cannot find the", "b.txt"], true);
+    assert_eq!(pad.menu_items(SESSIONS_MENU), [
+        ("&1 c.txt".to_string(), false), ("&2 a.txt *".to_string(), true), ("&3 d.txt".to_string(), false),
+    ]);
     let mut pad = pad;
     post(pad.hwnd, WM_CLOSE, 0, 0);
     assert_eq!(pad.wait_exit(), 0, "closed without asking");
@@ -2462,16 +2484,269 @@ fn the_session_notices_changed_missing_and_unreadable_files() {
     // The session holds paths as n7e pad keeps them: long, though TEMP may be short.
     let dir = long_name(&d.0);
     assert!(holds(&file, &dir.join("c.txt").display().to_string()), "c.txt kept in the session");
-    assert!(!holds(&file, "\\b.txt"), "b.txt left out, however spelt");
+    assert!(!holds(&file, "\\b.txt"), "b.txt taken off, however spelt");
 
     // Readable again: it comes back.
     drop(lock);
     let pad = inst.launch("", None);
     pad.wait_visible();
+    pad.command(SESSIONS_FIRST);
+    assert_eq!((pad.title().as_str(), pad.text().as_str()), ("c.txt - n7e_pad", "c"));
     assert_eq!(pad.menu_items(SESSIONS_MENU), [
-        ("&1 a.txt *".to_string(), true), ("&2 d.txt".to_string(), false), ("&3 c.txt".to_string(), false),
+        ("&1 c.txt".to_string(), true), ("&2 a.txt *".to_string(), false), ("&3 d.txt".to_string(), false),
     ]);
-    assert!(send(status_of(&pad), 0x40C, 0, 0) & 0xFFFF <= 1, "nothing to report");
+    pad.close_discarding();
+}
+
+/// How many documents have an edit control: those loaded.
+fn loaded(pad: &Pad) -> usize { descendants(pad.hwnd).into_iter().filter(|&h| class_of(h) == "Edit").count() }
+
+/// At startup only the document shown is loaded (issue 104). The others are
+/// listed, and each is loaded as the session left it when something first
+/// shows it, its file as it is by then.
+#[test]
+fn the_session_loads_only_the_document_shown() {
+    let d = TempDir::new("sesslazy");
+    let (a, b, c) = (d.file("a.txt", b"alpha"), d.file("b.txt", b"beta"), d.file("c.txt", b"gamma"));
+    let inst = sessions_install("sesslazy", &["lines"]);
+    let mut pad = inst.launch(&format!("\"{}\"", a.display()), None);
+    pad.wait_visible();
+    pad.open_file(&b);
+    pad.set_sel(1, 3);
+    pad.open_file(&c);
+    pad.command(IDM_NEW);
+    pad.type_text("draft");
+    pad.set_sel(4, 1);
+    pad.command(SESSIONS_FIRST);
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    assert_eq!(pad.wait_exit(), 0);
+
+    let pad = inst.launch("", None);
+    pad.wait_visible();
+    assert_eq!(pad.menu_items(SESSIONS_MENU), [
+        ("&1 a.txt".to_string(), true), ("&2 b.txt".to_string(), false), ("&3 c.txt".to_string(), false), ("&4 Untitled *".to_string(), false),
+    ]);
+    assert_eq!((pad.text().as_str(), loaded(&pad)), ("alpha", 1));
+    // Not read yet, so this is no change to ask about.
+    std::fs::write(&b, b"written since").unwrap();
+    pad.activate();
+    pad.command(IDM_LASTDOC); // the next one, as none was shown before
+    assert_eq!((pad.title().as_str(), pad.text().as_str(), pad.sel()), ("b.txt - n7e_pad", "written since", (1, 3)));
+    assert!(!pad.can_undo() && !pad.modified());
+    assert_eq!(loaded(&pad), 2);
+    pad.command(IDM_LASTDOC);
+    assert_eq!(pad.text(), "alpha", "and back");
+    pad.open_file(&c);
+    assert_eq!((pad.text().as_str(), loaded(&pad)), ("gamma", 3), "the one listed, not another");
+    pad.command(SESSIONS_FIRST + 3);
+    assert_eq!((pad.title().as_str(), pad.text().as_str()), ("*Untitled - n7e_pad", "draft"));
+    assert_eq!((pad.sel(), pad.caret()), ((1, 4), 1), "the caret at its start");
+    assert!(!pad.can_undo());
+    let side = |pad: &Pad| { let e = pad.edit(); window_size(e).0 - client_size(e).0 };
+    let strip = side(&pad);
+    pad.command(SESSIONS_FIRST);
+    assert_eq!((side(&pad), loaded(&pad)), (strip, 4), "line numbers in both");
+    assert_eq!(pad.menu_items(SESSIONS_MENU).len(), 4);
+    // Closing shows one not loaded yet too.
+    let mut pad = pad;
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    assert_eq!(pad.wait_exit(), 0);
+    let pad = inst.launch("", None);
+    pad.wait_visible();
+    pad.command(IDM_CLOSE);
+    assert_eq!((pad.text().as_str(), loaded(&pad)), ("written since", 1));
+    assert_eq!(pad.menu_items(SESSIONS_MENU).len(), 3);
+    pad.close_discarding();
+}
+
+/// Documents never shown go back into the session exactly as they were, start
+/// after start: the file is the same, byte for byte, unsaved text (of a file
+/// that has gone, too), encodings, stamps, selections and top lines included.
+#[test]
+fn documents_never_shown_stay_in_the_session() {
+    let d = TempDir::new("sesskeep");
+    let lines: String = (0..300).map(|i| format!("line {i}\r\n")).collect();
+    let (long, ansi) = (d.file("long.txt", lines.as_bytes()), d.file("ansi.txt", b"caf\xE9"));
+    let mut wide = vec![0xFF, 0xFE];
+    wide.extend("\u{1F600} wide".encode_utf16().flat_map(u16::to_le_bytes));
+    let (utf16, gone) = (d.file("utf16.txt", &wide), d.file("gone.txt", b"gone"));
+    let inst = sessions_install("sesskeep", &[]);
+    let mut pad = inst.launch(&format!("\"{}\"", long.display()), None);
+    pad.wait_visible();
+    send(pad.edit(), EM_LINESCROLL, 0, 200);
+    let top = send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0);
+    pad.set_sel(2005, 2001);
+    send(pad.edit(), EM_LINESCROLL, 0, top as isize - send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0) as isize);
+    pad.open_file(&ansi);
+    pad.set_sel(1, 1);
+    for p in [&utf16, &gone] {
+        pad.open_file(p);
+        pad.caret_to_end();
+        pad.type_text("!");
+        pad.set_sel(3, 1);
+    }
+    // Emptied, not saved: that isn't "load the file".
+    pad.open_file(&d.file("emptied.txt", b"was here"));
+    pad.command(IDM_SELECTALL);
+    pad.command(IDM_DELETE);
+    pad.command(IDM_NEW);
+    pad.type_text("shown");
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    assert_eq!(pad.wait_exit(), 0);
+    std::fs::remove_file(&gone).unwrap();
+    let file = session_file(&inst);
+    let kept = std::fs::read(&file).unwrap();
+    for _ in 0..2 {
+        let mut pad = inst.launch("", None);
+        pad.wait_visible();
+        assert_eq!((pad.text().as_str(), loaded(&pad)), ("shown", 1));
+        std::fs::remove_file(&file).unwrap();
+        post(pad.hwnd, WM_CLOSE, 0, 0);
+        assert_eq!(pad.wait_exit(), 0, "closed without asking");
+        assert!(std::fs::read(&file).unwrap() == kept, "the same session");
+    }
+
+    let pad = inst.launch("", None);
+    pad.wait_visible();
+    pad.command(SESSIONS_FIRST);
+    assert!(pad.text() == lines && !pad.modified());
+    assert_eq!((pad.sel(), pad.caret(), send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0)), ((2001, 2005), 2001, top));
+    pad.command(SESSIONS_FIRST + 1);
+    assert_eq!((pad.text().as_str(), pad.sel()), ("caf\u{e9}", (1, 1)));
+    pad.command(SESSIONS_FIRST + 2);
+    assert_eq!((pad.title().as_str(), pad.text().as_str(), pad.caret()), ("*utf16.txt - n7e_pad", "\u{1F600} wide!", 1));
+    pad.command(IDM_SAVE);
+    wide.extend([b'!', 0]);
+    assert!(std::fs::read(&utf16).unwrap() == wide, "saved in its own encoding");
+    pad.command(SESSIONS_FIRST + 3);
+    assert_eq!((pad.title().as_str(), pad.text().as_str(), pad.caret()), ("*gone.txt - n7e_pad", "gone!", 1));
+    pad.command(SESSIONS_FIRST + 4);
+    assert_eq!((pad.title().as_str(), pad.text().as_str()), ("*emptied.txt - n7e_pad", ""));
+    pad.close_discarding();
+}
+
+/// The document that was shown, when its file can't be loaded: the status bar
+/// says so, until the user starts work, and an empty document is shown. It is
+/// left out if the file has gone, else kept, as are the others.
+#[test]
+fn the_document_shown_last_cant_be_loaded() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = TempDir::new("sesslast");
+    let (a, b, locked) = (d.file("a.txt", b"a"), d.file("b.txt", b"b"), d.file("locked.txt", b"l"));
+    let gone = d.0.join("gone.txt");
+    let _lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap();
+    let inst = sessions_install("sesslast", &[]);
+    let file = session_file(&inst);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let (a, b) = (a.display().to_string(), b.display().to_string());
+    for (p, name, report) in [(&gone, "gone.txt", " Not found, so not opened: gone.txt"),
+                              (&locked, "locked.txt", " Couldn't be read, kept in the session: locked.txt")] {
+        let kept = p == &locked;
+        std::fs::write(&file, session_bytes(&[(&a, Some("text"), false), (&p.display().to_string(), None, true), (&b, None, false)])).unwrap();
+        let mut pad = inst.launch("", None);
+        pad.wait_visible();
+        assert_eq!((pad.title().as_str(), pad.text().as_str(), loaded(&pad)), ("Untitled - n7e_pad", "", 1));
+        let mut names = vec!["&1 a.txt *".to_string(), "&2 b.txt".into(), "&3 Untitled".into()];
+        if kept { names = vec!["&1 a.txt *".into(), format!("&2 {name}"), "&3 b.txt".into(), "&4 Untitled".into()]; }
+        assert_eq!(pad.menu_items(SESSIONS_MENU).into_iter().map(|i| i.0).collect::<Vec<_>>(), names);
+        assert_eq!(report_len(&pad), report.len());
+        pad.type_text("x");
+        wait_for("the report cleared", || (report_len(&pad) <= 1).then_some(()));
+        post(pad.hwnd, WM_CLOSE, 0, 0);
+        assert_eq!(pad.wait_exit(), 0, "closed without asking");
+        assert!(holds(&file, "text") && holds(&file, "b.txt") && holds(&file, name) == kept, "{name}");
+    }
+}
+
+/// Closing a document moves on to another: if that can't be loaded, there is
+/// an empty one instead, and what the user closed is closed all the same.
+#[test]
+fn closing_moves_on_to_a_document_that_cant_be_loaded() {
+    let d = TempDir::new("sessnext");
+    let (a, gone) = (d.file("a.txt", b"a"), d.0.join("gone.txt").display().to_string());
+    let inst = sessions_install("sessnext", &[]);
+    let file = session_file(&inst);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    for off in [false, true] {
+        std::fs::write(&file, session_bytes(&[(&gone, None, false), (&a.display().to_string(), Some("changed"), true)])).unwrap();
+        let pad = inst.launch("", None);
+        pad.wait_visible();
+        pad.command_async(IDM_CLOSE);
+        let (h, msg) = pad.message_box();
+        assert!(msg.contains("save changes to") && msg.contains("a.txt"), "{msg}");
+        pad.press(h, IDNO);
+        let h = wait_for("the other one's message", || pad.find_dialog("n7e_pad")
+            .filter(|&h| try_get_text(dlg_item(h, 0xFFFF)).is_some_and(|m| m.contains("gone.txt") && m.contains("take it off"))));
+        pad.press(h, if off { IDYES } else { IDNO });
+        wait_for("answered", || (!pad.has_message_box()).then_some(()));
+        wait_for("closed", || (pad.title() == "Untitled - n7e_pad" && pad.text().is_empty() && !pad.modified()).then_some(()));
+        let n = pad.menu_items(SESSIONS_MENU);
+        if off { assert_eq!(n, [("&1 Untitled".to_string(), true)]); }
+        else { assert_eq!(n, [("&1 gone.txt".to_string(), false), ("&2 Untitled".to_string(), true)]); }
+        assert_eq!(std::fs::read(&a).unwrap(), b"a", "not saved");
+        pad.close_discarding();
+    }
+}
+
+/// A middle click in the Sessions menu closes the document clicked, once it is
+/// shown: if it can't be loaded, the one shown stays open.
+#[test]
+fn a_middle_click_closes_only_the_document_clicked() {
+    let d = TempDir::new("sessmid");
+    let (a, b) = (d.file("a.txt", b"a").display().to_string(), d.file("b.txt", b"b").display().to_string());
+    let gone = d.0.join("gone.txt").display().to_string();
+    let inst = sessions_install("sessmid", &[]);
+    let file = session_file(&inst);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, session_bytes(&[(&a, None, true), (&b, None, false), (&gone, None, false)])).unwrap();
+    let pad = inst.launch("", None);
+    pad.wait_visible();
+    pad.middle_click(2);
+    let (h, msg) = pad.message_box();
+    assert!(msg.contains("gone.txt") && msg.contains("take it off the list"), "{msg}");
+    assert_eq!(pad.text(), "a");
+    pad.press(h, IDNO);
+    wait_for("answered", || (!pad.has_message_box()).then_some(()));
+    // A click on the item shows the other, and closes nothing.
+    pad.command(SESSIONS_FIRST + 1);
+    assert_eq!((pad.text().as_str(), pad.menu_items(SESSIONS_MENU).len()), ("b", 3));
+    pad.middle_click(0);
+    wait_for("a.txt closed", || (pad.menu_items(SESSIONS_MENU).len() == 2).then_some(()));
+    assert_eq!(pad.menu_items(SESSIONS_MENU), [("&1 b.txt".to_string(), true), ("&2 gone.txt".to_string(), false)]);
+    pad.close_discarding();
+}
+
+/// A file only listed is one the window has open: Save As onto it is refused,
+/// and one that has gone, named on the command line, can be made anew in its place.
+#[test]
+fn a_file_only_listed_is_open() {
+    let d = TempDir::new("sessonly");
+    let gone = d.0.join("gone.txt");
+    let inst = sessions_install("sessonly", &[]);
+    let file = session_file(&inst);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let path = long_name(&d.0).join("gone.txt").display().to_string();
+    std::fs::write(&file, session_bytes(&[("", Some("x"), true), (&path, None, false)])).unwrap();
+    let mut pad = inst.launch("", None);
+    pad.wait_visible();
+    pad.command_async(IDM_SAVEAS);
+    submit_file_dialog(pad.dialog("Save As"), &gone);
+    let (h, msg) = pad.message_box();
+    assert!(msg.contains("open in another document"), "{msg}");
+    pad.press(h, IDCANCEL);
+    wait_for("refused", || (!pad.has_message_box()).then_some(()));
+    assert!(!gone.exists(), "nothing written");
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    assert_eq!(pad.wait_exit(), 0);
+
+    let pad = inst.launch(&format!("\"{}\"", gone.display()), None);
+    let (h, msg) = pad.message_box();
+    assert!(msg.contains("gone.txt") && msg.contains("create a new file"), "{msg}");
+    pad.press(h, IDYES);
+    pad.wait_visible();
+    assert_eq!(pad.title(), "gone.txt - n7e_pad");
+    assert!(gone.exists());
+    assert_eq!(pad.menu_items(SESSIONS_MENU), [("&1 Untitled *".to_string(), false), ("&2 gone.txt".to_string(), true)]);
     pad.close_discarding();
 }
 
@@ -2520,6 +2795,16 @@ fn the_session_keeps_two_texts_for_one_path() {
     post(pad.hwnd, WM_CLOSE, 0, 0);
     assert_eq!(pad.wait_exit(), 0, "the window keeps the session");
     assert!(holds(&file, "one") && holds(&file, "two"));
+
+    // Named twice with no text kept, there is nothing to lose: one document, as
+    // two would overwrite each other.
+    std::fs::write(&file, session_bytes(&[("", Some("x"), true), (&p, None, false), (&p.to_uppercase(), None, false)])).unwrap();
+    let pad = inst.launch("", None);
+    pad.wait_visible();
+    pad.command(SESSIONS_FIRST + 2);
+    assert_eq!(pad.text(), "disk");
+    assert_eq!(pad.menu_items(SESSIONS_MENU), [("&1 Untitled *".to_string(), false), ("&2 a.txt".to_string(), true)]);
+    pad.close_discarding();
 }
 
 /// Paths in the session and on the command line are matched in their long
@@ -2660,6 +2945,25 @@ fn a_session_that_cant_be_saved_leaves_the_questions() {
     post(pad.hwnd, WM_CLOSE, 0, 0);
     assert_eq!(pad.wait_exit(), 0, "saved, so closed without asking");
     assert!(holds(&file, "kept more"));
+
+    // Those not shown yet are asked about too, each shown for it.
+    std::fs::write(&file, session_bytes(&[("", Some("hidden"), false), ("", Some("shown"), true)])).unwrap();
+    let mut pad = inst.launch("", None);
+    pad.wait_visible();
+    std::fs::create_dir(&tmp).unwrap();
+    post(pad.hwnd, WM_CLOSE, 0, 0);
+    let (h, msg) = pad.message_box();
+    assert!(msg.contains("couldn't be saved"), "{msg}");
+    pad.press(h, IDCANCEL);
+    for text in ["shown", "hidden"] {
+        let h = wait_for("the question", || pad.find_dialog("n7e_pad").filter(|_| pad.text() == text)
+            .filter(|&h| try_get_text(dlg_item(h, 0xFFFF)).is_some_and(|m| m.contains("save changes to Untitled"))));
+        pad.press(h, if text == "shown" { IDNO } else { IDCANCEL });
+    }
+    wait_for("cancelled", || (!pad.has_message_box()).then_some(()));
+    assert!(pad.responsive() && pad.alive(), "still open");
+    std::fs::remove_dir(&tmp).unwrap();
+    pad.close_discarding();
 }
 
 /// A session file that can't be read is said so at startup and left as it
@@ -2742,6 +3046,49 @@ fn the_session_keeps_the_scroll_position() {
     }
 }
 
+/// So does one loaded only when it is first shown, unless Word Wrap was switched
+/// meanwhile, which makes its rows others: then its caret is in view.
+#[test]
+fn a_document_shown_later_keeps_its_scroll_position() {
+    let d = TempDir::new("sesslater");
+    let lines: String = (0..100).map(|i| (0..40).map(|k| format!("{i}.{k} ")).collect::<String>() + "\r\n").collect();
+    let a = d.file("a.txt", lines.as_bytes());
+    let caret = lines.find("90.0 ").unwrap();
+    let inst = sessions_install("sesslater", &[]);
+    let top = |pad: &Pad| send(pad.edit(), 0x00BB /* EM_LINEINDEX */, send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0), 0);
+    for wrap in [false, true] {
+        std::fs::remove_file(session_file(&inst)).ok();
+        let mut pad = inst.launch(&format!("\"{}\"", a.display()), None);
+        pad.wait_visible();
+        if wrap { pad.command(IDM_WRAP); }
+        pad.set_sel(caret, caret as isize);
+        send(pad.edit(), EM_LINESCROLL, 0, 50); // the caret out of view
+        let was = top(&pad);
+        assert!(was > 0);
+        pad.command(IDM_NEW);
+        pad.type_text("x");
+        for switched in [false, true] {
+            post(pad.hwnd, WM_CLOSE, 0, 0);
+            assert_eq!(pad.wait_exit(), 0);
+            // The same settings, so the same Word Wrap and window size.
+            pad = inst.launch("", Some(&pad.key));
+            pad.wait_visible();
+            assert_eq!(pad.text(), "x");
+            if switched { pad.command(IDM_WRAP); }
+            pad.command(SESSIONS_FIRST);
+            assert_eq!(pad.caret(), caret);
+            if switched {
+                let y = (send(pad.edit(), EM_POSFROMCHAR, caret, 0) >> 16) as u16 as i16 as i32;
+                assert!((0..client_size(pad.edit()).1).contains(&y), "the caret is at {y}, wrap {wrap}");
+            } else {
+                assert_eq!(top(&pad), was, "wrap {wrap}");
+                pad.command(SESSIONS_FIRST + 1);
+            }
+        }
+        pad.close_discarding();
+    }
+}
+
 /// sessions.dll loads after lines.dll, so lines.dll has the startup control
 /// when the restore puts the first document into it: the strip must still be
 /// as wide as that document's line count needs (3 digits for 100 lines), with
@@ -2765,8 +3112,8 @@ fn a_restored_document_gets_its_line_number_strip() {
 
 /// A file whose folder or drive can't be reached (an unplugged drive, an
 /// offline share) isn't counted as deleted: it stays in the session for when
-/// it is back. One deleted from a folder that is there is left out. A share
-/// that doesn't answer doesn't hold up the window.
+/// it is back. Neither it nor a share that doesn't answer holds up the window,
+/// whether it was shown last or not.
 #[test]
 fn the_session_keeps_files_it_cant_reach() {
     let d = TempDir::new("sessreach");
@@ -2779,20 +3126,25 @@ fn the_session_keeps_files_it_cant_reach() {
     let inst = sessions_install("sessreach", &[]);
     let file = session_file(&inst);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let p = a.display().to_string();
-    std::fs::write(&file, session_bytes(&[(&p, None, true), (&deleted.display().to_string(), None, false),
-                                           (&unplugged, None, false), (&offline, None, false)])).unwrap();
-    let started = std::time::Instant::now();
-    let mut pad = inst.launch("", None);
-    pad.wait_visible();
-    assert!(started.elapsed() < std::time::Duration::from_secs(6), "waited {:?}", started.elapsed());
-    assert_eq!(pad.menu_items(SESSIONS_MENU), [("&1 a.txt".to_string(), true)]);
-    assert_eq!(send(status_of(&pad), 0x40C, 0, 0) & 0xFFFF,
-               " Not found, so not opened: deleted.txt; Couldn't be read, kept in the session: notes.txt, plan.txt".len());
-    post(pad.hwnd, WM_CLOSE, 0, 0);
-    assert_eq!(pad.wait_exit(), 0);
-    assert!(holds(&file, &unplugged) && holds(&file, &offline), "kept for later");
-    assert!(!holds(&file, "deleted.txt"), "left out");
+    let (p, deleted) = (a.display().to_string(), deleted.display().to_string());
+    for shown in [&p, &unplugged, &offline] {
+        let recs = [&p, &deleted, &unplugged, &offline].map(|f| (f.as_str(), None, f == shown));
+        std::fs::write(&file, session_bytes(&recs)).unwrap();
+        let started = std::time::Instant::now();
+        let mut pad = inst.launch("", None);
+        pad.wait_visible();
+        assert!(started.elapsed() < std::time::Duration::from_secs(6), "waited {:?}", started.elapsed());
+        let mut names = vec!["&1 a.txt", "&2 deleted.txt", "&3 notes.txt", "&4 plan.txt"];
+        if shown != &p {
+            names.push("&5 Untitled");
+            let name = if shown == &offline { "plan.txt" } else { "notes.txt" };
+            assert_eq!(report_len(&pad), format!(" Couldn't be read, kept in the session: {name}").len());
+        } else { assert!(report_len(&pad) <= 1, "nothing to report"); }
+        assert_eq!(pad.menu_items(SESSIONS_MENU).into_iter().map(|i| i.0).collect::<Vec<_>>(), names);
+        post(pad.hwnd, WM_CLOSE, 0, 0);
+        assert_eq!(pad.wait_exit(), 0);
+        assert!([&p, &deleted, &unplugged, &offline].iter().all(|f| holds(&file, f)), "kept for later");
+    }
 }
 
 /// Save As onto a file another document in the window has open is refused:

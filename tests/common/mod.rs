@@ -39,6 +39,9 @@ extern "system" {
     fn GetMenuState(m: isize, id: u32, flags: u32) -> u32;
     fn GetSubMenu(m: isize, pos: i32) -> isize;
     fn GetMenuItemCount(m: isize) -> i32;
+    fn GetMenuItemRect(h: HWND, m: isize, i: u32, r: *mut [i32; 4]) -> i32;
+    fn GetCursorPos(p: *mut [i32; 2]) -> i32;
+    fn SetWindowPos(h: HWND, after: HWND, x: i32, y: i32, w: i32, hh: i32, flags: u32) -> i32;
     fn GetMenuStringW(m: isize, item: u32, buf: *mut u16, n: i32, flags: u32) -> i32;
     fn GetWindowRect(h: HWND, r: *mut [i32; 4]) -> i32;
     fn GetClientRect(h: HWND, r: *mut [i32; 4]) -> i32;
@@ -704,6 +707,30 @@ impl Pad {
             send(self.hwnd, 0x0117 /* WM_INITMENUPOPUP */, m as usize, pos as isize);
             items_of(m)
         }
+    }
+
+    /// Open the Sessions menu and middle-click its `i`-th item. The mouse stays
+    /// where it is: the open menu is moved to have the item under the pointer.
+    pub fn middle_click(&self, i: u16) {
+        let popup = || process_windows(self.pid).into_iter().find(|w| w.1 == "#32768" && w.2).map(|w| w.0);
+        post(self.hwnd, 0x0112 /* WM_SYSCOMMAND */, 0xF100 /* SC_KEYMENU */, 's' as isize);
+        let menu = wait_for("the Sessions menu", popup);
+        // Again if the user moved the mouse just then.
+        wait_for("the menu closed", || {
+            let (mut p, mut r, mut m) = ([0; 2], [0; 4], [0; 4]);
+            unsafe {
+                GetCursorPos(&mut p);
+                GetWindowRect(menu, &mut m);
+                // 0 once the menu has closed.
+                if GetMenuItemRect(self.hwnd, GetSubMenu(GetMenu(self.hwnd), SESSIONS_MENU), i as u32, &mut r) != 0 {
+                    // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+                    SetWindowPos(menu, 0, m[0] + p[0] - (r[0] + r[2]) / 2, m[1] + p[1] - (r[1] + r[3]) / 2, 0, 0, 1 | 4 | 16);
+                    PostMessageW(menu, 0x0208 /* WM_MBUTTONUP */, 0, 0);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            popup().is_none().then_some(())
+        });
     }
 
     /// The text of the menu bar's `pos`-th item, accelerator `&` included.

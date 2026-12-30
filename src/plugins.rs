@@ -65,6 +65,7 @@ static HOST: HostApi = HostApi {
     line_place: h_line_place,
     searching: h_searching,
     replace_all: h_replace_all,
+    list_doc: h_list_doc,
 };
 
 /// The first command id of plugin menus; the k-th menu added gets 256 from
@@ -548,6 +549,13 @@ extern "C" fn h_doc_text(ctx: *mut c_void, i: usize) -> Utf16 {
         app().doc_texts.push(t);
         return r;
     }
+    if let Some(l) = doc_later(i) {
+        return match l.text.as_deref() {
+            Some([t @ .., _]) if !t.is_empty() => Utf16::new(t),
+            Some(_) => Utf16 { ptr: NO_TEXT.as_ptr(), len: 0 },
+            None => Utf16::EMPTY,
+        };
+    }
     let e = doc_edit(i);
     let len = unsafe { GetWindowTextLengthW(e) }.max(0) as usize;
     if len == 0 { return Utf16 { ptr: NO_TEXT.as_ptr(), len: 0 }; }
@@ -566,6 +574,7 @@ fn doc_state(i: usize) -> (Encoding, Option<text::Stamp>) {
 }
 
 extern "C" fn h_doc_encoding(_: *mut c_void, i: usize) -> u32 {
+    if let Some(l) = doc_later(i) { return l.enc.map_or(ENCODING_DETECT, filedlg::picker_id); }
     if i < app().docs.len() && !doc_large(i).is_some_and(|l| l.unsure()) { filedlg::picker_id(doc_state(i).0) } else { ENCODING_DETECT }
 }
 
@@ -578,13 +587,14 @@ extern "C" fn h_doc_stamp(_: *mut c_void, i: usize, out: *mut Stamp) -> bool {
 
 extern "C" fn h_doc_selection_top(_: *mut c_void, i: usize, anchor: *mut usize, caret: *mut usize, top: *mut usize) {
     if i >= app().docs.len() { return; }
-    let (an, ca, t) = match large::place(i) {
+    let (an, ca, t) = match (doc_later(i), large::place(i)) {
+        (Some(l), _) => (l.sel.0, l.sel.1, l.top),
         // In a text held in memory, in code units: the session may be restored without Word Wrap.
-        Some((an, ca, t)) => {
+        (None, Some((an, ca, t))) => {
             let by = if doc_large(i).is_some_and(|l| l.is_held()) { 2 } else { 1 };
             (an as usize / by, ca as usize / by, t as usize / by)
         }
-        None => selection_top(doc_edit(i)),
+        (None, None) => selection_top(doc_edit(i)),
     };
     unsafe {
         if !anchor.is_null() { *anchor = an; }
@@ -593,26 +603,36 @@ extern "C" fn h_doc_selection_top(_: *mut c_void, i: usize, anchor: *mut usize, 
     }
 }
 
-extern "C" fn h_open_doc(_: *mut c_void, d: *const OpenDoc) -> usize {
-    if d.is_null() || unsafe { (*d).size as usize } < core::mem::size_of::<OpenDoc>() { return usize::MAX; }
+/// The host's own copy of `d`: its path, stamp and the rest. None if it isn't a
+/// whole `OpenDoc`, or memory runs out. Made before anything changes: the text
+/// may be another document's borrowed buffer.
+fn copied(d: *const OpenDoc) -> Option<(Vec<u16>, Option<text::Stamp>, Later)> {
+    if d.is_null() || unsafe { (*d).size as usize } < core::mem::size_of::<OpenDoc>() { return None; }
     let d = unsafe { &*d };
-    // Copied before anything changes: the text may be another document's
-    // borrowed buffer, and running out of memory must change nothing.
     let path = unsafe { d.path.as_slice() }.to_vec();
     let src = unsafe { d.text.as_slice() };
     let text = if src.is_empty() && !d.modified && !path.is_empty() { None } else {
         let mut v = Vec::new();
-        if v.try_reserve_exact(src.len() + 1).is_err() { return usize::MAX; }
+        v.try_reserve_exact(src.len() + 1).ok()?;
         // The edit control would stop at a NUL, as for a file (text::decode).
         v.extend(src.iter().map(|&c| if c == 0 { b' ' as u16 } else { c }));
         v.push(0);
         Some(v)
     };
+    let enc = filedlg::from_picker_id(d.encoding);
+    Some((path, d.has_stamp.then_some((d.stamp.time, d.stamp.size)),
+          Later { text, enc, modified: d.modified, sel: (d.anchor, d.caret), top: d.top, wrap: app().s.wrap }))
+}
+
+extern "C" fn h_open_doc(_: *mut c_void, d: *const OpenDoc) -> usize {
+    let Some((path, disk, l)) = copied(d) else { return usize::MAX };
     unlock_text();
     large::unreach();
-    let disk = d.has_stamp.then_some((d.stamp.time, d.stamp.size));
-    open_doc(path, text, filedlg::from_picker_id(d.encoding), disk, d.modified, (d.anchor, d.caret), d.top)
-        .unwrap_or(usize::MAX)
+    open_doc(path, disk, l).unwrap_or(usize::MAX)
+}
+
+extern "C" fn h_list_doc(_: *mut c_void, at: usize, d: *const OpenDoc) -> bool {
+    copied(d).is_some_and(|(path, disk, l)| list_doc(at, path, disk, l))
 }
 
 extern "C" fn h_add_menu(_: *mut c_void, title: Utf16, first_id: *mut u32) -> *mut c_void {

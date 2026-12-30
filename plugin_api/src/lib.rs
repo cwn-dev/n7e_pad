@@ -180,6 +180,8 @@ pub struct HostApi {
     /// Document `i` has unsaved changes.
     pub doc_modified: extern "C" fn(ctx: *mut c_void, i: usize) -> bool,
     /// Show document `i`. Plugins hear `on_document_loaded` once the callback returns.
+    /// One only listed so far (`list_doc`) is loaded first. If it can't be, the
+    /// user is told, the one shown stays, and `i` may be taken off the list.
     pub switch_doc: extern "C" fn(ctx: *mut c_void, i: usize),
     /// Add a menu titled `title` to the menu bar, before Help, and return it
     /// (an `HMENU`; null if none could be made). Fill it with `AppendMenuW`,
@@ -195,7 +197,8 @@ pub struct HostApi {
     /// its callback returns, whichever comes first. A null `ptr` means it
     /// couldn't be read (an empty document has a non-null `ptr`).
     pub doc_text: extern "C" fn(ctx: *mut c_void, i: usize) -> Utf16,
-    /// Document `i`'s encoding, an `ENCODING_*` value (what Save would write).
+    /// Document `i`'s encoding, an `ENCODING_*` value (what Save would write;
+    /// `ENCODING_DETECT`: not known yet).
     pub doc_encoding: extern "C" fn(ctx: *mut c_void, i: usize) -> u32,
     /// Document `i`'s file as last loaded, saved or asked about (see `Stamp`).
     /// False, leaving `*stamp` alone, for Untitled or a file that couldn't be read.
@@ -207,7 +210,8 @@ pub struct HostApi {
     /// Untitled one) and show it; see `OpenDoc`. Returns its index, or
     /// `usize::MAX` if it couldn't be opened, quietly: no message is shown.
     /// A file to load that is already open is shown, and its index returned,
-    /// as it is; a document given its text always gets an index of its own.
+    /// as it is (or, if it is only listed, as `switch_doc` would); a document
+    /// given its text always gets an index of its own.
     pub open_doc: extern "C" fn(ctx: *mut c_void, doc: *const OpenDoc) -> usize,
 
     // ---- preferences (added later: check `size`)
@@ -286,6 +290,15 @@ pub struct HostApi {
     /// stopped it (`*refused` is then set). `*last` is set to the place after
     /// the last one's replacement.
     pub replace_all: extern "C" fn(ctx: *mut c_void, from: u64, to: u64, find: FindFn, last: *mut u64, refused: *mut bool) -> u64,
+
+    // ---- added later: check `size`
+    /// Put a document in the list at index `at` (at most `doc_count`), those from
+    /// there on moving up one, without loading or showing it: its file isn't
+    /// looked at until it is first shown. Until then `doc_text`, `doc_encoding`,
+    /// `doc_stamp`, `doc_selection_top` and `doc_modified` give back what `doc`
+    /// said, and `doc_text` a null `ptr` if that was to load the file. It always gets
+    /// an entry of its own. False, with nothing changed, if there isn't the memory.
+    pub list_doc: extern "C" fn(ctx: *mut c_void, at: usize, doc: *const OpenDoc) -> bool,
 }
 
 /// `PluginApi::find`'s type.
@@ -315,7 +328,7 @@ pub struct Stamp {
     pub size: u64,
 }
 
-/// What `HostApi::open_doc` opens.
+/// What `HostApi::open_doc` opens and `HostApi::list_doc` lists.
 #[repr(C)]
 pub struct OpenDoc {
     /// `size_of::<OpenDoc>()` as the plugin was built.
