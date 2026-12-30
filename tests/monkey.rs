@@ -55,7 +55,8 @@ fn monkey() { run(false); }
 #[test]
 fn monkey_vim() { run(true); }
 
-/// A large file, of which the app has only a part and its edits: saving must
+/// A large file, of which the app has only a part and its edits (one of the
+/// two monkeys; the other's is under the limit, so held in memory): saving must
 /// write the whole document, checked by undoing everything and saving again,
 /// which must give the file as it was, NULs and lone line breaks included;
 /// and by redoing as much. Word Wrap comes and goes meanwhile.
@@ -74,7 +75,8 @@ fn run_large(vim: bool) {
     let mut start = Vec::new();
     // Of uneven lengths, with each kind of line break, and bytes that aren't text. Those only after
     // what the encoding is told from, and never late enough to turn it: forced below.
-    let ansi = r.below(3) == 0;
+    let held = (r.below(2) == 0) != vim;
+    let ansi = !held && r.below(3) == 0;
     while start.len() < 1_600_000 {
         let n = start.len();
         // Rarely, as the control takes several times as long to lay these out.
@@ -89,7 +91,10 @@ fn run_large(vim: bool) {
     if ansi { start.insert(0, 0xE9); }
     let p = d.file("large.txt", &start);
     let key = new_key();
-    config_set(&key, "large_file_mb", "1");
+    if held {
+        // Loaded whole, its NULs are spaces.
+        for b in &mut start { if *b == 0 { *b = b' '; } }
+    } else { config_set(&key, "large_file_mb", "1"); }
     let install = if vim { Some(Install::with_vim("monkey_large_exe")) } else { None };
     let args = format!("\"{}\"", p.display());
     let mut pad = match &install {

@@ -141,28 +141,26 @@ fn drag_bar(pad: &Pad, to: usize) {
 }
 
 /// Little is loaded at each step of a drag, to be quick, but never less than
-/// fills the window; and as much as ever once it ends.
+/// fills the window.
 #[test]
 fn dragging_the_scroll_bar_goes_through_the_file() {
     for wrap in ["false", "true"] {
         let l = Large::new("dragbar");
         config_set(&l.key, "word_wrap", wrap);
         let pad = l.open();
-        let size = || pad.text().len();
         for n in [2, 20_000, 20_010, 20_100, 47_000, 100, 33_333] {
             drag_bar(&pad, at(n));
             assert_eq!(top(&pad), n, "wrap {wrap}");
             let below = send(pad.edit(), EM_GETLINECOUNT, 0, 0) - top_row(&pad);
             assert!(below > 60, "wrap {wrap}, line {n}: only {below} rows from the top of the view on");
         }
-        let small = size();
-        assert!(small < 40_000, "wrap {wrap}: {small}");
         for code in [4, 8] { scroll_bar(&pad, code); }
-        assert!(top(&pad) == 33_333 && size() > 50_000, "wrap {wrap}: line {}, {}", top(&pad), size());
+        assert_eq!(top(&pad), 33_333, "wrap {wrap}: let go");
+        assert!(pad.text().len() < 40_000, "wrap {wrap}: {}", pad.text().len());
         drag_bar(&pad, at(LINES + 1));
         assert!(pad.text().ends_with(&line(LINES)), "wrap {wrap}: the end");
         for code in [4, 8] { scroll_bar(&pad, code); }
-        assert!(pad.text().ends_with(&line(LINES)) && size() > 30_000, "wrap {wrap}: the end, let go");
+        assert!(pad.text().ends_with(&line(LINES)), "wrap {wrap}: the end, let go");
         assert!(!pad.modified());
         close(pad);
         l.untouched();
@@ -194,18 +192,17 @@ fn close(mut pad: Pad) {
     assert_eq!(pad.wait_exit(), 0, "closed without asking");
 }
 
-/// Up to the limit a file is as it always was; a byte more and it is large.
+/// Up to the limit a file is held in memory, and so not locked; a byte more and it stays on disk.
 #[test]
-fn only_a_file_over_the_limit_is_large() {
+fn only_a_file_over_the_limit_stays_on_disk() {
     let l = Large::new("limit");
     let mut b = bytes(1..=16_384);
     assert_eq!(b.len(), 1 << 20);
     let p = l.dir.file("at.txt", &b);
     let pad = shown(Pad::launch_with_key(&format!("\"{}\"", p.display()), Some(&l.key)));
     assert_eq!(pad.title(), "at.txt - n7e_pad");
-    assert!(pad.text().into_bytes() == b);
-    assert!(child_of_class(pad.hwnd, "ScrollBar").is_none());
     pad.type_text("x");
+    assert!(is_large(&pad) && free(&p), "in memory");
     pad.command(IDM_SAVE);
     b.insert(0, b'x');
     assert!(std::fs::read(&p).unwrap() == b, "saved whole");
@@ -213,8 +210,38 @@ fn only_a_file_over_the_limit_is_large() {
     // That was the byte more.
     let pad = shown(Pad::launch_with_key(&format!("\"{}\"", p.display()), Some(&l.key)));
     assert_eq!(pad.title(), "at.txt - n7e_pad");
-    assert!(is_large(&pad));
+    pad.type_text("x");
+    assert!(is_large(&pad) && !free(&p), "on disk");
+    pad.command(IDM_UNDO);
     close(pad);
+}
+
+/// A text is in the control as long as it is short. One that grows is in
+/// memory from then on, with its selection, view and undo history.
+#[test]
+fn a_text_that_grows_long_is_held_in_memory() {
+    let l = Large::new("grows");
+    for wrap in ["false", "true"] {
+        std::fs::write(&l.file, bytes(1..=1100)).unwrap();
+        config_set(&l.key, "word_wrap", wrap);
+        let pad = l.open();
+        assert!(!is_large(&pad));
+        let text = String::from_utf8(bytes(1..=1100)).unwrap();
+        go_to(&pad, 700);
+        wait_for("line 700", || (caret(&pad) == 700).then_some(()));
+        // Typed, as another process can't paste or send EM_REPLACESEL: 64,900 units, and these.
+        for _ in 0..7 { pad.type_text(&"y".repeat(100)); }
+        assert!(is_large(&pad), "wrap {wrap}");
+        let grown = text.replace("0000700 ", &format!("{}0000700 ", "y".repeat(700)));
+        assert_eq!(number_at(&pad, pad.caret()), 700, "wrap {wrap}: the caret");
+        pad.type_text("z");
+        pad.command(IDM_SAVE);
+        l.is(grown.replace("y0000700", "yz0000700").as_bytes(), "saved");
+        assert!(undo_all(&pad) > 0);
+        pad.command(IDM_SAVE);
+        l.is(text.as_bytes(), "undone");
+        close(pad);
+    }
 }
 
 /// Every part of the file comes into view in turn, by key, by wheel and by
@@ -672,8 +699,7 @@ fn a_file_that_goes_away_leaves_what_is_loaded() {
     assert!(pad.text() == text);
     assert_eq!(status(&pad), "Cannot read the file: it has changed or can't be reached");
     pad.command(IDM_WRAP);
-    let part = pad.text();
-    assert!(part.len() > 30_000 && part.len() < 70_000 && text.contains(&part), "Word Wrap's new control has a part of it");
+    assert!(pad.text() == text, "Word Wrap's new control has it too");
     std::fs::rename(away, &l.file).unwrap();
     scroll_bar(&pad, 7);
     assert!(pad.text().ends_with(&line(LINES)));
@@ -2160,7 +2186,7 @@ fn send_plain(h: HWND, m: u32) -> usize {
 /// take over a second to lay it out.
 const LONG: usize = 12_800;
 
-/// A long text with Word Wrap is in the control only in part. It can be
+/// A long text is in the control only in part, with and without Word Wrap. It can be
 /// edited, undone and saved all the same, and Word Wrap switched with all that in it.
 #[test]
 fn word_wrap_loads_a_long_text_in_parts() {
@@ -2168,7 +2194,7 @@ fn word_wrap_loads_a_long_text_in_parts() {
     std::fs::write(&l.file, bytes(1..=LONG)).unwrap();
     let mut want = bytes(1..=LONG);
     let pad = l.open();
-    assert!(!is_large(&pad));
+    assert!(is_large(&pad));
     // Unsaved edits from before it was turned on.
     go_to(&pad, 6000);
     pad.type_text("before ");
@@ -2182,15 +2208,16 @@ fn word_wrap_loads_a_long_text_in_parts() {
     go_to(&pad, 12_000);
     pad.type_text("with wrap ");
     splice(&mut want, at(12_000) + 11, 0, "with wrap ");
-    let whole = |p: &Pad| p.text().into_bytes();
 
-    // Switched off: all of it, and undo still knows what was done in either.
+    // Switched off: undo still knows what was done in either.
     pad.command(IDM_WRAP);
-    assert!(!is_large(&pad) && pad.modified());
-    same(&whole(&pad), &want, "all of the text");
+    assert!(is_large(&pad) && pad.modified());
     assert_eq!(caret(&pad), 12_000);
+    pad.command(IDM_SAVE);
+    l.is(&want, "saved with Word Wrap off again");
     assert_eq!(undo_all(&pad), 4, "a word a step");
-    same(&whole(&pad), &bytes(1..=LONG), "undone");
+    pad.command(IDM_SAVE);
+    l.is(&bytes(1..=LONG), "undone");
     assert_eq!(pad.title(), "big.txt - n7e_pad");
     // And on again, with all of that to redo.
     pad.command(IDM_WRAP);
@@ -2217,7 +2244,8 @@ fn word_wrap_loads_a_long_text_in_parts() {
     l.is(&replaced, "Replace All");
     pad.command(IDM_UNDO);
     pad.command(IDM_WRAP);
-    same(&whole(&pad), &want, "Replace All undone");
+    pad.command(IDM_SAVE);
+    l.is(&want, "Replace All undone");
     pad.close_discarding();
 }
 
@@ -2315,12 +2343,13 @@ fn word_wrap_switched_while_a_long_text_is_hidden() {
         pad.command(IDM_LASTDOC);
         pad.command(IDM_CLOSE);
     }
-    assert!(!is_large(&pad));
-    same(&pad.text().into_bytes(), &want, "switched twice");
+    assert!(is_large(&pad));
+    pad.command(IDM_SAVE);
+    l.is(&want, "switched twice");
     assert_eq!(undo_all(&pad), 3, "x, y and y");
-    same(&pad.text().into_bytes(), &bytes(1..=LONG), "undone");
+    pad.command(IDM_SAVE);
+    l.is(&bytes(1..=LONG), "undone");
     close(pad);
-    l.is(&bytes(1..=LONG), "never saved");
 }
 
 /// The session keeps a long text's unsaved edits, all of the text, whether
@@ -2347,9 +2376,8 @@ fn the_session_keeps_all_of_a_long_text() {
     // Without Word Wrap next time.
     config_set(&l.key, "word_wrap", "false");
     let pad = l.launch(&i.exe, "");
-    assert!(!is_large(&pad) && pad.modified());
+    assert!(is_large(&pad) && pad.modified());
     assert_eq!(caret(&pad), 9000);
-    same(&pad.text().into_bytes(), &want, "all of it");
     pad.command(IDM_SAVE);
     l.is(&want, "saved");
     close(pad);

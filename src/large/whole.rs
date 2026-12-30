@@ -125,13 +125,13 @@ pub fn far_caret() -> Option<(isize, isize)> {
 pub fn after_change(top: u64, sel: (u64, u64)) {
     let a = app();
     let Some(l) = &mut a.large else { return };
-    let near = section_size(l.doc.s.enc) as u64 / 4;
-    let at = if sel.1.abs_diff(top) < near && sel.0.abs_diff(top) < near { top } else { sel.1 };
     // What it had isn't there any more.
     (l.from, l.bytes, l.wide, l.far) = (l.doc.s.body, Vec::new(), None, None);
     unsafe { edit_query(EM_SETMODIFY, !a.undo.at_saved() as usize, 0) };
-    load(at);
-    put(at, sel);
+    load(top);
+    let here = cur().is_some_and(|l| l.has(sel.0) && l.has(sel.1));
+    if !here { load(sel.1); }
+    put(if here { top } else { sel.1 }, sel);
     unsafe { edit_query(EM_SCROLLCARET, 0, 0) };
     settle();
     follow();
@@ -353,13 +353,13 @@ unsafe fn long_paste(m: u32, w: WPARAM) -> Option<Vec<u16>> {
     if cur().is_none() || does(m, w) != Some(Does::Paste) || OpenClipboard(app().hwnd) == 0 { return None; }
     let h = GetClipboardData(CF_UNICODETEXT);
     let n = if h.is_null() { 0 } else { GlobalSize(h) / 2 };
-    let p = if n > WRAPPED { GlobalLock(h) as *const u16 } else { null() };
+    let p = if n > LINE { GlobalLock(h) as *const u16 } else { null() };
     let mut v = None;
     if !p.is_null() {
         let t = core::slice::from_raw_parts(p, n);
         let t = &t[..t.iter().position(|&c| c == 0).unwrap_or(n)];
         let half = |c: Option<&u16>, of: u16| c.is_some_and(|c| c & 0xFC00 == of);
-        if t.len() > WRAPPED && !half(t.first(), 0xDC00) && !half(t.last(), 0xD800) { v = logic::with_eol(t, eol_str()); }
+        if t.len() > LINE && !half(t.first(), 0xDC00) && !half(t.last(), 0xD800) { v = logic::with_eol(t, eol_str()); }
         GlobalUnlock(h);
     }
     CloseClipboard();

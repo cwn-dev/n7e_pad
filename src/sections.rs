@@ -249,6 +249,26 @@ impl Index {
     }
 }
 
+/// What `scan` makes of a text held in memory, many times as fast.
+pub fn index_of(t: &[u16], step: usize) -> Index {
+    let (mut i, mut total) = (Index::new(step), 0);
+    for from in (0..t.len()).step_by(step / 2) {
+        i.marks.push(total);
+        let to = (from + step / 2).min(t.len());
+        // Sums of 16 bits, over few enough not to overflow, are what the compiler does many at a time.
+        for a in (from..to).step_by(1 << 15) {
+            let b = (a + (1 << 15)).min(to);
+            // A CR before an LF is counted with that.
+            let after = &t[a + 1..(b + 1).min(t.len())];
+            total += t[a..b].iter().map(|&c| (c == LF) as u16).sum::<u16>() as u64;
+            total += t[a..b].iter().zip(after).map(|(&c, &n)| ((c == CR) & (n != LF)) as u16).sum::<u16>() as u64;
+        }
+    }
+    total += (t.last() == Some(&CR)) as u64;
+    i.total = Some(total);
+    i
+}
+
 /// Read the whole file, `step` bytes at a time (an even number), into
 /// `index`, or what is missing there; with `check`, note there if it isn't
 /// UTF-8 (`index` must then be a new one). `go_on` is called

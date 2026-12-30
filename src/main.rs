@@ -753,6 +753,8 @@ unsafe fn recorded(h: HWND, m: u32, w: WPARAM, l: LPARAM, kind: undo::Kind) -> L
                 app().undo.record(edit, kind, before, after);
                 app().sel_follows = true;
             }
+            // Once whoever made the change is done with positions in the control's text.
+            if app().large.is_none() && large::is_too_long(len0.max(GetWindowTextLengthW(h).max(0) as usize)) { PostMessageW(app().hwnd, WM_SCANNED, 0, 0); }
         }
         Err(()) => forget_undo(),
     }
@@ -973,42 +975,26 @@ fn toggle_wrap() {
 /// Word wrap needs different window styles, so the current edit control is
 /// rebuilt for `s.wrap`, with its text, selection, zoom, line-ending mode and
 /// dirty flag carried over. The undo history is n7e pad's own, so it carries
-/// on too. False if memory ran out (the old control stays). A long text goes
-/// into memory of our own with Word Wrap, and the control gets a section of
-/// it; without, it gets all of it again (large.rs).
+/// on too. False if memory ran out (the old control stays).
 fn rewrap() -> bool {
     let a = app();
     let old = a.edit;
-    let (mut s, mut e) = get_sel();
-    // A large document's section is loaded anew: one for the other mode has another size.
-    let mut place = large::place(a.cur);
+    let (s, e) = get_sel();
+    // A large document's section is loaded anew.
+    let place = large::place(a.cur);
     let modified = unsafe { send(old, EM_GETMODIFY, 0, 0) };
     let zoom = zoom_percent();
-    let whole = !a.s.wrap && a.large.as_ref().is_some_and(|l| l.is_held());
-    if let Some((anchor, caret, _)) = place.filter(|_| whole) {
-        (s, e) = (anchor.min(caret) as usize / 2, anchor.max(caret) as usize / 2);
-        place = None;
-    }
     // +1 for the NUL.
     let buf = if place.is_some() { Some(vec![0]) } else {
-        whole_text(|t| {
+        with_text(|t| {
             let mut v = Vec::new();
             v.try_reserve_exact(t.len() + 1).ok()?;
             v.extend_from_slice(t);
             v.push(0);
             Some(v)
-        }).flatten()
+        })
     };
-    let Some(mut buf) = buf else { out_of_memory(); return false };
-    if place.is_none() && large::is_too_long(buf.len()) {
-        let (anchor, caret, row) = selection_top(old);
-        let top = unsafe { ask(old, EM_LINEINDEX, row, 0) }.max(0);
-        place = Some((anchor as u64 * 2, caret as u64 * 2, top as u64 * 2));
-        buf.pop();
-        a.large = Some(large::Large::held(core::mem::replace(&mut buf, vec![0])));
-    }
-    // Put away while the control gets all of its text.
-    let was = if place.is_none() { a.large.take() } else { None };
+    let Some(buf) = buf else { out_of_memory(); return false };
     a.edit = create_edit();
     unsafe {
         send(a.edit, EM_SETENDOFLINE, a.eol, 0);
@@ -1020,10 +1006,8 @@ fn rewrap() -> bool {
         if !took {
             DestroyWindow(a.edit);
             a.edit = old;
-            a.large = was;
             return false;
         }
-        drop(was);
         drop(buf);
         send(a.edit, EM_SETMODIFY, modified as usize, 0);
         if let Some(l) = &mut app().large { l.busy = true; } // until `restore` puts a section in it

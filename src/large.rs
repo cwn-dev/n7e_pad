@@ -1,12 +1,12 @@
 //! Documents too large for the edit control to hold (v2, issue 4). It has a
-//! section of the text, about 1 MB, and what comes into view next is loaded
-//! as the view nears its end, so the size costs neither time nor memory.
+//! section of the text, a few screens of lines, and what comes into view next
+//! is loaded as the view nears its end, so the size costs little time.
 //! There are two kinds:
 //!
 //! - a file over `large_file_mb`, on disk: only its edits are in memory, and
 //!   it is read again as needed;
-//! - with Word Wrap, a text over `WRAP_LIMIT`, held in memory: the control
-//!   would take seconds to lay it out. Without Word Wrap it has all of it.
+//! - a smaller file or a new text over 64K characters (`is_too_long`), held in
+//!   memory: the control would lay out much of it at every cut, paste and undo.
 //!
 //! `document.rs` (reading, saving), `pieces.rs` (the edits) and `sections.rs`
 //! have the parts with no window state.
@@ -33,13 +33,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Setting this much takes about 20 ms.
-const SECTION: usize = 256 * 1024;
-/// With Word Wrap the control takes well over a second per MB. For both, twice as many in UTF-16.
-const WRAPPED: usize = 64 * 1024;
-/// With Word Wrap, a text longer than this (in code units) is shown a section
-/// at a time. Laying this much out takes about 0.3 s, and twice as much twice as long.
-const WRAP_LIMIT: usize = 256 * 1024;
+/// The most a section has, but for the lines `load` leaves out. Twice as many in UTF-16.
+const SECTION: usize = 64 * 1024;
 /// How much the scan reads at a time, and how far apart its marks are.
 const STEP: usize = 1 << 20;
 /// How much is looked at to detect the encoding.
@@ -93,16 +88,16 @@ impl Drop for Large {
 }
 
 impl Large {
-    fn new(doc: Document, (from, bytes): (u64, Vec<u8>), check: bool) -> Large {
-        let scan = start_scan(&doc, check, Index::new(STEP));
+    fn new(doc: Document, (from, bytes): (u64, Vec<u8>), check: bool, scan: Arc<Scan>) -> Large {
         Large { doc, from, bytes, line: None, check, scan, seen: (-1, -1), busy: false, dragging: false, discard: false, half: 0, wide: None, far: None, part: None, minds: false, told: false }
     }
 
     /// `text`, held in memory, and its first section.
     pub fn held(text: Vec<u16>) -> Large {
+        let scan = Arc::new(Scan { index: Mutex::new(sections::index_of(&text, STEP)), stop: AtomicBool::new(false) });
         let doc = Document::held(text);
-        let part = sections::section(&doc.read(), doc.s, 0, section_size(doc.s.enc), LINE).unwrap_or_default();
-        Large::new(doc, part, false)
+        let part = section(&doc.read(), doc.s, 0).unwrap_or_default();
+        Large::new(doc, part, false, scan)
     }
 
     /// The section's text, NUL-terminated.
@@ -156,18 +151,27 @@ pub fn limit() -> i64 { ((app().s.large_file_mb as i64) << 20).min(text::MAX_FIL
 
 fn cur() -> Option<&'static mut Large> { app().large.as_mut() }
 
-/// The document is held in memory if its text is `n` code units long.
-pub fn is_too_long(n: usize) -> bool { app().s.wrap && n > WRAP_LIMIT }
+/// The document is held in memory if its text is `n` code units long. At every
+/// change of more than a character the control lays out all that comes after it:
+/// for this much some 15 ms, or 25 with Word Wrap, and for 10 MB 40 ms.
+pub fn is_too_long(n: usize) -> bool { n > SECTION }
 
 fn section_size(enc: Encoding) -> usize {
-    // Each step of a scroll bar being dragged loads one, and only some lines of it (`load`).
-    let dragging = cur().is_some_and(|l| l.dragging);
-    if !app().s.wrap { return (if dragging { WRAPPED } else { SECTION }) * width(enc); }
+    if !app().s.wrap { return SECTION * width(enc); }
     // Some screens' worth, in a very large window with a small font.
     let ((cw, ch, _), mut r) = (cell_size(), RECT::default());
     unsafe { GetClientRect(app().edit, &mut r) };
-    let screens = (r.right / cw * (r.bottom / ch)) as usize * 4;
-    screens.max(if dragging { LINE } else { WRAPPED }) * width(enc)
+    SECTION.max((r.right / cw * (r.bottom / ch)) as usize * 4) * width(enc)
+}
+
+/// The section around byte `at`: some screens of lines, as the control takes
+/// some 14 us for each that it lays out. With less than two screens either side
+/// of the view, `follow` would load again at once.
+fn section(read: sections::Read, s: Shape, at: u64) -> Option<(u64, Vec<u8>)> {
+    let at = at.clamp(s.body, s.len);
+    // The window may not have its size yet.
+    let rows = rows(view().1).max(20) as usize;
+    Some(sections::trim(sections::section(read, s, at, section_size(s.enc), LINE)?, at, 4 * rows, 5 * rows, s.enc))
 }
 
 /// Open `f`, the file at `path` (NUL-terminated), stamped `stamp`, with its
@@ -180,8 +184,10 @@ pub fn open(f: text::File, path: &[u16], forced: Option<Encoding>, stamp: Option
     if matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be) { len &= !1; }
     let s = Shape { enc, body: text::bom_len(&head, enc) as u64, len };
     let doc = Document::on_disk(path.to_vec(), s, stamp);
-    let part = sections::section(&doc.read(), s, s.body, section_size(enc), LINE).ok_or(text::LoadError::Other)?;
-    Ok(Large::new(doc, part, forced.is_none() && enc == Encoding::Utf8))
+    let part = section(&doc.read(), s, s.body).ok_or(text::LoadError::Other)?;
+    let check = forced.is_none() && enc == Encoding::Utf8;
+    let scan = start_scan(&doc, check, Index::new(STEP));
+    Ok(Large::new(doc, part, check, scan))
 }
 
 /// Count the lines of `doc` without its edits, past what `index` has, and
@@ -220,12 +226,31 @@ fn start_scan(doc: &Document, check: bool, index: Index) -> Arc<Scan> {
 /// The scan has got further (`WM_SCANNED`), or another document is shown.
 pub fn scanned() {
     let a = app();
-    let Some(l) = &mut a.large else { return };
+    let Some(l) = &mut a.large else { return grown() };
     // A plugin may be holding the text: later.
     if a.in_plugin { unsafe { SetTimer(a.hwnd, TIMER_SCANNED, 100, null()) }; return; }
     if l.check && l.scan.index.lock().unwrap().bad_utf8 { now_ansi(); }
     update_status(false);
     nudge();
+}
+
+/// The control's text may have become too long for it: hold it in memory from now on.
+fn grown() {
+    let a = app();
+    if a.undo_busy || a.in_plugin || !is_too_long(unsafe { GetWindowTextLengthW(a.edit) }.max(0) as usize) { return; }
+    let text = with_text(|t| {
+        let mut v = Vec::new();
+        v.try_reserve_exact(t.len()).ok()?;
+        v.extend_from_slice(t);
+        Some(v)
+    });
+    // Without the memory it stays as it is, only slower.
+    let Some(text) = text else { return };
+    let (anchor, caret, row) = selection_top(a.edit);
+    let top = unsafe { edit_query(EM_LINEINDEX, row, 0) }.max(0);
+    a.large = Some(Large::held(text));
+    layout();
+    restore((anchor as u64 * 2, caret as u64 * 2, top as u64 * 2));
 }
 
 /// The file isn't UTF-8 after all. Detection reads all of a small file, and
@@ -297,28 +322,11 @@ pub fn restore((anchor, caret, top): (u64, u64, u64)) {
 fn load(at: u64) -> bool {
     let Some(l) = cur() else { return false };
     let s = l.doc.s;
-    let size = section_size(s.enc);
-    let section = |l: &Large| sections::section(&l.doc.read(), s, at.clamp(s.body, s.len), size, LINE);
-    let mut got = section(l);
+    let mut got = section(&l.doc.read(), s, at);
     // A lock that has ended (a share that dropped, say) may be had again.
-    if got.is_none() && l.doc.locked() && l.doc.hold().is_ok() { got = section(l); }
-    if got.is_none() {
-        note(UNREADABLE);
-        // Word Wrap's new control: a part of what was loaded, as all of it takes too long.
-        if l.bytes.len() / 2 > size {
-            let had = Shape { enc: s.enc, body: l.from, len: l.to() };
-            let kept = |at: u64, n: usize| Some(l.bytes[(at - l.from) as usize..][..n].to_vec());
-            got = sections::section(&kept, had, at.clamp(had.body, had.len), size, LINE);
-        }
-    }
-    if l.dragging {
-        // The control takes some 14 us for each of the first thousand lines. No
-        // less than this, or `follow` loads again.
-        let rows = rows(view().1) as usize;
-        got = got.map(|g| sections::trim(g, at.clamp(s.body, s.len), 2 * rows, 3 * rows + 1, s.enc));
-    }
+    if got.is_none() && l.doc.locked() && l.doc.hold().is_ok() { got = section(&l.doc.read(), s, at); }
     match got {
-        None => false,
+        None => { note(UNREADABLE); false }
         Some((from, b)) if from == l.from && b == l.bytes => false,
         Some((from, b)) => { (l.from, l.bytes, l.line) = (from, b, None); true }
     }
@@ -384,7 +392,7 @@ pub fn follow() {
     let s = l.doc.s;
     if l.from > s.body && v.0 < 2 * rows || l.to() < s.len && last + 2 * rows >= unsafe { edit_query(EM_GETLINECOUNT, 0, 0) }
         // A lot has been pasted.
-        || l.bytes.len() > 2 * WRAPPED && l.bytes.len() > 2 * section_size(s.enc) {
+        || l.bytes.len() > 2 * SECTION && l.bytes.len() > 2 * section_size(s.enc) {
         let Some((anchor, caret, top)) = place(a.cur) else { return };
         if load(top) { return put(top, (anchor, caret)); }
     }
@@ -486,7 +494,6 @@ pub fn recentre(m: u32, w: WPARAM) {
     }
     let n = unsafe { GetWindowTextLengthW(a.edit) }.max(0) as usize;
     let at = l.unit(caret);
-    // Of a section's 64K characters, 16K are the least after the place it is loaded for.
     let near = n / 8;
     if !(l.from > l.doc.s.body && at < near || l.to() < l.doc.s.len && n - at < near) { return; }
     if load(caret) { put(top, (anchor, caret)); }
@@ -750,7 +757,6 @@ pub fn bar() {
 pub fn on_scroll(code: usize) {
     let a = app();
     let Some(l) = &mut a.large else { return };
-    let dragged = l.dragging;
     match code {
         SB_THUMBTRACK | SB_THUMBPOSITION => {
             let mut si = SCROLLINFO { cbSize: core::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_RANGE | SIF_PAGE | SIF_TRACKPOS, ..Default::default() };
@@ -767,8 +773,6 @@ pub fn on_scroll(code: usize) {
         // A line or a page: the control's own, which `message` sees.
         _ => { unsafe { send(a.edit, EM_SCROLL, code, 0) }; }
     }
-    // As much as usual again (`section_size`).
-    if dragged && cur().is_some_and(|l| !l.dragging) { reload(); }
 }
 
 /// Scroll byte `at`'s row to the top of the view, or the file's end to its bottom.

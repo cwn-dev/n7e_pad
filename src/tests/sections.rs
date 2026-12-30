@@ -69,7 +69,25 @@ fn a_section_starts_and_ends_at_lines() {
     }
 }
 
-/// What a scroll bar being dragged loads: some lines around the place, from line start to line start.
+/// A text held in memory is counted as a file of it would be.
+#[test]
+fn a_held_text_is_indexed_like_a_file() {
+    // Every text of up to 6 of these.
+    for n in 0..=6 {
+        for k in 0..3usize.pow(n) {
+            let t: Vec<u16> = (0..n).map(|i| [10, 13, 97][k / 3usize.pow(i) % 3]).collect();
+            let b: Vec<u8> = t.iter().flat_map(|c| c.to_le_bytes()).collect();
+            for step in [2, 4, 6, 100] {
+                let i = Mutex::new(Index::new(step));
+                scan(&read(&b), Shape { enc: Encoding::Utf16Le, body: 0, len: b.len() as u64 }, false, &i, &mut || true);
+                let (i, held) = (i.into_inner().unwrap(), index_of(&t, step));
+                assert_eq!((held.marks, held.total), (i.marks, i.total), "{t:?} {step}");
+            }
+        }
+    }
+}
+
+/// What the control is given: some lines around the place, from line start to line start.
 #[test]
 fn a_section_is_trimmed_to_whole_lines() {
     for (enc, eol) in ENCODINGS.into_iter().flat_map(|e| [(e, "\r\n"), (e, "\n"), (e, "\r")]) {
