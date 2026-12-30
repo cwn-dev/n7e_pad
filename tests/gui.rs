@@ -2714,6 +2714,21 @@ fn a_middle_click_closes_only_the_document_clicked() {
     wait_for("a.txt closed", || (pad.menu_items(SESSIONS_MENU).len() == 2).then_some(()));
     assert_eq!(pad.menu_items(SESSIONS_MENU), [("&1 b.txt".to_string(), true), ("&2 gone.txt".to_string(), false)]);
     pad.close_discarding();
+
+    // Taken off the list from before the one shown, whose place is then the one clicked.
+    std::fs::write(&file, session_bytes(&[(&gone, None, false), (&a, Some("unsaved"), true)])).unwrap();
+    let pad = inst.launch("", None);
+    pad.wait_visible();
+    pad.middle_click(0);
+    let (h, _) = pad.message_box();
+    pad.press(h, IDYES);
+    wait_for("taken off", || (!pad.has_message_box() && pad.menu_items(SESSIONS_MENU).len() == 1).then_some(()));
+    // Posted after any Close the click led to, so by then that has run.
+    pad.command_async(IDM_SELECTALL);
+    wait_for("Select All", || (pad.sel() == (0, 7)).then_some(()));
+    assert!(!pad.has_message_box(), "asked to save the one shown");
+    assert_eq!((pad.text().as_str(), pad.menu_items(SESSIONS_MENU)), ("unsaved", vec![("&1 a.txt *".to_string(), true)]));
+    pad.close_discarding();
 }
 
 /// A file only listed is one the window has open: Save As onto it is refused,

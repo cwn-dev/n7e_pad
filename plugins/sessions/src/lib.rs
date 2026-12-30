@@ -178,9 +178,11 @@ extern "C" fn on_command(id: u32) {
     st().closing_seen = false;
     if st().status_ours { show_report(&[]); }
     let h = host();
+    let n = (h.doc_count)(h.ctx);
     if (id as usize) < DOC_IDS { (h.switch_doc)(h.ctx, id as usize); }
-    // Not if it couldn't be loaded: another document is still shown.
-    if st().closing.take() == Some(id) && (h.doc_current)(h.ctx) == id as usize {
+    // Not if it couldn't be loaded: another document is still shown, and has its
+    // place if it was taken off the list.
+    if st().closing.take() == Some(id) && (h.doc_count)(h.ctx) == n && (h.doc_current)(h.ctx) == id as usize {
         unsafe { PostMessageW(st().main, WM_COMMAND, CMD_CLOSE as usize, 0) };
     }
 }
