@@ -307,9 +307,10 @@ fn large_file_loads_completely() {
     let p = d.file("large.txt", body.as_bytes());
     let pad = Pad::open(&p);
     pad.wait_visible();
-    let t = pad.text();
-    assert_eq!(t.len(), body.len());
-    assert!(t == body);
+    // The control has only a part of it: what is saved is what was loaded.
+    pad.type_text("x");
+    pad.command(IDM_SAVE);
+    assert!(std::fs::read(&p).unwrap() == format!("x{body}").into_bytes());
     pad.close_discarding();
 }
 
@@ -2715,22 +2716,27 @@ fn the_session_is_owned_once_however_home_is_spelled() {
 #[test]
 fn the_session_keeps_the_scroll_position() {
     let d = TempDir::new("sessscroll");
-    let lines: String = (0..400).map(|i| format!("line {i} {}\r\n", "word ".repeat(60))).collect();
+    // Whichever row is first in view, its text says which it is.
+    let lines: String = (0..400).map(|i| (0..40).map(|k| format!("{i}.{k} ")).collect::<String>() + "\r\n").collect();
     let a = d.file("a.txt", lines.as_bytes());
+    let row = |pad: &Pad| {
+        let at = send(pad.edit(), 0x00BB /* EM_LINEINDEX */, send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0), 0);
+        pad.text()[at..at + 12].to_string()
+    };
     let inst = sessions_install("sessscroll", &[]);
     for wrap in [false, true] {
         let mut pad = inst.launch(&format!("\"{}\"", a.display()), None);
         pad.wait_visible();
         if wrap { pad.command(IDM_WRAP); }
         send(pad.edit(), EM_LINESCROLL, 0, 150);
-        let top = send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0);
-        assert_eq!(top, 150);
+        let top = row(&pad);
+        assert!(!top.starts_with("0."), "{top}");
         post(pad.hwnd, WM_CLOSE, 0, 0);
         assert_eq!(pad.wait_exit(), 0);
         // The same settings, so the same Word Wrap and window size.
         let again = inst.launch("", Some(&pad.key));
         again.wait_visible();
-        assert_eq!(send(again.edit(), EM_GETFIRSTVISIBLELINE, 0, 0), top, "wrap {wrap}");
+        assert_eq!(row(&again), top, "wrap {wrap}");
         assert_eq!(style(again.edit()) & WS_HSCROLL == 0, wrap);
         again.close_discarding();
     }

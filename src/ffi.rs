@@ -160,7 +160,7 @@ extern "system" {
     pub fn GetModuleFileNameW(m: HINSTANCE, buf: *mut u16, n: u32) -> u32;
     pub fn GetCommandLineW() -> *const u16;
     pub fn GetACP() -> u32;
-    pub fn IsDBCSLeadByte(c: u8) -> BOOL;
+    pub fn IsDBCSLeadByteEx(cp: u32, c: u8) -> BOOL;
     pub fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *mut c_void, disp: u32, flags: u32, tmpl: HANDLE) -> HANDLE;
     pub fn ReadFile(h: HANDLE, buf: *mut u8, n: u32, read: *mut u32, ov: *mut c_void) -> BOOL;
     pub fn WriteFile(h: HANDLE, buf: *const u8, n: u32, written: *mut u32, ov: *mut c_void) -> BOOL;
@@ -180,6 +180,11 @@ extern "system" {
     pub fn WideCharToMultiByte(cp: u32, flags: u32, src: *const u16, n: i32, dst: *mut u8, cap: i32, def: *const u8, used: *mut BOOL) -> i32;
     pub fn GetTimeFormatEx(loc: *const u16, flags: u32, t: *const c_void, fmt: *const u16, out: *mut u16, n: i32) -> i32;
     pub fn GetDateFormatEx(loc: *const u16, flags: u32, t: *const c_void, fmt: *const u16, out: *mut u16, n: i32, cal: *const u16) -> i32;
+    pub fn GlobalAlloc(flags: u32, n: usize) -> *mut c_void;
+    pub fn GlobalFree(h: *mut c_void) -> *mut c_void;
+    pub fn GlobalLock(h: *mut c_void) -> *mut c_void;
+    pub fn GlobalSize(h: *mut c_void) -> usize;
+    pub fn GlobalUnlock(h: *mut c_void) -> BOOL;
     pub fn LocalLock(h: HANDLE) -> *mut u16;
     pub fn LocalUnlock(h: HANDLE) -> BOOL;
     pub fn GetFileAttributesW(name: *const u16) -> u32;
@@ -211,6 +216,7 @@ extern "system" {
                            parent: HWND, menu: HMENU, inst: HINSTANCE, param: *mut c_void) -> HWND;
     pub fn DefWindowProcW(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT;
     pub fn CallWindowProcW(p: usize, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT;
+    pub fn PeekMessageW(msg: *mut MSG, h: HWND, a: u32, b: u32, remove: u32) -> BOOL;
     pub fn GetMessageW(msg: *mut MSG, h: HWND, a: u32, b: u32) -> BOOL;
     pub fn TranslateMessage(msg: *const MSG) -> BOOL;
     pub fn DispatchMessageW(msg: *const MSG) -> LRESULT;
@@ -255,6 +261,11 @@ extern "system" {
     pub fn GetDoubleClickTime() -> u32;
     pub fn RegisterWindowMessageW(s: *const u16) -> u32;
     pub fn IsClipboardFormatAvailable(f: u32) -> BOOL;
+    pub fn OpenClipboard(h: HWND) -> BOOL;
+    pub fn EmptyClipboard() -> BOOL;
+    pub fn GetClipboardData(f: u32) -> *mut c_void;
+    pub fn SetClipboardData(f: u32, h: *mut c_void) -> *mut c_void;
+    pub fn CloseClipboard() -> BOOL;
     pub fn GetDlgItem(h: HWND, id: i32) -> HWND;
     pub fn GetDlgItemInt(h: HWND, id: i32, ok: *mut BOOL, signed: BOOL) -> u32;
     pub fn SetDlgItemInt(h: HWND, id: i32, v: u32, signed: BOOL) -> BOOL;
@@ -398,6 +409,7 @@ pub const VK_MENU: usize = 0x12;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
 pub const WM_IME_COMPOSITION: u32 = 0x010F;
+pub const GCS_RESULTSTR: isize = 0x0800;
 pub const WM_IME_CHAR: u32 = 0x0286;
 pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_DROPFILES: u32 = 0x0233;
@@ -532,6 +544,8 @@ pub const CF_SCREENFONTS: u32 = 1;
 pub const CF_INITTOLOGFONTSTRUCT: u32 = 0x40;
 pub const CF_NOVERTFONTS: u32 = 0x0100_0000;
 pub const CF_UNICODETEXT: u32 = 13;
+pub const GMEM_MOVEABLE: u32 = 2;
+pub const MK_SHIFT: usize = 4;
 
 pub const FR_DOWN: u32 = 1;
 pub const FR_MATCHCASE: u32 = 4;

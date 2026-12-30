@@ -1,7 +1,7 @@
 //! `sections.rs` against the same file read and decoded whole. The property
 //! tests cut small files every few bytes, so every boundary case comes up.
 
-use super::fuzz::{iters, rng};
+use super::fuzz::{iters, rng, CODE_PAGES};
 use super::Rng;
 use crate::logic;
 use crate::pieces::Pieces;
@@ -38,11 +38,18 @@ fn index(b: &[u8], s: Shape, step: usize) -> Index {
 }
 
 /// Random text: many line breaks of every kind, or few; characters of one to
-/// four UTF-8 bytes (ANSI ones only for ANSI).
+/// four UTF-8 bytes (ANSI ones, on one code page or another, for ANSI).
 fn text(r: &mut Rng, enc: Encoding, max: usize) -> String {
     let breaks = r.pick(&[2, 5, 40]);
-    let chars: &[char] = if enc == Encoding::Ansi { &['a', 'b', ' ', 'é', '\t'] } else { &['a', 'b', ' ', 'é', '中', '😀', '\u{FEFF}', 'A'] };
+    let chars: &[char] = if enc == Encoding::Ansi { &['a', 'b', ' ', 'é', '\t', '中', '中', '表', 'め'] } else { &['a', 'b', ' ', 'é', '中', '😀', '\u{FEFF}', 'A'] };
     (0..r.below(max + 1)).map(|_| if r.chance(breaks) { r.pick(&['\r', '\n', '\n']) } else { r.pick(chars) }).collect()
+}
+
+/// Any bytes are ANSI text: halves of characters where they don't belong.
+fn any_ansi(r: &mut Rng, max: usize) -> (Vec<u8>, Shape) {
+    let b: Vec<u8> = (0..r.below(max + 1)).map(|_| r.pick(&[b'a', b'@', 0, 0x82, 0x82, 0xE1, 0xE1, 0xC4, 0xFE, 0x80, 0xFF, 13, 10])).collect();
+    let s = Shape { enc: Encoding::Ansi, body: 0, len: b.len() as u64 };
+    (b, s)
 }
 
 #[test]
@@ -59,6 +66,45 @@ fn a_section_starts_and_ends_at_lines() {
         let (from, part) = section(&read(&b), s, s.len, 256, 64).unwrap();
         assert_eq!(from + part.len() as u64, s.len);
         assert_eq!(section(&read(&b), s, s.body, 1 << 20, 64).unwrap(), (s.body, b[s.body as usize..].to_vec()));
+    }
+}
+
+/// A text held in memory is counted as a file of it would be.
+#[test]
+fn a_held_text_is_indexed_like_a_file() {
+    // Every text of up to 6 of these.
+    for n in 0..=6 {
+        for k in 0..3usize.pow(n) {
+            let t: Vec<u16> = (0..n).map(|i| [10, 13, 97][k / 3usize.pow(i) % 3]).collect();
+            let b: Vec<u8> = t.iter().flat_map(|c| c.to_le_bytes()).collect();
+            for step in [2, 4, 6, 100] {
+                let i = Mutex::new(Index::new(step));
+                scan(&read(&b), Shape { enc: Encoding::Utf16Le, body: 0, len: b.len() as u64 }, false, &i, &mut || true);
+                let (i, held) = (i.into_inner().unwrap(), index_of(&t, step));
+                assert_eq!((held.marks, held.total), (i.marks, i.total), "{t:?} {step}");
+            }
+        }
+    }
+}
+
+/// What the control is given: some lines around the place, from line start to line start.
+#[test]
+fn a_section_is_trimmed_to_whole_lines() {
+    for (enc, eol) in ENCODINGS.into_iter().flat_map(|e| [(e, "\r\n"), (e, "\n"), (e, "\r")]) {
+        let (b, s) = file(&(0..100).map(|i| format!("{i:02}{eol}")).collect::<String>(), enc);
+        let (all, size) = ((s.body, b[s.body as usize..].to_vec()), (b.len() - s.body as usize) / 100);
+        let lines = |a: usize, b: usize| (s.body + (a * size) as u64, all.1[a * size..b * size].to_vec());
+        for k in 0..size {
+            // Anywhere in line 50, but between its CR and LF as much as in it.
+            let k = (k / width(enc) * width(enc)) as u64;
+            assert_eq!(trim(all.clone(), s.body + 50 * size as u64 + k, 3, 4, enc), lines(47, 55), "{enc:?} {eol:?} {k}");
+        }
+        assert_eq!(trim(all.clone(), s.body, 3, 4, enc), lines(0, 5), "{enc:?} {eol:?}");
+        assert_eq!(trim(all.clone(), s.body + 98 * size as u64, 3, 4, enc), lines(95, 100), "{enc:?} {eol:?}");
+        assert_eq!(trim(all.clone(), s.body + 50 * size as u64, 100, 100, enc), all, "{enc:?} {eol:?}");
+        // One long line has no less to be cut to.
+        let one = (s.body, all.1[..2 * width(enc)].to_vec());
+        assert_eq!(trim(one.clone(), s.body + width(enc) as u64, 0, 0, enc), one);
     }
 }
 
@@ -118,8 +164,9 @@ fn the_scan_checks_utf8() {
 fn fuzz_sections() {
     let mut r = rng("fuzz_sections");
     for _ in 0..iters() {
+        text::ACP.set(r.pick(&CODE_PAGES));
         let enc = r.pick(&ENCODINGS);
-        let (b, s) = file(&text(&mut r, enc, 200), enc);
+        let (b, s) = if enc == Encoding::Ansi && r.chance(3) { any_ansi(&mut r, 200) } else { file(&text(&mut r, enc, 200), enc) };
         let all = whole(&b, s);
         let at = s.body + r.below((s.len - s.body) as usize + 1) as u64;
         let line = 4 * (1 + r.below(8));
@@ -146,7 +193,8 @@ fn fuzz_positions_in_any_bytes() {
     let mut r = rng("fuzz_positions_in_any_bytes");
     for _ in 0..iters() {
         let b: Vec<u8> = (0..r.below(30)).map(|_| r.pick(&[b'a', 0, 0x80, 0xBF, 0xC3, 0xA9, 0xE4, 0xB8, 0xAD, 0xF0, 0x9F, 0x98, 0xED, 0xF4, 0xFF, 10])).collect();
-        for enc in [Encoding::Ansi, Encoding::Utf8] {
+        for (enc, cp) in [(Encoding::Ansi, 0), (Encoding::Utf8, 0), (Encoding::Ansi, r.pick(&CODE_PAGES)), (Encoding::Ansi, 65001)] {
+            text::ACP.set(cp);
             let n = text::decode_part(&b, enc).len();
             assert_eq!(units(&b, enc), n);
             assert_eq!(byte_at(&b, n, enc), b.len(), "{enc:?} {b:X?}");
@@ -158,12 +206,35 @@ fn fuzz_positions_in_any_bytes() {
     }
 }
 
+/// On a double-byte code page any place in any bytes gives the character it is
+/// in, as walking there from the start does.
+#[test]
+fn fuzz_double_byte_boundaries() {
+    let mut r = rng("fuzz_double_byte_boundaries");
+    for _ in 0..iters() {
+        text::ACP.set(r.pick(&CODE_PAGES[2..]));
+        let (b, s) = any_ansi(&mut r, 300);
+        let mut starts = vec![0];
+        while let Some(&i) = starts.last().filter(|&&i| i < b.len()) { starts.push(i + byte_at(&b[i..], 1, s.enc)); }
+        let i = r.below(b.len() + 1);
+        let k = starts.partition_point(|&k| k <= i) - 1;
+        assert_eq!(boundary(&read(&b), s, i as u64), Some(starts[k] as u64), "{i} of {b:X?}");
+        // Not between a CR and an LF either, unless that CR is half a character.
+        let split = k > 0 && b[starts[k]..].first() == Some(&10) && b[starts[k - 1]..starts[k]] == [13];
+        let from = starts[r.below(k + 1)].min(if split { starts[k - 1] } else { usize::MAX });
+        assert_eq!(from + char_start(&b[from..], i - from, s.enc), starts[k - split as usize], "{i} of {b:X?} from {from}");
+        text::ACP.set(65001);
+        assert_eq!(char_start("中😀é".as_bytes(), i.min(9), s.enc), char_start("中😀é".as_bytes(), i.min(9), Encoding::Utf8));
+    }
+}
+
 /// The index gives the line of any place, and the start of any line, that
 /// counting from the top gives. (`tests/document.rs` has the same with edits.)
 #[test]
 fn fuzz_index() {
     let mut r = rng("fuzz_index");
     for _ in 0..iters() {
+        text::ACP.set(r.pick(&CODE_PAGES));
         let enc = r.pick(&ENCODINGS);
         let (b, s) = file(&text(&mut r, enc, 120), enc);
         let all = whole(&b, s);
@@ -187,8 +258,9 @@ fn fuzz_index() {
 fn fuzz_hunt() {
     let mut r = rng("fuzz_hunt");
     for _ in 0..iters() {
+        text::ACP.set(r.pick(&CODE_PAGES));
         let enc = r.pick(&ENCODINGS);
-        let (b, s) = file(&text(&mut r, enc, 150), enc);
+        let (b, s) = if enc == Encoding::Ansi && r.chance(3) { any_ansi(&mut r, 150) } else { file(&text(&mut r, enc, 150), enc) };
         let all = whole(&b, s);
         // A piece of the text, or something else.
         let p: Vec<u16> = if all.is_empty() || r.chance(4) { "ab".encode_utf16().collect() } else {

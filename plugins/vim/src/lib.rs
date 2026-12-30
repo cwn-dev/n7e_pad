@@ -2,13 +2,16 @@
 //!
 //! `engine.rs` is the editor-independent Vim state machine. This file adapts
 //! it to the host API: it turns edit-control messages into keys, feeds them to
-//! the engine and carries out the `Effect`s it returns.
+//! the engine and carries out the `Effect`s it returns. In a large file, of
+//! which the host has only a part loaded, `far.rs` is between the two.
 
 mod engine;
+mod far;
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use engine::{Ctx, Effect, Mode, Scroll, Vim};
+use far::{Doc, Far, Hit};
 use n7e_plugin_api::msg::*;
 use n7e_plugin_api::*;
 
@@ -38,6 +41,7 @@ const GMEM_MOVEABLE: u32 = 2;
 struct State {
     host: &'static HostApi,
     vim: Vim,
+    far: Far,
     /// The status last sent (text, prompt), so an unchanged one isn't resent.
     shown: (String, bool),
     /// What the vimrc asks of the host, for the first document: host
@@ -77,7 +81,7 @@ pub unsafe extern "C" fn n7e_plugin_init(host: *const HostApi, api_version: u32)
     if host.version != API_VERSION || (host.size as usize) < core::mem::size_of::<HostApi>() { return core::ptr::null(); }
     let mut vim = Vim::new();
     let vimrc = vim.source(&vimrc().unwrap_or_default());
-    *STATE.0.get() = Some(State { host, vim, shown: (String::new(), false), vimrc });
+    *STATE.0.get() = Some(State { host, vim, far: Far::default(), shown: (String::new(), false), vimrc });
     &PLUGIN
 }
 
@@ -103,6 +107,51 @@ fn set_selection(anchor: usize, caret: usize) { (st().host.set_selection)(ctx(),
 fn call_edit(m: u32, w: usize, l: isize) -> isize { (st().host.call_edit)(ctx(), m, w, l) }
 /// The document; valid until the text changes or the callback returns.
 fn text<'a>() -> &'a [u16] { unsafe { (st().host.text)(ctx()).as_slice() } }
+
+/// A large document, shown a part at a time: where its text and selection are.
+fn places() -> Option<Places> {
+    let mut p = Places { size: core::mem::size_of::<Places>() as u32, ..Default::default() };
+    (st().host.places)(ctx(), &mut p).then_some(p)
+}
+
+/// `far.rs`'s document: the host's.
+struct Large;
+
+impl Doc for Large {
+    fn text(&self) -> &[u16] { text() }
+    fn places(&self) -> Places { places().unwrap_or_default() }
+    fn reach(&mut self, from: u64, to: u64) -> bool { (st().host.reach)(ctx(), from, to) }
+    fn place_at(&self, i: usize) -> u64 { (st().host.place_at)(ctx(), i) }
+    fn index_at(&self, place: u64) -> usize { (st().host.index_at)(ctx(), place) }
+    fn select(&mut self, anchor: u64, caret: u64) { (st().host.select_places)(ctx(), anchor, caret) }
+    fn line_at(&self, place: u64) -> Option<usize> { Some((st().host.line_at)(ctx(), place)).filter(|&n| n != usize::MAX) }
+    fn line_place(&self, line: usize) -> Option<u64> { Some((st().host.line_place)(ctx(), line)).filter(|&p| p != u64::MAX) }
+    fn searching(&mut self, percent: u32) -> bool { (st().host.searching)(ctx(), percent) }
+    fn replace_all(&mut self, from: u64, to: u64, find: &mut dyn FnMut(&[u16], usize, bool) -> Hit) -> Option<(u64, u64)> {
+        /// `find`, and its last text, for the host's calls: only while `replace_all` runs.
+        static mut FIND: Option<(*mut dyn FnMut(&[u16], usize, bool) -> Hit, Vec<u16>)> = None;
+        extern "C" fn ask(q: *const FindQuery, r: *mut FindResult) -> u32 {
+            let (q, r) = unsafe { (&*q, &mut *r) };
+            let Some((find, with)) = (unsafe { &mut *(&raw mut FIND) }) else { return FIND_NONE };
+            match unsafe { (**find)(q.text.as_slice(), q.from, q.flags & FIND_PARTIAL != 0) } {
+                Hit::At(s, e, new) => {
+                    *with = new;
+                    (r.start, r.end, r.text) = (s, e, Utf16::new(with));
+                    FIND_FOUND
+                }
+                Hit::More(s) => { r.start = s; FIND_MORE }
+                Hit::No => FIND_NONE,
+            }
+        }
+        let (mut last, mut refused) = (0, false);
+        // Its lifetime is this call's.
+        let find: *mut dyn FnMut(&[u16], usize, bool) -> Hit = unsafe { core::mem::transmute(find) };
+        unsafe { *(&raw mut FIND) = Some((find, Vec::new())) };
+        let n = (st().host.replace_all)(ctx(), from, to, ask, &mut last, &mut refused);
+        unsafe { *(&raw mut FIND) = None };
+        (!refused).then_some((n, last))
+    }
+}
 
 // ---------------------------------------------------------------- clipboard (`"+`, `"*`)
 
@@ -181,12 +230,14 @@ fn message(m: u32, w: usize, l: isize) -> Option<isize> {
         }
         WM_LBUTTONUP => {
             let r = call_edit(m, w, l);
-            let (s, e) = selection();
-            if s != e {
-                let c = caret();
+            let ((s, e), mut c) = (selection(), caret());
+            let mut anchor = if c == s { e } else { s };
+            // Its ends may be in other parts: `Far` then goes by the places.
+            if let Some(p) = places() { (anchor, c) = (p.anchor as usize, p.caret as usize); }
+            if anchor != c {
                 let v = &mut st().vim;
                 let before = v.mode;
-                v.mouse_select(if c == s { e } else { s }, c);
+                v.mouse_select(anchor, c);
                 refresh(Some(before));
             }
             Some(r)
@@ -214,17 +265,18 @@ fn key(k: u16) -> bool {
     let outer = !st().vim.replaying;
     let out = if before == Mode::Insert && k != engine::ESC && st().vim.cmdline.is_none() {
         // Typing: the engine only records the key, so ask the host for nothing.
-        st().vim.feed(k, &Ctx { t: &[], caret: 0, nl: &[], page: 1, clip: &clipboard })
+        st().vim.feed(k, &Ctx { t: (&[][..]).into(), caret: 0, nl: &[], page: 1, clip: &clipboard })
     } else {
         st().vim.expandtab = (h.tabs_to_spaces)(h.ctx);
-        let mut lines = 0;
-        (h.first_line)(h.ctx, &mut lines);
-        st().vim.part = lines > 0;
         let nl = unsafe { (h.line_ending)(h.ctx).as_slice() };
-        let (t, c, (s, e)) = (text(), caret(), selection());
-        st().vim.follow_selection(t, if c == s { e } else { s }, c);
-        let ctx = Ctx { t, caret: c, nl, page: (h.visible_lines)(h.ctx).max(1), clip: &clipboard };
-        st().vim.feed(k, &ctx)
+        let page = (h.visible_lines)(h.ctx).max(1);
+        if places().is_some() {
+            st().far.feed(&mut st().vim, &mut Large, k, nl, page, &clipboard)
+        } else {
+            let (t, c, (s, e)) = (text().into(), caret(), selection());
+            st().vim.follow_selection(t, if c == s { e } else { s }, c);
+            st().vim.feed(k, &Ctx { t, caret: c, nl, page, clip: &clipboard })
+        }
     };
     // One command, one undo step; an insert or a replace keeps its group open until Esc.
     let typing = |m| matches!(m, Mode::Insert | Mode::Replace);
@@ -244,6 +296,7 @@ fn key(k: u16) -> bool {
 fn apply(e: Effect) -> bool {
     let h = st().host;
     let c = h.ctx;
+    let Some(e) = st().far.apply(&mut st().vim, &mut Large, e) else { return true };
     match e {
         Effect::Edit(s, e, t) => {
             let n = text().len();
@@ -277,16 +330,9 @@ fn apply(e: Effect) -> bool {
             let shown = unsafe { SendMessageW((h.edit_window)(c), RegisterWindowMessageA(LINE_NUMBERS_MSG.as_ptr()), flags, 0) };
             if shown == 0 && flags != 0 { st().vim.msg = "Line numbers need plugins\\lines.dll".into(); }
         }
-        Effect::Line(n) => {
-            let visual = matches!(st().vim.mode, Mode::Visual | Mode::VisualLine);
-            let at = (h.load_line)(c, n, visual);
-            if at != usize::MAX {
-                let (c, (s, e)) = (caret(), selection());
-                let (anchor, caret) = st().vim.at_line(text(), at, if c == s { e } else { s });
-                set_selection(anchor, caret);
-            }
-        }
         Effect::Clip(t) => set_clipboard(&t),
+        // `Far` did these.
+        Effect::Line(_) | Effect::Find(_) | Effect::Show | Effect::Swap | Effect::Substitute { .. } => {}
     }
     true
 }

@@ -7,6 +7,8 @@
 //! - `v1`: loads, with a `PluginApi` as small as before `on_command` was added.
 //! - anything else: loads, and turns every typed `!` into `?`, so a test can
 //!   see that messages reach a plugin and that plugins run in load order.
+//!   A typed `^` puts "all" in place of what `HostApi::text` gives, as a
+//!   plugin would that has never heard of large files.
 
 use n7e_plugin_api::msg::WM_CHAR;
 use n7e_plugin_api::*;
@@ -49,6 +51,14 @@ extern "C" fn on_message(m: u32, w: usize, _l: isize, result: *mut isize) -> boo
     if m == WM_CHAR && w == b'!' as usize {
         let h = unsafe { &*HOST };
         (h.call_edit)(h.ctx, WM_CHAR, b'?' as usize, 0);
+        unsafe { *result = 0 };
+        return true;
+    }
+    if m == WM_CHAR && w == b'^' as usize {
+        let h = unsafe { &*HOST };
+        let n = (h.text)(h.ctx).len;
+        let all: Vec<u16> = "all".encode_utf16().collect();
+        (h.replace)(h.ctx, 0, n, Utf16::new(&all));
         unsafe { *result = 0 };
         return true;
     }

@@ -55,11 +55,41 @@ fn last_line_start(b: &[u8], from: usize, to: usize, enc: Encoding) -> Option<us
     (from.div_ceil(w)..=to / w).rev().map(|k| k * w).find(|&i| starts_line(b, i, enc))
 }
 
-/// `i`, or the start of the character (or CR LF pair) it is inside of.
-/// shortcut: a double-byte ANSI character (Japanese, Chinese or Korean
-/// Windows) may be cut in two, in a line longer than `LINE` only; walk from
-/// the line's start if that ever shows.
+/// `i`, or the byte before it if that is the first half of a double-byte ANSI
+/// character (Japanese, Chinese or Korean Windows) that `i` is the other half
+/// of; `b` starts with a whole one. Many bytes can be either half. But one that
+/// can't be a first half ends a character, and those between it and `i` go in pairs.
+fn pair_start(b: &[u8], i: usize) -> usize { if is_half(b.get(i)) { i - (firsts(&b[..i]) & 1) } else { i } }
+
+/// Whether `c` is the second half of a character if a first half is before it: Windows takes any byte but a NUL for one.
+fn is_half(c: Option<&u8>) -> bool { c.is_some_and(|&c| c != 0) }
+
+/// How many bytes at the end of `b` could all be first halves.
+fn firsts(b: &[u8]) -> usize { b.iter().rev().take_while(|&&c| text::is_lead_byte(c)).count() }
+
+/// `at`, or the byte before it, so that no character is cut there: where to
+/// read from for a `b` that `char_start` can work with. (In other encodings
+/// than ANSI it needs no such start.) None if the file can't be read.
+/// shortcut: Chinese or Korean text with no line break, space or ASCII is read
+/// back to its start each time; remember the last boundary if one of hundreds
+/// of MB ever turns up.
+pub fn boundary(read: Read, s: Shape, at: u64) -> Option<u64> {
+    if s.enc != Encoding::Ansi || !is_half(read(at, 1)?.first()) { return Some(at); }
+    let (mut lo, mut most) = (at, 64);
+    while lo > s.body {
+        let n = most.min(lo - s.body);
+        let k = firsts(&read(lo - n, n as usize).filter(|b| b.len() as u64 == n)?) as u64;
+        lo -= k;
+        if k < n { break; }
+        most = (most * 4).min(1 << 20);
+    }
+    Some(at - ((at - lo) & 1))
+}
+
+/// `i`, or the start of the character (or CR LF pair) it is inside of. In
+/// ANSI, `b` starts at a `boundary`.
 pub fn char_start(b: &[u8], i: usize, enc: Encoding) -> usize {
+    let enc = if enc == Encoding::Ansi && text::acp_is_utf8() { Encoding::Utf8 } else { enc };
     let w = width(enc);
     let mut i = i / w * w;
     let at = |i: usize| unit(b, i, enc);
@@ -67,10 +97,11 @@ pub fn char_start(b: &[u8], i: usize, enc: Encoding) -> usize {
         Encoding::Utf8 | Encoding::Utf8Bom => for _ in 0..3 {
             if i > 0 && at(i).is_some_and(|c| c & 0xC0 == 0x80) { i -= 1; }
         },
-        Encoding::Ansi => {}
+        Encoding::Ansi => i = pair_start(b, i),
         _ => if i > 0 && at(i).is_some_and(|c| c & 0xFC00 == 0xDC00) && at(i - w).is_some_and(|c| c & 0xFC00 == 0xD800) { i -= w; },
     }
-    if i > 0 && at(i) == Some(LF) && at(i - w) == Some(CR) { i -= w; }
+    // A CR after a first half is the rest of a character, if not a valid one.
+    if i > 0 && at(i) == Some(LF) && at(i - w) == Some(CR) && (enc != Encoding::Ansi || pair_start(b, i - w) == i - w) { i -= w; }
     i
 }
 
@@ -84,10 +115,12 @@ pub fn units(b: &[u8], enc: Encoding) -> usize {
 pub fn byte_at(b: &[u8], u: usize, enc: Encoding) -> usize {
     if width(enc) == 2 { return (u * 2).min(b.len()); }
     if b[..u.min(b.len())].is_ascii() { return u.min(b.len()); }
+    // A unit is 3 bytes at most. Without this the loop below checks all of `b`, whatever `u` is.
+    let b = &b[..b.len().min(u * 3 + 4)];
     let (mut i, mut n) = (0, 0);
     if enc == Encoding::Ansi && !text::acp_is_utf8() {
         while n < u && i < b.len() {
-            i += if text::is_lead_byte(b[i]) && i + 1 < b.len() { 2 } else { 1 };
+            i += if text::is_lead_byte(b[i]) && is_half(b.get(i + 1)) { 2 } else { 1 };
             n += 1;
         }
         return i;
@@ -143,10 +176,22 @@ pub fn section(read: Read, s: Shape, at: u64, size: usize, line: usize) -> Optio
     Some((base + from as u64, b[from..to].to_vec()))
 }
 
+/// Of a section, only the line that byte `at` is in, `before` lines above it
+/// and `after` below.
+pub fn trim((from, mut b): (u64, Vec<u8>), at: u64, before: usize, after: usize, enc: Encoding) -> (u64, Vec<u8>) {
+    let (w, at) = (width(enc), (at.saturating_sub(from) as usize).min(b.len()));
+    let start = |i: &usize| starts_line(&b, *i, enc);
+    let lo = (w..=at / w * w).rev().step_by(w).filter(start).nth(before).unwrap_or(0);
+    let hi = (at / w * w + w..b.len()).step_by(w).filter(start).nth(after).unwrap_or(b.len());
+    b.truncate(hi);
+    b.drain(..lo);
+    (from + lo as u64, b)
+}
+
 /// `lo..hi` with up to `more` bytes either side, and where that starts.
 fn around(read: Read, s: Shape, lo: u64, hi: u64, more: usize) -> Option<(u64, Vec<u8>)> {
     // Even for UTF-16, as `body` is: 0 or its byte order mark's 2.
-    let base = (lo.saturating_sub(more as u64) & !1).max(s.body);
+    let base = boundary(read, s, (lo.saturating_sub(more as u64) & !1).max(s.body))?;
     // 4: at least a character past `hi`, to see whether it cuts one.
     let n = ((hi + more as u64 + 4).min(s.len) - base) as usize;
     let b = read(base, n)?;
@@ -202,6 +247,26 @@ impl Index {
         let n = at.div_ceil(self.step as u64).min(self.marks.len() as u64) as usize;
         Index { marks: self.marks[..n].to_vec(), ..Index::new(self.step) }
     }
+}
+
+/// What `scan` makes of a text held in memory, many times as fast.
+pub fn index_of(t: &[u16], step: usize) -> Index {
+    let (mut i, mut total) = (Index::new(step), 0);
+    for from in (0..t.len()).step_by(step / 2) {
+        i.marks.push(total);
+        let to = (from + step / 2).min(t.len());
+        // Sums of 16 bits, over few enough not to overflow, are what the compiler does many at a time.
+        for a in (from..to).step_by(1 << 15) {
+            let b = (a + (1 << 15)).min(to);
+            // A CR before an LF is counted with that.
+            let after = &t[a + 1..(b + 1).min(t.len())];
+            total += t[a..b].iter().map(|&c| (c == LF) as u16).sum::<u16>() as u64;
+            total += t[a..b].iter().zip(after).map(|(&c, &n)| ((c == CR) & (n != LF)) as u16).sum::<u16>() as u64;
+        }
+    }
+    total += (t.last() == Some(&CR)) as u64;
+    i.total = Some(total);
+    i
 }
 
 /// Read the whole file, `step` bytes at a time (an even number), into

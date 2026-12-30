@@ -12,6 +12,7 @@
 //! step is kept even when it alone is over the limit (Replace All in a big
 //! file), so the last change can always be undone.
 
+use crate::pieces::State;
 use std::collections::VecDeque;
 
 /// Steps kept at most.
@@ -51,13 +52,28 @@ impl Edit {
     fn units(&self) -> usize { self.removed.len() + self.inserted.len() }
 }
 
+/// What a step keeps of a change.
+#[derive(Debug)]
+pub enum Change {
+    Text(Edit),
+    /// Where that text is too long to keep, in a document on disk: all of it
+    /// as it was, or, once undone, as it is with the change. Exchanging the
+    /// two undoes and redoes it (`large::undo_redo`).
+    Whole(State),
+}
+
+impl Change {
+    fn units(&self) -> usize { match self { Change::Text(e) => e.units(), Change::Whole(s) => s.units() } }
+    pub fn text(&self) -> Option<&Edit> { if let Change::Text(e) = self { Some(e) } else { None } }
+}
+
 /// One undo step: its edits in the order they were made, and the selection
 /// before the first and after the last, as given to `EM_SETSEL`: (anchor,
 /// caret) for a plugin's edit (`h_replace`, then its `set_selection`) and Tab
 /// on lines, (start, end) for the rest.
 #[derive(Debug)]
 pub struct Step {
-    pub edits: Vec<Edit>,
+    pub edits: Vec<Change>,
     pub sel_before: (usize, usize),
     pub sel_after: (usize, usize),
     kind: Kind,
@@ -66,7 +82,7 @@ pub struct Step {
 }
 
 impl Step {
-    fn units(&self) -> usize { self.edits.iter().map(Edit::units).sum() }
+    fn units(&self) -> usize { self.edits.iter().map(Change::units).sum() }
 }
 
 pub struct History {
@@ -161,6 +177,14 @@ impl History {
         self.group_started = false;
     }
 
+    pub fn in_group(&self) -> bool { self.group }
+
+    /// Typing goes on in the last step.
+    pub fn reopen(&mut self) {
+        if self.done < self.steps.len() { return; }
+        if let Some(s) = self.steps.back_mut() { s.open = true; }
+    }
+
     /// The last change selected `sel` once made (Tab on lines, a plugin's
     /// `set_selection`): redo gives that back. Only while it can't be redone.
     pub fn set_sel_after(&mut self, sel: (usize, usize)) {
@@ -172,8 +196,13 @@ impl History {
     /// True if it began a new step, false if it joined the last one.
     pub fn record(&mut self, e: Edit, kind: Kind, sel_before: (usize, usize), sel_after: (usize, usize)) -> bool {
         if e.removed.is_empty() && e.inserted.is_empty() { return false; }
+        self.record_change(Change::Text(e), kind, sel_before, sel_after)
+    }
+
+    pub fn record_change(&mut self, c: Change, kind: Kind, sel_before: (usize, usize), sel_after: (usize, usize)) -> bool {
         self.drop_redo();
-        let new_step = match self.join(e, kind) {
+        let c = match c { Change::Text(e) => self.join(e, kind).map(Change::Text), c => Some(c) };
+        let new_step = match c {
             None => false,
             Some(e) => {
                 self.units += e.units();
@@ -194,12 +223,53 @@ impl History {
         new_step
     }
 
+    /// Give `f` the document that change `k` of step `i` holds, if it does, to exchange.
+    pub fn exchange(&mut self, i: usize, k: usize, f: impl FnOnce(&mut State) -> bool) -> bool {
+        let Change::Whole(s) = &mut self.steps[i].edits[k] else { return false };
+        let was = s.units();
+        let done = f(s);
+        self.units = self.units - was + s.units();
+        done
+    }
+
+    /// The document is getting another base (a save): `f` gives what each
+    /// `Change::Whole` is on that. A step with one that has none, and those
+    /// past it, can't be got to any more.
+    pub fn carry(&self, mut f: impl FnMut(&State) -> Option<State>) -> Vec<Option<State>> {
+        self.wholes().map(|x| f(x)).collect()
+    }
+
+    fn wholes(&self) -> impl Iterator<Item = &State> {
+        self.steps.iter().flat_map(|s| &s.edits).filter_map(|c| if let Change::Whole(s) = c { Some(s) } else { None })
+    }
+
+    /// It has it: `to` is what `carry` gave. True if steps had to go.
+    pub fn rebase(&mut self, to: Vec<Option<State>>) -> bool {
+        let (mut to, mut lost) = (to.into_iter(), Vec::new());
+        for (i, s) in self.steps.iter_mut().enumerate() {
+            for c in &mut s.edits {
+                let Change::Whole(s) = c else { continue };
+                match to.next().flatten() { Some(new) => *s = new, None => lost.push(i) }
+            }
+        }
+        if let Some(&i) = lost.iter().find(|&&i| i >= self.done) { self.steps.truncate(i); }
+        if let Some(&i) = lost.iter().rfind(|&&i| i < self.done) {
+            self.steps.drain(..=i);
+            self.done -= i + 1;
+            self.saved = self.saved.and_then(|s| s.checked_sub(i + 1));
+            self.group_started = false;
+        }
+        self.saved = self.saved.filter(|&s| s <= self.steps.len());
+        self.units = self.steps.iter().map(Step::units).sum();
+        !lost.is_empty()
+    }
+
     /// Fold `e` into the last edit if it carries straight on from it (in a
     /// group, if it touches the text that edit left); otherwise hand it back.
     fn join(&mut self, e: Edit, kind: Kind) -> Option<Edit> {
         let group = self.group && self.group_started;
         let Some(step) = self.steps.back_mut() else { return Some(e) };
-        let last = step.edits.last_mut().unwrap();
+        let Some(Change::Text(last)) = step.edits.last_mut() else { return Some(e) };
         let end = last.pos + last.inserted.len();
         let joins = if group {
             // So typing, Backspace and the like in a group stay one edit, which

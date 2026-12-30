@@ -237,11 +237,73 @@ pub struct HostApi {
     /// In such a document, change the section to the one holding line `line` of
     /// all of it (from 0; past the last, the last) and return where that line
     /// starts in the new `text`. The caret goes there if the section changed;
-    /// with `extend` the selection's anchor stays, as far as it is still
-    /// loaded. `usize::MAX`, with nothing changed, if it is all loaded or
+    /// with `extend` the selection's anchor stays. `usize::MAX`, with nothing changed, if it is all loaded or
     /// the line can't be found (yet): the user has been told why. (Added
     /// later than `first_line`: check `size`.)
     pub load_line: extern "C" fn(ctx: *mut c_void, line: usize, extend: bool) -> usize,
+    // ---- all of such a document (added later still: check `size`), in
+    // *places*: byte offsets, the same whatever is loaded. A place is only
+    // good until the document changes before it. What a plugin does here is
+    // refused, and the user told why, as `replace` is; nothing then changes.
+    /// Fill in where `text` and the selection are in the document. False,
+    /// leaving `*places` alone, if all of it is loaded, or there is no such
+    /// document any more: then the rest of these functions do nothing.
+    /// It also says that the plugin knows that the document goes on where
+    /// `text` ends, so until its callback returns `replace` leaves it to the
+    /// plugin not to take that for the end of a line, or of the document.
+    pub places: extern "C" fn(ctx: *mut c_void, places: *mut Places) -> bool,
+    /// Work on other text than what the control has: until the callback
+    /// returns, or another `reach`, `text` is the text from place `from` to
+    /// `to`, with the whole of the lines there (unless one is too long for
+    /// that), and `caret`, `selection`, `replace` and `set_selection` have
+    /// their positions in it. (`replace` ends any other `text`'s, so ask again.)
+    /// Neither the view nor the selection moves. False, with everything as it was, if
+    /// it is more text than a file that is loaded whole can have, or it
+    /// can't be read; the user has been told.
+    pub reach: extern "C" fn(ctx: *mut c_void, from: u64, to: u64) -> bool,
+    /// The place of a position in `text`.
+    pub place_at: extern "C" fn(ctx: *mut c_void, index: usize) -> u64,
+    /// The position in `text` of a place, or of the nearest one it has.
+    pub index_at: extern "C" fn(ctx: *mut c_void, place: u64) -> usize,
+    /// `set_selection`, between any two places.
+    pub select_places: extern "C" fn(ctx: *mut c_void, anchor: u64, caret: u64),
+    /// The line (from 0) a place is on; `usize::MAX` if the lines haven't been
+    /// counted that far yet.
+    pub line_at: extern "C" fn(ctx: *mut c_void, place: u64) -> usize,
+    /// Where line `line` (from 0; past the last, the last) starts; `u64::MAX`
+    /// if the lines haven't been counted that far yet.
+    pub line_place: extern "C" fn(ctx: *mut c_void, line: usize) -> u64,
+    /// For work that may take a while, now and then: show in the status bar
+    /// that a search is `percent` done, and keep Windows from taking the window for
+    /// hung. False if the user has pressed Esc.
+    pub searching: extern "C" fn(ctx: *mut c_void, percent: u32) -> bool,
+    /// Replace every match that starts between two places, as one undo step and
+    /// however many there are: `find` is called as `PluginApi::find` is for
+    /// Replace All, with an empty `pattern` and `replacement`, for the text a
+    /// stretch at a time (`FIND_PARTIAL`), and gives the matches in order. The
+    /// caret then goes where the last one was. Returns how many there were; 0,
+    /// with nothing changed, also if it was refused or the user
+    /// stopped it (`*refused` is then set). `*last` is set to the place after
+    /// the last one's replacement.
+    pub replace_all: extern "C" fn(ctx: *mut c_void, from: u64, to: u64, find: FindFn, last: *mut u64, refused: *mut bool) -> u64,
+}
+
+/// `PluginApi::find`'s type.
+pub type FindFn = extern "C" fn(query: *const FindQuery, result: *mut FindResult) -> u32;
+
+/// What `HostApi::places` fills in: places, `text` being `from..to` of the
+/// document's `start..end`. The selection's `caret` is the end that moves.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Places {
+    /// To be set to `size_of::<Places>()` by the plugin.
+    pub size: u32,
+    pub from: u64,
+    pub to: u64,
+    pub start: u64,
+    pub end: u64,
+    pub anchor: u64,
+    pub caret: u64,
 }
 
 /// A file's last-write time (a `FILETIME` as one number) and size in bytes,
@@ -343,11 +405,11 @@ pub struct PluginApi {
     // load order, with both gets the box. Regex mode (`regex.dll`) is one.
     pub find_label: Utf8,
     /// One search, as `FindQuery` describes: `FIND_FOUND` with the match in
-    /// `*result`, `FIND_NONE`, or `FIND_BAD_PATTERN` with the reason in
-    /// `result.text`. It must not call the host: the text is borrowed for the
+    /// `*result`, `FIND_NONE`, `FIND_MORE`, or `FIND_BAD_PATTERN` with the
+    /// reason in `result.text`. It must not call the host: the text is borrowed for the
     /// call. A match outside the rules (`FindQuery::from`, `FIND_NOT_EMPTY`)
     /// counts as none. Replace All calls it once per match.
-    pub find: Option<extern "C" fn(query: *const FindQuery, result: *mut FindResult) -> u32>,
+    pub find: Option<FindFn>,
 }
 
 /// What `PluginApi::find` is asked.
@@ -355,9 +417,11 @@ pub struct PluginApi {
 pub struct FindQuery {
     /// `size_of::<FindQuery>()` as the host was built.
     pub size: u32,
-    /// `FIND_DOWN`, `FIND_MATCH_CASE`, `FIND_NOT_EMPTY`, `FIND_REPLACE`.
+    /// `FIND_DOWN`, `FIND_MATCH_CASE`, `FIND_NOT_EMPTY`, `FIND_REPLACE`,
+    /// `FIND_PARTIAL`.
     pub flags: u32,
-    /// The text to search: the whole document, valid during the call.
+    /// The text to search, valid during the call: the whole document, or a
+    /// part of a large one, with a character more before `from`.
     pub text: Utf16,
     /// What the user typed in Find what.
     pub pattern: Utf16,
@@ -392,10 +456,20 @@ pub const FIND_MATCH_CASE: u32 = 2;
 pub const FIND_NOT_EMPTY: u32 = 4;
 /// `FindQuery::flags`: also give the replacement for the match.
 pub const FIND_REPLACE: u32 = 8;
+/// `FindQuery::flags`, down only: the text goes on after what `text` has of
+/// it (Replace All in a file too large to have in memory). A match that could
+/// be another one with what comes next isn't to be given: `FIND_MORE`. A
+/// plugin that knows this flag answers it with that for an empty `text`,
+/// which the host asks first, so that it can refuse one that doesn't.
+pub const FIND_PARTIAL: u32 = 16;
 /// `PluginApi::find` results.
 pub const FIND_NONE: u32 = 0;
 pub const FIND_FOUND: u32 = 1;
 pub const FIND_BAD_PATTERN: u32 = 2;
+/// Only with `FIND_PARTIAL`: no match starts before `result.start`, and
+/// whether one starts there or later takes more of the text to say. The host
+/// then asks again with a text that starts there and goes on further.
+pub const FIND_MORE: u32 = 3;
 
 // The host and plugins keep these in statics; they only hold pointers to
 // static data and functions, and are used on one thread.

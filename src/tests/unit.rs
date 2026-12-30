@@ -410,6 +410,15 @@ fn nul_becomes_space() {
     assert_eq!(v, w("a b "));
 }
 
+#[test]
+fn line_breaks_as_the_control_pastes_them() {
+    let t = w("a\r\nb\nc\rd\r\r\n\n\re\r");
+    assert_eq!(with_eol(&t, &w("\r\n")).unwrap(), w("a\r\nb\r\nc\r\nd\r\n\r\n\r\n\r\ne\r\n"));
+    assert_eq!(with_eol(&t, &w("\n")).unwrap(), w("a\nb\nc\nd\n\n\n\ne\n"));
+    assert_eq!(with_eol(&t, &w("\r")).unwrap(), w("a\rb\rc\rd\r\r\r\re\r"));
+    assert_eq!(with_eol(&[], &w("\n")).unwrap(), w(""));
+}
+
 // ---------------------------------------------------------------- text.rs
 
 fn dec(b: &[u8]) -> (Encoding, String) {
