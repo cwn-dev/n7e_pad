@@ -2656,6 +2656,14 @@ fn the_document_shown_last_cant_be_loaded() {
         assert_eq!(pad.wait_exit(), 0, "closed without asking");
         assert!(holds(&file, "text") && holds(&file, "b.txt") && holds(&file, name) == kept, "{name}");
     }
+
+    // A file opened from the command line meanwhile isn't the user starting work.
+    std::fs::write(&file, session_bytes(&[(&gone.display().to_string(), None, true)])).unwrap();
+    let pad = inst.launch(&format!("\"{b}\""), None);
+    pad.wait_visible();
+    assert_eq!(pad.title(), "b.txt - n7e_pad");
+    assert_eq!(report_len(&pad), " Not found, so not opened: gone.txt".len());
+    pad.close_discarding();
 }
 
 /// Closing a document moves on to another: if that can't be loaded, there is
@@ -3082,18 +3090,20 @@ fn the_session_keeps_the_scroll_position() {
     }
 }
 
-/// So does one loaded only when it is first shown, unless Word Wrap was switched
-/// meanwhile, which makes its rows others: then its caret is in view.
+/// So does one loaded only when it is first shown, though the line numbers' strip
+/// comes after its text and breaks its rows elsewhere; unless Word Wrap was switched
+/// meanwhile, which makes its rows others: then its caret is in view (from the
+/// Sessions menu not always beside line numbers, a known gap: CLAUDE.md 7).
 #[test]
 fn a_document_shown_later_keeps_its_scroll_position() {
     let d = TempDir::new("sesslater");
-    let lines: String = (0..100).map(|i| (0..40).map(|k| format!("{i}.{k} ")).collect::<String>() + "\r\n").collect();
-    let a = d.file("a.txt", lines.as_bytes());
-    let caret = lines.find("90.0 ").unwrap();
-    let inst = sessions_install("sesslater", &[]);
+    // Short words and lines of many lengths: some take a row more beside the strip.
+    let lines: Vec<String> = (0..100).map(|i| "x ".repeat(150 + i) + "\r\n").collect();
+    let caret = lines[..90].concat().len();
+    let a = d.file("a.txt", lines.concat().as_bytes());
     let top = |pad: &Pad| send(pad.edit(), 0x00BB /* EM_LINEINDEX */, send(pad.edit(), EM_GETFIRSTVISIBLELINE, 0, 0), 0);
-    for wrap in [false, true] {
-        std::fs::remove_file(session_file(&inst)).ok();
+    for (wrap, more, turns) in [(false, &[][..], 2), (true, &[], 2), (false, &["lines"], 1), (true, &["lines"], 1)] {
+        let inst = sessions_install("sesslater", more);
         let mut pad = inst.launch(&format!("\"{}\"", a.display()), None);
         pad.wait_visible();
         if wrap { pad.command(IDM_WRAP); }
@@ -3103,7 +3113,7 @@ fn a_document_shown_later_keeps_its_scroll_position() {
         assert!(was > 0);
         pad.command(IDM_NEW);
         pad.type_text("x");
-        for switched in [false, true] {
+        for switched in [false, true].into_iter().take(turns) {
             post(pad.hwnd, WM_CLOSE, 0, 0);
             assert_eq!(pad.wait_exit(), 0);
             // The same settings, so the same Word Wrap and window size.
@@ -3117,7 +3127,7 @@ fn a_document_shown_later_keeps_its_scroll_position() {
                 let y = (send(pad.edit(), EM_POSFROMCHAR, caret, 0) >> 16) as u16 as i16 as i32;
                 assert!((0..client_size(pad.edit()).1).contains(&y), "the caret is at {y}, wrap {wrap}");
             } else {
-                assert_eq!(top(&pad), was, "wrap {wrap}");
+                assert_eq!(top(&pad), was, "wrap {wrap}, {more:?}");
                 pad.command(SESSIONS_FIRST + 1);
             }
         }
