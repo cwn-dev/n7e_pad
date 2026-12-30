@@ -2811,14 +2811,35 @@ fn the_session_keeps_two_texts_for_one_path() {
     assert_eq!(pad.wait_exit(), 0, "the window keeps the session");
     assert!(holds(&file, "one") && holds(&file, "two"));
 
-    // Named twice with no text kept, there is nothing to lose: one document, as
-    // two would overwrite each other.
-    std::fs::write(&file, session_bytes(&[("", Some("x"), true), (&p, None, false), (&p.to_uppercase(), None, false)])).unwrap();
+    // Named again with no text kept, there is nothing to lose: one document, as two
+    // would overwrite each other, wherever the other is and whether it is loaded or not.
+    let up = p.to_uppercase();
+    let (x, a) = (("", Some("x")), (p.as_str(), None));
+    for (recs, go, text) in [
+        ([(x.0, x.1, true), (a.0, a.1, false), (&up, None, false)], 1, "disk"),
+        ([(x.0, x.1, true), (a.0, a.1, false), (&up, None, false)], 2, "disk"),
+        ([(x.0, x.1, false), (a.0, a.1, false), (&up, None, true)], 1, "disk"),
+        ([(x.0, x.1, false), (a.0, a.1, false), (&up, Some("mine"), true)], 1, "mine"),
+        ([(x.0, x.1, true), (a.0, a.1, false), (&up, Some("mine"), false)], 1, "mine"),
+    ] {
+        std::fs::write(&file, session_bytes(&recs)).unwrap();
+        let pad = inst.launch("", None);
+        pad.wait_visible();
+        pad.command(SESSIONS_FIRST + go);
+        assert_eq!(pad.text(), text, "{recs:?}, {go}");
+        let items = pad.menu_items(SESSIONS_MENU);
+        assert_eq!((items.len(), items[0].1, items[1].1), (2, false, true), "{recs:?}, {go}: {items:?}");
+        pad.close_discarding();
+    }
+
+    // Closing the one shown moves on to the other, which is the same file: both go.
+    std::fs::write(&file, session_bytes(&[(&p, None, false), (&up, None, true)])).unwrap();
     let pad = inst.launch("", None);
     pad.wait_visible();
-    pad.command(SESSIONS_FIRST + 2);
     assert_eq!(pad.text(), "disk");
-    assert_eq!(pad.menu_items(SESSIONS_MENU), [("&1 Untitled *".to_string(), false), ("&2 a.txt".to_string(), true)]);
+    pad.command(IDM_CLOSE);
+    assert_eq!((pad.text().as_str(), pad.menu_items(SESSIONS_MENU)), ("", vec![("&1 Untitled".to_string(), true)]));
+    assert_eq!(std::fs::read(&p).unwrap(), b"disk");
     pad.close_discarding();
 }
 

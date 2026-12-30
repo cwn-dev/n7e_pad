@@ -1640,11 +1640,14 @@ fn load_doc(i: usize) -> bool {
         v.extend_from_slice(t);
         Ok((v, l.enc.unwrap_or(Encoding::Utf8), d.disk, None))
     } else {
-        d.path = text::long_path(core::mem::take(&mut d.path));
+        // Looked for while this one has no path, so what is found is another.
+        let path = text::long_path(core::mem::take(&mut d.path));
+        let other = find_doc(&path);
+        d.path = path;
         // Named twice by an odd session: one document for a file, or they'd overwrite each other.
-        if let Some(j) = find_doc(&d.path).filter(|&j| j != i) {
+        if let Some(j) = other {
             remove_doc(i);
-            return switch_doc(j);
+            return switch_doc(if j > i { j - 1 } else { j });
         }
         // shortcut: on this thread, so a share that doesn't answer holds up the
         // window, as File > Open does; load on a thread if that gets in the way.
