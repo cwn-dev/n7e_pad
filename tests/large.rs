@@ -932,7 +932,8 @@ fn vim_keys_take_in_the_whole_file() {
     let first_on_each = |s: &str| s.split_inclusive('\n').map(|l| l.replacen('é', "E", 1)).collect::<String>();
     // Each save has the lines counted again; until that is done, the last one's number isn't known.
     let to_20000 = |what: &str| {
-        wait_for("the count", || { pad.type_text("48001G"); (pad.caret() == pad.text().encode_utf16().count()).then_some(()) });
+        // Undoing may have left the caret there already, so the caret alone doesn't tell.
+        wait_for("the count", || { pad.type_text("48001G"); (pad.caret() == pad.text().encode_utf16().count() && !status(&pad).contains("still being counted")).then_some(()) });
         pad.type_text("20000G");
         assert_eq!(caret(&pad), 20_000, "{what}");
     };
