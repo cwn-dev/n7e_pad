@@ -112,7 +112,8 @@ pub fn far_caret() -> Option<(isize, isize)> {
     let from = l.doc.line_start(&i, line).unwrap_or(0);
     drop(i);
     // shortcut: no column in a line longer than 1 MB; read all of it if that is ever missed.
-    let text = if caret - from <= 1 << 20 { l.doc.read()(from, (caret - from) as usize) } else { None };
+    // (A file another program is changing can give a line start past the caret.)
+    let text = caret.checked_sub(from).filter(|&n| n <= 1 << 20).and_then(|n| l.doc.read()(from, n as usize));
     let col = text.map_or(-1, |b| sections::units(&b, l.doc.s.enc) as isize + 1);
     l.far = Some((caret, line as isize, col));
     Some((line as isize, col))

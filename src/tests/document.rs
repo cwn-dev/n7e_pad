@@ -576,10 +576,10 @@ impl Model {
         let whole = self.index.total.is_some();
         if whole { assert_eq!(self.doc.pieces.lines(&self.index), line(self.t.len()) + 1); }
         let is = |i: usize, c: u16| self.t.get(i).is_some_and(|x| x.text == [c]);
-        if !(a > 0 && is(a - 1, 13) && is(a, 10)) {
-            let got = self.doc.line_of(&self.index, self.at(a));
-            assert!(got == Some(line(a)) || got.is_none() && !whole, "{got:?}, not {} of {:?}", line(a), self.t);
-        }
+        // Between a CR and its LF, still on the line they end.
+        let want = line(a) - (a > 0 && is(a - 1, 13) && is(a, 10)) as u64;
+        let got = self.doc.line_of(&self.index, self.at(a));
+        assert!(got == Some(want) || got.is_none() && !whole, "{got:?}, not {want} of {:?}", self.t);
         let n = r.below(line(self.t.len()) as usize + 2) as u64;
         let start = (0..=self.t.len()).find(|&i| line(i) == n && !(i > 0 && is(i - 1, 13) && is(i, 10))).map(|i| self.at(i));
         let got = self.doc.line_start(&self.index, n);

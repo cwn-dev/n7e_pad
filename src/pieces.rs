@@ -511,14 +511,16 @@ impl Pieces {
     /// The lines counted so far.
     pub fn lines(&self, i: &Index) -> u64 { (i.breaks() as i64 + self.more).max(0) as u64 + 1 }
 
-    /// How many line breaks come before `at`, which isn't between a CR and
-    /// its LF. None if `Index` hasn't got there.
+    /// How many line breaks come before `at`; between a CR and its LF, that
+    /// one isn't yet. None if `Index` hasn't got there.
     pub fn line_of(&self, base: Read, i: &Index, body: u64, at: u64) -> Option<u64> {
         if at == self.len { return i.total.map(|_| self.lines(i) - 1); }
         if at >= self.counted_to(i) { return None; }
         let (from, n) = self.known(i, body, |p, _| p <= at);
-        let b = self.read(base, from, (at - from) as usize)?;
-        (b.len() as u64 == at - from).then(|| n + breaks(&b, self.enc))
+        let (len, w) = ((at - from) as usize, width(self.enc));
+        let b = self.read(base, from, len + w)?;
+        let cut = len >= w && unit(&b, len - w, self.enc) == Some(13) && unit(&b, len, self.enc) == Some(10);
+        Some(n + breaks(b.get(..len)?, self.enc) - cut as u64)
     }
 
     /// Where line `n` (from 0) starts; None if there is none that far as yet.

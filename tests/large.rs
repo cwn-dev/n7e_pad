@@ -316,6 +316,26 @@ fn go_to_any_line_and_back() {
     close_with(pad);
 }
 
+/// The caret can be between a CR and its LF (what was between them deleted,
+/// say). It is on the line they end, also once it is scrolled out of what is
+/// loaded: that crashed a debug build (issue 106).
+#[test]
+fn a_caret_inside_a_line_break_is_on_the_line_it_ends() {
+    let l = Large::new("inbreak");
+    let pad = l.open();
+    go_to(&pad, 100);
+    let i = pad.caret() + 58;
+    pad.set_sel(i, i as isize);
+    assert_eq!(pad.caret(), i);
+    // Another program can have only the length of the status bar's " Ln 100, Col 59".
+    let ln = || send(child_of_class(pad.hwnd, "msctls_statusbar32").unwrap(), 0x40C, 1, 0) & 0xFFFF;
+    wait_for("the status bar", || (ln() == 15).then_some(()));
+    scroll_bar(&pad, 7);
+    assert!(top(&pad) > 40_000, "the caret isn't loaded");
+    assert_eq!(ln(), 15);
+    close(pad);
+}
+
 fn close_with(mut pad: Pad) { let _ = pad.alive(); drop(pad); }
 
 /// Find Next and Previous over the whole file, wrapping round, plain and in Regex mode.

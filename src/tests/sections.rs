@@ -244,7 +244,7 @@ fn fuzz_index() {
         let p = Pieces::new(enc, s.len);
         assert_eq!((i.total, p.lines(&i), i.bad_utf8), (Some(last), last + 1, enc != Encoding::Utf8 && enc != Encoding::Utf8Bom && std::str::from_utf8(&b).is_err()));
         let u = r.below(all.len() + 1);
-        let inside = u > 0 && (all[u - 1] == 13 && all.get(u) == Some(&10) || all.get(u).is_some_and(|c| c & 0xFC00 == 0xDC00));
+        let inside = u > 0 && all.get(u).is_some_and(|c| c & 0xFC00 == 0xDC00);
         let at = s.body + byte_at(&b[s.body as usize..], u, enc) as u64;
         if !inside { assert_eq!(p.line_of(&read(&b), &i, s.body, at), Some(line_at(&all, u)), "{enc:?} step {step}, unit {u} of {all:?}"); }
         let n = r.below(last as usize + 3) as u64;
