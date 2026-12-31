@@ -1809,6 +1809,7 @@ fn a_lock_that_has_ended_vouches_for_nothing() {
     assert!(l.temps().is_empty());
 
     // Once more, found by saving: it asks before anything else, and Yes gives theirs.
+    pad.hold_file_checks(); // or the watcher may ask first
     want[..7].copy_from_slice(b"another");
     std::fs::write(&l.file, &want).unwrap();
     pad.command_async(IDM_SAVE);
