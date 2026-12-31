@@ -7,8 +7,9 @@
 //! **The session.** There is one: the documents of the last window closed,
 //! unsaved text and Untitled documents included, kept in
 //! `~\.n7e_pad\session.n7es` (`~` is `%HOME%`, else `%USERPROFILE%`, as for
-//! Vim keys' vimrc). When n7e pad starts, its first window takes the session
-//! and opens its documents again (`restore`); closing that window, or logging
+//! Vim keys' vimrc). When n7e pad starts, its first window takes the session,
+//! opens the document that was shown and lists the others, which the host
+//! loads when they are first shown (`restore`); closing that window, or logging
 //! off, saves them and asks nothing (`on_closing`). `session.lock`, held open
 //! with no sharing, keeps the session to one window: windows opened while it is
 //! open (File > New Window, a second start, another sign-in or PC sharing the
@@ -17,8 +18,8 @@
 //! The rule that keeps unsaved text safe: the window's documents are closed
 //! without asking only after the session file holding their text has been
 //! written in full and moved into place (`save`), and a window saves the
-//! session only if all of its unsaved text was restored into it; otherwise
-//! the file is left as it was.
+//! session only if it took over all of its unsaved text; otherwise the file is
+//! left as it was. The host gives a document never shown back as it got it.
 //!
 //! shortcut: no periodic autosave, so a crash loses what was typed since the
 //! session was last saved (closing the window, logging off). Planned for when
@@ -88,10 +89,6 @@ struct State {
     /// This window saves the session: it has the lock and restored all of
     /// the session's unsaved text.
     owner: bool,
-    /// Documents of the session whose files exist but couldn't be read at
-    /// startup (locked, say): saved with the session again, so they aren't
-    /// dropped from it.
-    held: Vec<Held>,
     /// The status bar shows sessions.dll's report, to be cleared when it's stale.
     status_ours: bool,
     /// `on_closing` has run, and the user has done nothing since: `shutdown`
@@ -103,22 +100,15 @@ struct State {
     menu: H,
     main: H,
     hook: H,
+    /// The document a middle click is closing: shown first, by its menu item's command.
+    closing: Option<u32>,
 }
 
 // Everything runs on the UI thread, inside the host's callbacks or `menu_filter`.
 static mut STATE: State = State {
-    host: null(), first: 0, added: false, lock: None, owner: false, held: Vec::new(),
-    status_ours: false, closing_seen: false, menu: 0, main: 0, hook: 0,
+    host: null(), first: 0, added: false, lock: None, owner: false,
+    status_ours: false, closing_seen: false, menu: 0, main: 0, hook: 0, closing: None,
 };
-
-/// A session record held back (see `State::held`): what `save` writes for it.
-struct Held {
-    path: Vec<u16>,
-    encoding: u32,
-    stamp: Option<(u64, u64)>,
-    sel: (u64, u64),
-    top: u64,
-}
 fn st() -> &'static mut State { unsafe { &mut *core::ptr::addr_of_mut!(STATE) } }
 
 static PLUGIN: PluginApi = PluginApi {
@@ -140,8 +130,8 @@ static PLUGIN: PluginApi = PluginApi {
 #[no_mangle]
 pub unsafe extern "C" fn n7e_plugin_init(host: *const HostApi, api_version: u32) -> *const PluginApi {
     if host.is_null() || api_version != API_VERSION { return null(); }
-    // Needs the documents, `add_menu` and the session functions, up to `open_doc`.
-    let need = core::mem::offset_of!(HostApi, open_doc) + core::mem::size_of::<usize>();
+    // Needs the documents, `add_menu` and the session functions, up to `list_doc`.
+    let need = core::mem::offset_of!(HostApi, list_doc) + core::mem::size_of::<usize>();
     if (*host).version != API_VERSION || ((*host).size as usize) < need { return null(); }
     st().host = host;
     &PLUGIN
@@ -188,7 +178,13 @@ extern "C" fn on_command(id: u32) {
     st().closing_seen = false;
     if st().status_ours { show_report(&[]); }
     let h = host();
+    let n = (h.doc_count)(h.ctx);
     if (id as usize) < DOC_IDS { (h.switch_doc)(h.ctx, id as usize); }
+    // Not if it couldn't be loaded: another document is still shown, and has its
+    // place if it was taken off the list.
+    if st().closing.take() == Some(id) && (h.doc_count)(h.ctx) == n && (h.doc_current)(h.ctx) == id as usize {
+        unsafe { PostMessageW(st().main, WM_COMMAND, CMD_CLOSE as usize, 0) };
+    }
 }
 
 /// The Sessions menu is opening: list the documents, the one shown checked,
@@ -197,6 +193,7 @@ extern "C" fn on_menu(menu: *mut c_void) {
     let h = host();
     let m = menu as H;
     let s = st();
+    s.closing = None;
     if s.hook == 0 {
         // A thread hook on the menu's modal loop; it costs nothing outside it.
         s.menu = m;
@@ -222,8 +219,8 @@ extern "C" fn on_menu(menu: *mut c_void) {
 
 /// Clicks inside the open Sessions menu: the middle button on an item closes
 /// that document as File > Close does, asking first if it has unsaved changes.
-/// The menu is ended and both commands posted, so they run once it has gone:
-/// show the document, then close it.
+/// The menu is ended and the item's command posted, so it runs once the menu has
+/// gone: `on_command` shows the document, then has it closed.
 unsafe extern "system" fn menu_filter(code: i32, w: usize, l: isize) -> isize {
     let s = st();
     if code == MSGF_MENU && l != 0 {
@@ -233,8 +230,8 @@ unsafe extern "system" fn menu_filter(code: i32, w: usize, l: isize) -> isize {
             let i = MenuItemFromPoint(0, s.menu, msg.pt);
             if i >= 0 && (i as usize) < DOC_IDS {
                 EndMenu();
+                s.closing = Some(i as u32);
                 PostMessageW(s.main, WM_COMMAND, s.first as usize + i as usize, 0);
-                PostMessageW(s.main, WM_COMMAND, CMD_CLOSE as usize, 0);
                 return 1;
             }
         }
@@ -306,13 +303,6 @@ fn save() -> Result<(), String> {
             current: i == cur, modified,
         });
     }
-    // Files that couldn't be read at startup stay in it.
-    for d in &st().held {
-        docs.push(session::Rec {
-            path: &d.path, text: None, encoding: d.encoding, stamp: d.stamp, sel: d.sel, top: d.top,
-            current: false, modified: false,
-        });
-    }
     let file = dir.join("session.n7es");
     let tmp = dir.join("session.tmp");
     let written = (|| -> std::io::Result<()> {
@@ -334,10 +324,10 @@ fn save() -> Result<(), String> {
     })
 }
 
-/// At startup: take the session, unless another window has it, and open its
-/// documents beside the empty Untitled the window starts with (into it, for
-/// the first). This window then saves the session on closing, unless some
-/// of it couldn't be read: then its file is left alone.
+/// At startup: take the session, unless another window has it, open the
+/// document that was shown (into the empty Untitled the window starts with) and
+/// list the others around it. This window then saves the session on closing,
+/// unless some of it couldn't be taken over: then its file is left alone.
 fn restore() {
     let Some(dir) = folder() else { return };
     let file = dir.join("session.n7es");
@@ -370,67 +360,45 @@ fn restore() {
     };
 
     let h = host();
-    // Files to load are looked at first, off this thread (`probe`).
-    let reach = probe(docs.iter().enumerate()
-        .filter(|(_, d)| d.text.is_none() && !d.path.is_empty())
-        .filter_map(|(i, d)| Some((i, PathBuf::from(OsString::from_wide(&session::units(d.path)?)))))
-        .collect(), docs.len());
-    let (mut current, mut kept_all, mut missing, mut held) = (None, true, Vec::new(), Vec::new());
-    let mut opened: Vec<usize> = Vec::new();
+    // Only this one is loaded. The files of the others aren't looked at, however
+    // large, changed, gone or out of reach: the host does that when they are shown.
+    let shown = docs.iter().position(|d| d.current).or(docs.len().checked_sub(1));
+    let (mut opened, mut gone, mut report) = (false, false, String::new());
+    if let Some(d) = shown.map(|k| &docs[k]) {
+        let path = OsString::from_wide(&session::units(d.path).unwrap_or_default());
+        let reach = if d.text.is_none() && !path.is_empty() { probe(path.clone().into()) } else { Reach::There };
+        opened = reach == Reach::There && with_doc(d, |o| (h.open_doc)(h.ctx, o) != usize::MAX);
+        gone = reach == Reach::Gone;
+        let name = String::from_utf16_lossy(file_name(&path.encode_wide().collect::<Vec<_>>()));
+        // No unsaved text, and no file: left out. Else it can still be tried again.
+        if gone { report = format!("Not found, so not opened: {name}"); }
+        else if !opened { report = format!("Couldn't be read, kept in the session: {name}"); }
+    }
+    let (mut at, mut kept_all) = (0, true);
     for (k, d) in docs.iter().enumerate() {
-        let text = match d.text { None => Some(None), Some(t) => session::units(t).map(Some) };
-        let (Some(path), Some(text)) = (session::units(d.path), text) else {
-            kept_all = false;
-            continue;
-        };
-        let keep = |held: &mut Vec<Held>, path| held.push(Held { path, encoding: d.encoding, stamp: d.stamp, sel: d.sel, top: d.top });
-        match reach[k] {
-            Reach::There => {}
-            // No unsaved text, and no file: left out, and said so.
-            Reach::Gone => { missing.push(path); continue; }
-            // Its drive or share can't be reached now: kept for when it can.
-            Reach::Away => { keep(&mut held, path); continue; }
-        }
-        let o = OpenDoc {
-            size: core::mem::size_of::<OpenDoc>() as u32,
-            path: Utf16::new(&path),
-            text: text.as_deref().map_or(Utf16::EMPTY, Utf16::new),
-            encoding: d.encoding,
-            has_stamp: d.stamp.is_some(),
-            stamp: d.stamp.map_or(Stamp::default(), |(time, size)| Stamp { time, size }),
-            modified: d.modified,
-            anchor: d.sel.0.min(usize::MAX as u64) as usize,
-            caret: d.sel.1.min(usize::MAX as u64) as usize,
-            top: d.top.min(usize::MAX as u64) as usize,
-        };
-        let i = (h.open_doc)(h.ctx, &o);
-        if i == usize::MAX {
-            if text.is_some() {
-                // Text that couldn't be shown (memory): this window can't keep the session.
-                kept_all = false;
-            } else {
-                // The file is there but can't be read now (locked, say): it
-                // stays in the session, and is said so.
-                keep(&mut held, path);
-            }
-            continue;
-        }
-        // Each stored text must have a document of its own, or it would be
-        // lost at the next save (the host gives one; this checks it).
-        if text.is_some() && opened.contains(&i) { kept_all = false; }
-        opened.push(i);
-        if d.current { current = Some(i); }
+        let shown = Some(k) == shown;
+        if shown && gone { continue; }
+        if (shown && opened) || with_doc(d, |o| (h.list_doc)(h.ctx, at, o)) { at += 1; } else { kept_all = false; }
     }
-    if let Some(i) = current { (h.switch_doc)(h.ctx, i); }
-    let names = |v: &mut dyn Iterator<Item = &Vec<u16>>| v.map(|p| file_name(p).to_vec()).collect::<Vec<_>>();
-    let report = session::report(&names(&mut missing.iter()), &names(&mut held.iter().map(|d| &d.path)));
-    if kept_all {
-        st().owner = true;
-        st().held = held;
-    } else {
-        fail("Not all of it could be opened (not enough memory).");
-    }
-    show_report(&report);
+    if kept_all { st().owner = true; } else { fail("Not all of it could be opened (not enough memory)."); }
+    show_report(&report.encode_utf16().collect::<Vec<_>>());
+}
+
+/// `f` with `d` as the host takes it. False if there isn't the memory.
+fn with_doc(d: &session::Rec<&[u8]>, f: impl FnOnce(&OpenDoc) -> bool) -> bool {
+    let (Some(path), Some(text)) = (session::units(d.path), session::units(d.text.unwrap_or_default())) else { return false };
+    f(&OpenDoc {
+        size: core::mem::size_of::<OpenDoc>() as u32,
+        path: Utf16::new(&path),
+        text: Utf16::new(&text),
+        encoding: d.encoding,
+        has_stamp: d.stamp.is_some(),
+        stamp: d.stamp.map_or(Stamp::default(), |(time, size)| Stamp { time, size }),
+        modified: d.modified,
+        anchor: d.sel.0.min(usize::MAX as u64) as usize,
+        caret: d.sel.1.min(usize::MAX as u64) as usize,
+        top: d.top.min(usize::MAX as u64) as usize,
+    })
 }
 
 /// Where a session's file stands.
@@ -444,35 +412,18 @@ enum Reach {
     Away,
 }
 
-/// How long `probe` waits for all its answers, at startup.
+/// How long `probe` waits for an answer, at startup.
 const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// `reach` for each (record, path), each on a thread of its own, waiting
-/// `PROBE_WAIT` at most: on this thread, a share that doesn't answer would
-/// hold up the window for the network's timeout, every start. Threads still
-/// waiting are left to finish alone, and their files count as `Away`. The
-/// result has an entry for each of `n` records; those not asked about are `There`.
-fn probe(paths: Vec<(usize, PathBuf)>, n: usize) -> Vec<Reach> {
-    let mut out = vec![Reach::There; n];
+/// `reach`, on a thread of its own, waiting `PROBE_WAIT` at most: on this
+/// thread, a share that doesn't answer would hold up the window for the
+/// network's timeout. A thread still waiting is left to finish alone, and
+/// its file counts as `Away`.
+fn probe(p: PathBuf) -> Reach {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut waiting = 0;
-    for (i, p) in paths {
-        let tx = tx.clone();
-        // Without a thread, it is loaded on this one, as it would be anyway.
-        if std::thread::Builder::new().stack_size(64 * 1024).spawn(move || { let _ = tx.send((i, reach(&p))); }).is_ok() {
-            out[i] = Reach::Away;
-            waiting += 1;
-        }
-    }
-    drop(tx);
-    let deadline = std::time::Instant::now() + PROBE_WAIT;
-    while waiting > 0 {
-        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else { break };
-        let Ok((i, r)) = rx.recv_timeout(left) else { break };
-        out[i] = r;
-        waiting -= 1;
-    }
-    out
+    // Without a thread, it is loaded on this one, as it would be anyway.
+    if std::thread::Builder::new().stack_size(64 * 1024).spawn(move || { let _ = tx.send(reach(&p)); }).is_err() { return Reach::There; }
+    rx.recv_timeout(PROBE_WAIT).unwrap_or(Reach::Away)
 }
 
 /// Whether `p` can be loaded, is gone, or is out of reach. Gone only if the
@@ -607,8 +558,7 @@ mod tests {
         let free = ('D'..='Z').rev().map(|c| format!("{c}:\\")).find(|r| !Path::new(r).exists()).unwrap();
         assert_eq!(reach(&Path::new(&free).join("stick").join("x.txt")), Reach::Away, "{free}");
         assert_eq!(reach(Path::new("relative.txt")), Reach::Away);
-        let got = probe(vec![(0, here.clone()), (2, dir.join("deleted.txt"))], 3);
-        assert_eq!(got, [Reach::There, Reach::There, Reach::Gone]);
+        assert_eq!((probe(here), probe(dir.join("deleted.txt"))), (Reach::There, Reach::Gone));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

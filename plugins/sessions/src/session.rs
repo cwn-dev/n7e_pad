@@ -145,23 +145,6 @@ pub fn lower(s: &[u16]) -> impl Iterator<Item = u16> + '_ {
     s.iter().map(|&c| if (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c })
 }
 
-/// The status-bar report after restoring the session, from the file names of
-/// documents whose files have gone and of those that couldn't be read (kept
-/// in the session); empty if there is nothing to say.
-pub fn report(missing: &[Vec<u16>], unreadable: &[Vec<u16>]) -> Vec<u16> {
-    let mut s: Vec<u16> = Vec::new();
-    for (head, names) in [("Not found, so not opened: ", missing), ("Couldn't be read, kept in the session: ", unreadable)] {
-        if names.is_empty() { continue; }
-        if !s.is_empty() { s.extend("; ".encode_utf16()); }
-        s.extend(head.encode_utf16());
-        for (i, n) in names.iter().enumerate() {
-            if i > 0 { s.extend(", ".encode_utf16()); }
-            s.extend_from_slice(n);
-        }
-    }
-    s
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,15 +269,5 @@ mod tests {
             let junk: Vec<u8> = (0..next() % 64).map(|_| next() as u8).collect();
             let _ = parse(&junk);
         }
-    }
-
-    #[test]
-    fn open_report() {
-        let r = |m: &[&str], u: &[&str]| String::from_utf16(&report(&m.iter().map(|s| w(s)).collect::<Vec<_>>(),
-                                                                       &u.iter().map(|s| w(s)).collect::<Vec<_>>())).unwrap();
-        assert_eq!(r(&[], &[]), "");
-        assert_eq!(r(&["a.txt", "b.log"], &[]), "Not found, so not opened: a.txt, b.log");
-        assert_eq!(r(&[], &["c.txt"]), "Couldn't be read, kept in the session: c.txt");
-        assert_eq!(r(&["a.txt"], &["c.txt"]), "Not found, so not opened: a.txt; Couldn't be read, kept in the session: c.txt");
     }
 }

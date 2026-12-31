@@ -226,11 +226,29 @@ struct Doc {
     disk: Option<text::Stamp>,
     undo: undo::History,
     large: Option<large::Large>,
+    /// Set until it is first shown: only its path and `disk` are above, and it
+    /// has no edit control. Not swapped: the document shown is always loaded.
+    later: Option<Later>,
+}
+
+/// A document a session has only listed (`HostApi::list_doc`): how it was
+/// left, for `load_doc` to bring back when it is first shown.
+struct Later {
+    /// Its text (NUL-terminated); None: the file's, still to be read.
+    text: Option<Vec<u16>>,
+    /// None: to be detected.
+    enc: Option<Encoding>,
+    modified: bool,
+    /// The selection (anchor, caret) and the first line in view.
+    sel: (usize, usize),
+    top: usize,
+    /// Word Wrap as it was: `top` counts rows laid out that way.
+    wrap: bool,
 }
 
 impl Doc {
     fn empty() -> Doc {
-        Doc { edit: 0, path: Vec::new(), encoding: Encoding::Utf8, eol: EC_ENDOFLINE_CRLF, bars: (true, true), disk: None, undo: undo::History::default(), large: None }
+        Doc { edit: 0, path: Vec::new(), encoding: Encoding::Utf8, eol: EC_ENDOFLINE_CRLF, bars: (true, true), disk: None, undo: undo::History::default(), large: None, later: None }
     }
 }
 
@@ -1211,41 +1229,61 @@ fn load_file(path: Vec<u16>) -> bool { load_file_as(path, None) }
 fn load_file_as(path: Vec<u16>, forced: Option<Encoding>) -> bool {
     let name = String::from_utf16_lossy(&path);
     let Err(err) = read_document(path, forced) else { return true };
-    let msg = match err {
-        text::LoadError::NotFound => fmt_name("Cannot find the %% file.", &name),
-        text::LoadError::AccessDenied => fmt_name("%%\nYou do not have permission to open this file.  See the owner of the file or an administrator to obtain permission.", &name),
-        text::LoadError::TooLarge => fmt_name("The %% file is too large for n7e_pad.\n\nUse another editor to edit the file.", &name),
-        text::LoadError::InUse | text::LoadError::Other => fmt_name("Cannot open the %% file.", &name),
-    };
-    msgbox(app().hwnd, &msg, MB_OK | MB_ICONERROR);
+    msgbox(app().hwnd, &load_error(err, &name), MB_OK | MB_ICONERROR);
     false
+}
+
+fn load_error(err: text::LoadError, name: &str) -> String {
+    match err {
+        text::LoadError::NotFound => fmt_name("Cannot find the %% file.", name),
+        text::LoadError::AccessDenied => fmt_name("%%\nYou do not have permission to open this file.  See the owner of the file or an administrator to obtain permission.", name),
+        text::LoadError::TooLarge => fmt_name("The %% file is too large for n7e_pad.\n\nUse another editor to edit the file.", name),
+        text::LoadError::InUse | text::LoadError::Other => fmt_name("Cannot open the %% file.", name),
+    }
 }
 
 /// Load `path` into the current document, showing no message.
 fn read_document(path: Vec<u16>, forced: Option<Encoding>) -> Result<(), text::LoadError> {
-    let mut z = path.clone();
-    z.push(0);
-    // Before reading, so a change made while reading still counts.
-    let disk = text::stamp(&z);
-    let f = text::File::open(&z)?;
-    let (wide_text, enc, large) = if f.size > large::limit() {
-        let l = large::open(f, &z, forced, disk)?;
-        (Vec::new(), l.encoding(), Some(l))
-    } else {
-        let bytes = f.read(0, f.size as usize)?;
-        drop(f);
-        let enc = forced.unwrap_or_else(|| text::detect(&bytes));
-        (text::decode(&bytes, enc), enc, None)
-    };
-    if set_document(wide_text, enc, path, disk, large) { return Ok(()); }
+    let (text, enc, disk, large) = read_file(&path, forced)?;
+    if set_document(text, enc, path, disk, large) { return Ok(()); }
     // The edit control has dropped the old text. Don't leave the file's
     // name on an empty document: Save would then empty the file.
     new_document();
     Err(text::LoadError::TooLarge)
 }
 
+/// What `set_document` needs to show a file: its text, encoding and stamp, and what
+/// stands in for the text of a large one.
+type Loaded = (Vec<u16>, Encoding, Option<text::Stamp>, Option<large::Large>);
+
+/// Read `path`, changing nothing on the screen.
+fn read_file(path: &[u16], forced: Option<Encoding>) -> Result<Loaded, text::LoadError> {
+    let mut z = path.to_vec();
+    z.push(0);
+    // Before reading, so a change made while reading still counts.
+    let disk = text::stamp(&z);
+    let f = text::File::open(&z)?;
+    if f.size > large::limit() {
+        let l = large::open(f, &z, forced, disk)?;
+        return Ok((Vec::new(), l.encoding(), disk, Some(l)));
+    }
+    let bytes = f.read(0, f.size as usize)?;
+    drop(f);
+    let enc = forced.unwrap_or_else(|| text::detect(&bytes));
+    Ok((text::decode(&bytes, enc), enc, disk, None))
+}
+
+/// The encoding to read `path` in as a session left it: `enc`, if the file is
+/// still as stamped `disk`, else None, to detect it.
+fn kept_encoding(path: &[u16], enc: Option<Encoding>, disk: Option<text::Stamp>) -> Option<Encoding> {
+    let mut z = path.to_vec();
+    z.push(0);
+    enc.filter(|_| disk.is_some() && text::stamp(&z) == disk)
+}
+
 /// Document `i` has unsaved changes, which the user hasn't said to drop.
 fn unsaved(i: usize) -> bool {
+    if let Some(l) = doc_later(i) { return l.modified; }
     unsafe { send(doc_edit(i), EM_GETMODIFY, 0, 0) != 0 && !doc_large(i).is_some_and(|l| l.discard) }
 }
 
@@ -1538,6 +1576,11 @@ fn doc_large(i: usize) -> Option<&'static large::Large> {
     let a = app();
     if i == a.cur { a.large.as_ref() } else { a.docs.get(i)?.large.as_ref() }
 }
+/// How document `i` was left, if it is listed but not loaded yet.
+fn doc_later(i: usize) -> Option<&'static Later> {
+    let a = app();
+    if i == a.cur { None } else { a.docs.get(i)?.later.as_ref() }
+}
 
 /// Put the current document away, hidden, leaving its slot's empty state in `App`.
 fn stash_current() {
@@ -1556,10 +1599,13 @@ fn stash_current() {
     swap_doc(a.cur);
 }
 
-/// Show document `i` in place of the current one.
-fn switch_doc(i: usize) {
+/// Show document `i` in place of the current one. False if it had yet to be
+/// loaded and couldn't be: the user has been told, the current one is still
+/// shown, and `i` may be off the list.
+fn switch_doc(i: usize) -> bool {
     let a = app();
-    if i == a.cur || i >= a.docs.len() { return; }
+    if i == a.cur || i >= a.docs.len() { return i == a.cur; }
+    if a.docs[i].later.is_some() { return load_doc(i); }
     let from = a.cur;
     stash_current();
     swap_doc(i);
@@ -1579,6 +1625,98 @@ fn switch_doc(i: usize) {
     large::scanned();
     unsafe { SetFocus(app().edit) };
     plugins::document_loaded();
+    true
+}
+
+/// `switch_doc` to a document listed but not loaded. Everything that can fail
+/// comes first or can be taken back, so no text a session kept is ever lost.
+fn load_doc(i: usize) -> bool {
+    let d = &mut app().docs[i];
+    let Some(l) = &d.later else { return false };
+    let read = if let Some(t) = &l.text {
+        // A copy: the kept one goes only once the edit control has the text.
+        let mut v = Vec::new();
+        if v.try_reserve_exact(t.len()).is_err() { out_of_memory(); return false; }
+        v.extend_from_slice(t);
+        Ok((v, l.enc.unwrap_or(Encoding::Utf8), d.disk, None))
+    } else {
+        // Looked for while this one has no path, so what is found is another.
+        let path = text::long_path(core::mem::take(&mut d.path));
+        let other = find_doc(&path);
+        d.path = path;
+        // Named twice by an odd session: one document for a file, or they'd overwrite each other.
+        if let Some(j) = other {
+            remove_doc(i);
+            return switch_doc(if j > i { j - 1 } else { j });
+        }
+        // shortcut: on this thread, so a share that doesn't answer holds up the
+        // window, as File > Open does; load on a thread if that gets in the way.
+        read_file(&d.path, kept_encoding(&d.path, l.enc, d.disk))
+    };
+    let path = d.path.clone();
+    let (text, enc, disk, large) = match read {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("{}\n\nDo you want to take it off the list of open documents?", load_error(e, &String::from_utf16_lossy(&path)));
+            let yes = msgbox(app().hwnd, &msg, MB_YESNO | MB_ICONERROR | MB_DEFBUTTON2) == IDYES;
+            // Asked with messages still coming in: only if it is where it was.
+            if yes && doc_later(i).is_some() && doc_path(i) == path { remove_doc(i); }
+            return false;
+        }
+    };
+    let (from, last) = (app().cur, app().last_doc);
+    stash_current();
+    swap_doc(i);
+    let a = app();
+    a.cur = i;
+    a.last_doc = from;
+    a.edit = create_edit();
+    layout();
+    if !set_document(text, enc, path, disk, large) {
+        // Not enough memory: back to the one shown before, and this one as it was.
+        switch_doc(from);
+        let a = app();
+        a.last_doc = last;
+        unsafe { DestroyWindow(core::mem::take(&mut a.docs[i].edit)) };
+        out_of_memory();
+        return false;
+    }
+    if let Some(l) = app().docs[i].later.take() { arrange(&l); }
+    // As in `switch_doc`: its first look asks about a change made on disk meanwhile.
+    watch();
+    unsafe { SetFocus(app().edit) };
+    true
+}
+
+/// Leave the document shown, just loaded, as a session kept it: unsaved or
+/// not, with its selection and top line.
+fn arrange(l: &Later) {
+    let a = app();
+    unsafe {
+        if l.modified {
+            send(a.edit, EM_SETMODIFY, 1, 0);
+            // No step of the history holds the saved text.
+            a.undo.clear(false);
+            update_title();
+        }
+        let (sel, top) = (l.sel, l.top);
+        if let Some(l) = &a.large {
+            // Places in the file, as `h_doc_selection_top` gave them.
+            let by = if l.is_held() { 2 } else { 1 };
+            large::restore((sel.0 as u64 * by, sel.1 as u64 * by, top as u64 * by));
+            return;
+        }
+        let n = GetWindowTextLengthW(a.edit).max(0) as usize;
+        // The caret goes to the second end, as stored.
+        send(a.edit, EM_SETSEL, sel.0.min(n), sel.1.min(n) as isize);
+        // The control reads the count as an int. With Word Wrap switched since,
+        // the row is another one: have the caret in view, as `rewrap` does.
+        // shortcut: some rows off too if the window was resized since with Word
+        // Wrap on; keep the top row's position in the text if that matters.
+        if l.wrap == a.s.wrap { send(a.edit, EM_LINESCROLL, 0, top.min(i32::MAX as usize) as isize); }
+        else { send(a.edit, EM_SCROLLCARET, 0, 0); }
+    }
+    update_status(true);
 }
 
 /// A new, empty document beside the others, made current; the caller fills it.
@@ -1605,8 +1743,17 @@ fn find_doc(path: &[u16]) -> Option<usize> {
     // The case table costs a few milliseconds to build: not at startup.
     if (0..app().docs.len()).all(|i| doc_path(i).is_empty()) { return None; }
     let f = logic::fold_table();
-    let same = |p: &[u16]| p.len() == path.len() && p.iter().zip(path).all(|(&x, &y)| f[x as usize] == f[y as usize]);
-    (0..app().docs.len()).find(|&i| !doc_path(i).is_empty() && same(doc_path(i)))
+    let same = |p: &[u16], q: &[u16]| p.len() == q.len() && p.iter().zip(q).all(|(&x, &y)| f[x as usize] == f[y as usize]);
+    // An old session may have left a document a short path. It is looked up only if
+    // it is `path`'s up to the first short name: on an offline share it would block.
+    let long = |p: &[u16]| {
+        let n = p[..p.iter().position(|&c| c == b'~' as u16)?].iter().rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)? + 1;
+        same(&p[..n], path.get(..n)?).then(|| text::long_path(p.to_vec()))
+    };
+    (0..app().docs.len()).find(|&i| {
+        let p = doc_path(i);
+        !p.is_empty() && (same(p, path) || long(p).is_some_and(|p| same(&p, path)))
+    })
 }
 
 /// Open `path` beside the open documents, or show it if it is open already;
@@ -1614,8 +1761,7 @@ fn find_doc(path: &[u16]) -> Option<usize> {
 fn open_path(path: Vec<u16>, forced: Option<Encoding>) {
     let path = text::long_path(path);
     if let Some(i) = find_doc(&path) {
-        switch_doc(i);
-        if forced.is_some() && check_save() { load_file_as(path, forced); }
+        if switch_doc(i) && forced.is_some() && check_save() { load_file_as(path, forced); }
         return;
     }
     let fresh = !reusable();
@@ -1635,20 +1781,30 @@ fn open_preferences() {
 }
 
 /// File > Close: close the current document (asking to save it, if `ask`) and
-/// show the last one shown, or a neighbour. The last one left is emptied instead.
+/// show the last one shown, or a neighbour. The last one left is emptied
+/// instead, and so is this one if the other can't be loaded.
 fn close_doc(ask: bool) {
     if ask && !check_save() { return; }
     let a = app();
     let n = a.docs.len();
     if n == 1 { new_document(); return; }
-    let gone = a.cur;
+    let (gone, edit) = (a.cur, a.edit);
     let next = if a.last_doc < n && a.last_doc != gone { a.last_doc } else if gone + 1 < n { gone + 1 } else { gone - 1 };
     switch_doc(next);
+    // Found anew: loading the other may have taken it off the list.
+    match app().docs.iter().position(|d| d.edit == edit) {
+        Some(gone) => remove_doc(gone),
+        None => new_document(),
+    }
+}
+
+/// Drop document `i`, not the one shown.
+fn remove_doc(i: usize) {
     let a = app();
-    let d = a.docs.remove(gone);
-    if a.cur > gone { a.cur -= 1; }
+    let d = a.docs.remove(i);
+    if a.cur > i { a.cur -= 1; }
     a.last_doc = usize::MAX;
-    unsafe { DestroyWindow(d.edit) };
+    if d.edit != 0 { unsafe { DestroyWindow(d.edit) }; }
 }
 
 /// Ctrl+Tab: back to the document shown before this one, or else the next.
@@ -1665,8 +1821,7 @@ fn check_save_all() -> bool {
     if !check_save() { return false; }
     for i in 0..app().docs.len() {
         if i != app().cur && unsaved(i) {
-            switch_doc(i);
-            if !check_save() { return false; }
+            if !switch_doc(i) || !check_save() { return false; }
         }
     }
     true
@@ -1696,58 +1851,41 @@ fn discard(i: usize, yes: bool) {
     if let Some(l) = l.as_mut().filter(|l| !l.is_held()) { l.discard = yes; }
 }
 
-/// `HostApi::open_doc`: a document beside the others, made current. `text`
-/// (NUL-terminated) is its text; None loads `path` from disk, in `enc` if the
-/// file is still as stamped `disk`, else detected. Its selection (anchor,
-/// caret) and top line are set too. None, with nothing new shown, if it
-/// couldn't be opened; no message is shown. A path to load that is already
-/// open is shown as it is; text given always gets a document of its own, so
-/// none is ever dropped.
-fn open_doc(path: Vec<u16>, text: Option<Vec<u16>>, enc: Option<Encoding>, disk: Option<text::Stamp>, modified: bool,
-            sel: (usize, usize), top: usize) -> Option<usize> {
+/// `HostApi::open_doc`: a document beside the others, made current, with `l.text`,
+/// or loaded from `path`, in `l.enc` if the file is still as stamped `disk`, else
+/// detected. None, with nothing new shown, if it couldn't be opened; no
+/// message is shown. A path to load that is already open is shown as it is;
+/// text given always gets a document of its own, so none is ever dropped.
+fn open_doc(path: Vec<u16>, disk: Option<text::Stamp>, mut l: Later) -> Option<usize> {
+    let text = l.text.take();
     // A session written before paths were made long may hold a short one.
     // Only a file about to be read: one kept as text may be on an offline share.
     let path = if text.is_none() { text::long_path(path) } else { path };
     if text.is_none() {
-        if let Some(i) = find_doc(&path) { switch_doc(i); return Some(i); }
+        if let Some(i) = find_doc(&path) { return switch_doc(i).then(|| app().cur); }
     }
     let fresh = !reusable();
     if fresh { add_doc(); }
     let ok = match text {
-        None => {
-            let mut z = path.clone();
-            z.push(0);
-            let enc = if disk.is_some() && text::stamp(&z) == disk { enc } else { None };
-            read_document(path, enc).is_ok()
-        }
-        Some(t) => set_document(t, enc.unwrap_or(Encoding::Utf8), path, disk, None),
+        None => { let enc = kept_encoding(&path, l.enc, disk); read_document(path, enc).is_ok() }
+        Some(t) => set_document(t, l.enc.unwrap_or(Encoding::Utf8), path, disk, None),
     };
     if !ok {
         if fresh && reusable() { close_doc(false); }
         return None;
     }
-    let a = app();
-    unsafe {
-        if modified {
-            send(a.edit, EM_SETMODIFY, 1, 0);
-            // No step of the history holds the saved text.
-            a.undo.clear(false);
-            update_title();
-        }
-        if let Some(l) = &a.large {
-            // Places in the file, as `h_doc_selection_top` gave them.
-            let by = if l.is_held() { 2 } else { 1 };
-            large::restore((sel.0 as u64 * by, sel.1 as u64 * by, top as u64 * by));
-            return Some(a.cur);
-        }
-        let n = GetWindowTextLengthW(a.edit).max(0) as usize;
-        // The caret goes to the second end, as stored.
-        send(a.edit, EM_SETSEL, sel.0.min(n), sel.1.min(n) as isize);
-        // The control reads the count as an int.
-        send(a.edit, EM_LINESCROLL, 0, top.min(i32::MAX as usize) as isize);
-    }
-    update_status(true);
+    arrange(&l);
     Some(app().cur)
+}
+
+/// `HostApi::list_doc`: a document put at `at` in the list, not loaded until it is shown.
+fn list_doc(at: usize, path: Vec<u16>, disk: Option<text::Stamp>, l: Later) -> bool {
+    let a = app();
+    if at > a.docs.len() { return false; }
+    a.docs.insert(at, Doc { path, disk, later: Some(l), ..Doc::empty() });
+    if a.cur >= at { a.cur += 1; }
+    a.last_doc = usize::MAX;
+    true
 }
 
 // ---------------------------------------------------------------- find / replace
@@ -2529,7 +2667,7 @@ fn open_from_cmdline(mut p: Vec<u16>) -> bool {
     if exists(&p) {
         // Beside the session's documents, if sessions.dll restored any.
         open_path(p, None);
-    } else if let Some(i) = find_doc(&p) {
+    } else if let Some(i) = find_doc(&p).filter(|&i| doc_later(i).is_none_or(|l| l.text.is_some())) {
         // Gone from disk, but in the session with its text.
         switch_doc(i);
     } else {
@@ -2538,11 +2676,7 @@ fn open_from_cmdline(mut p: Vec<u16>) -> bool {
         match msgbox(hwnd, &fmt_name("Cannot find the %% file.\n\nDo you want to create a new file?", &name), MB_YESNOCANCEL | MB_ICONWARNING) {
             IDYES => {
                 let mut z = p.clone(); z.push(0);
-                if text::write_file(&z, &[]).is_ok() {
-                    if !reusable() { add_doc(); new_document(); }
-                    set_file(p, text::stamp(&z));
-                    update_title();
-                }
+                if text::write_file(&z, &[]).is_ok() { open_path(p, None); }
                 else { msgbox(hwnd, &fmt_name("Cannot create the %% file.\n\nMake sure that the path and file name are correct.", &name), MB_OK | MB_ICONERROR); }
             }
             IDNO => {}
