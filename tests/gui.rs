@@ -3163,7 +3163,8 @@ fn a_restored_document_gets_its_line_number_strip() {
 #[test]
 fn the_session_keeps_files_it_cant_reach() {
     let d = TempDir::new("sessreach");
-    let a = d.file("a.txt", b"here");
+    // As the session has it once it was loaded: GitHub's TEMP is an 8.3 short path.
+    let a = long_name(&d.file("a.txt", b"here"));
     let deleted = d.0.join("deleted.txt");
     let drive = ('D'..='Z').rev().find(|c| !Path::new(&format!("{c}:\\")).exists()).expect("a free drive letter");
     let unplugged = format!("{drive}:\\stick\\notes.txt");
@@ -3189,7 +3190,7 @@ fn the_session_keeps_files_it_cant_reach() {
         assert_eq!(pad.menu_items(SESSIONS_MENU).into_iter().map(|i| i.0).collect::<Vec<_>>(), names);
         post(pad.hwnd, WM_CLOSE, 0, 0);
         assert_eq!(pad.wait_exit(), 0);
-        assert!([&p, &deleted, &unplugged, &offline].iter().all(|f| holds(&file, f)), "kept for later");
+        for f in [&p, &deleted, &unplugged, &offline] { assert!(holds(&file, f), "{f} isn't kept in the session, with {shown} shown"); }
     }
 }
 
